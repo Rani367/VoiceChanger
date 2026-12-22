@@ -34,6 +34,8 @@ pub trait App {
     /// The GPU was lost, as happens when a driver is updated, and started again. Register shaders
     /// and make images again, in the same order as the first time.
     fn graphics_reset(&mut self, _: &mut Renderer) {}
+    /// Somebody called [`Waker::wake`]. Also while the window is hidden and nothing is drawn.
+    fn woken(&mut self) {}
     /// Return false to stay open.
     fn closing(&mut self) -> bool {
         true
@@ -52,6 +54,9 @@ pub struct Options {
     pub display: Option<String>,
     /// Do not come to the front or show in the Dock: for measurements while someone is working.
     pub quiet: bool,
+    /// Whether to show no window until [`Waker::show`], as when the app starts together with the
+    /// computer. Asked when the window would open, because macOS tells the reason only then.
+    pub hidden: fn() -> bool,
 }
 
 impl Default for Options {
@@ -63,6 +68,7 @@ impl Default for Options {
             position: None,
             display: None,
             quiet: false,
+            hidden: || false,
         }
     }
 }
@@ -86,6 +92,9 @@ pub struct FrameInfo {
 
 enum Message {
     Wake,
+    Show,
+    Hide,
+    Quit,
     Access(accesskit_winit::Event),
 }
 impl From<accesskit_winit::Event> for Message {
@@ -100,6 +109,18 @@ pub struct Waker(EventLoopProxy<Message>);
 impl Waker {
     pub fn wake(&self) {
         let _ = self.0.send_event(Message::Wake);
+    }
+    /// Brings the window to the front, also when it is hidden or minimised.
+    pub fn show(&self) {
+        let _ = self.0.send_event(Message::Show);
+    }
+    /// Takes the window off the screen. The app goes on, and nothing is drawn until [`Waker::show`].
+    pub fn hide(&self) {
+        let _ = self.0.send_event(Message::Hide);
+    }
+    /// Ends the app without asking [`App::closing`].
+    pub fn quit(&self) {
+        let _ = self.0.send_event(Message::Quit);
     }
 }
 
@@ -164,6 +185,7 @@ struct Live<A> {
     mods: Mods,
     files: Vec<std::path::PathBuf>,
     hidden: bool,
+    start_hidden: bool,
     shown: bool,
     wake_at: Option<f64>,
     ime: bool,
@@ -174,6 +196,8 @@ struct Live<A> {
     aimed: f64,
     /// How often in a row drawing had to wait for a free picture.
     waits: u32,
+    /// How often that was so lately.
+    starved: f32,
 }
 
 impl<P, A: App> ApplicationHandler<Message> for Runner<P, A> {
@@ -197,7 +221,13 @@ impl<P, A: App> ApplicationHandler<Message> for Runner<P, A> {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, m: Message) {
         let Some(live) = &mut self.live else { return };
         match m {
-            Message::Wake => live.redraw(),
+            Message::Wake => {
+                live.app.woken();
+                live.redraw()
+            }
+            Message::Show => live.show(true),
+            Message::Hide => live.show(false),
+            Message::Quit => live.quit = true,
             Message::Access(e) => match e.window_event {
                 accesskit_winit::WindowEvent::InitialTreeRequested => {
                     live.ui.set_access(true);
@@ -294,6 +324,7 @@ impl<P, A: App> Runner<P, A> {
             mods: Mods::default(),
             files: Vec::new(),
             hidden: false,
+            start_hidden: (o.hidden)(),
             shown: false,
             wake_at: None,
             ime: false,
@@ -302,6 +333,7 @@ impl<P, A: App> Runner<P, A> {
             place,
             aimed: -1.0,
             waits: 0,
+            starved: 0.0,
         })
     }
 }
@@ -368,6 +400,17 @@ impl<A: App> Live<A> {
             n.over_control(self.ui.over_control())
         }
         self.commands()
+    }
+    fn show(&mut self, on: bool) {
+        self.hidden = !on;
+        self.window.set_visible(on);
+        if on {
+            self.window.set_minimized(false);
+            self.window.focus_window();
+            self.redraw()
+        } else if let Some(n) = &mut self.native {
+            n.run(false)
+        }
     }
     /// The display's clock is already asking for frames.
     fn ui_running(&self) -> bool {
@@ -551,14 +594,20 @@ impl<A: App> Live<A> {
     /// The moment the frame about to be drawn will be seen, and the time between refreshes.
     fn clock(&mut self) -> (f64, f64) {
         let now = self.now();
-        if let Some((ahead, period)) = self.native.as_ref().and_then(Native::frame_time) {
-            self.last = (now + ahead).max(self.last);
-            return (self.last, period);
-        }
-        // No display clock: snap to whole refreshes, so that scheduling noise does not reach the
-        // motion, and drift slowly towards the real time.
-        let hz = self.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).unwrap_or(60_000);
-        let period = 1000.0 / hz as f64;
+        let native = self.native.as_ref();
+        let (now, period) = match native.and_then(Native::frame_time) {
+            Some((ahead, period)) if !native.is_some_and(Native::capped) => {
+                self.last = (now + ahead).max(self.last);
+                return (self.last, period);
+            }
+            Some((ahead, period)) => (now + ahead, period),
+            None => {
+                let hz = self.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).unwrap_or(60_000);
+                (now, 1000.0 / hz as f64)
+            }
+        };
+        // Snap to whole refreshes, so that scheduling noise does not reach the motion, and drift
+        // slowly towards the real time.
         let next = self.last + ((now - self.last) / period).round().max(1.0) * period;
         self.last = if (next - now).abs() < 1.5 * period { next + (now - next) * 0.08 } else { now };
         (self.last, period)
@@ -581,8 +630,20 @@ impl<A: App> Live<A> {
         // hand, so nothing is seen of it.
         let ticking = self.native.as_ref().is_some_and(|n| n.frame_time().is_some() && !n.resizing());
         let target = if ticking { time } else { now + period };
+        self.starved *= 0.98;
         if ticking && (target - self.aimed < 0.5 * period || self.waits >= 2) {
+            if self.waits >= 2 {
+                self.starved += 1.0;
+            }
             self.waits = 0;
+            // Over and over, on a display faster than 120 Hz: the system is not passing on every
+            // refresh to windows. An even 120 looks better than two frames out of three.
+            if self.starved > 8.0
+                && let Some(n) = &mut self.native
+            {
+                self.starved = 0.0;
+                n.cap(120.0);
+            }
             return;
         }
         self.aimed = target;
@@ -622,7 +683,7 @@ impl<A: App> Live<A> {
             frame = self.surface.get_current_texture();
         }
         let waited = built.elapsed();
-        self.waits = if waited.as_secs_f64() > 0.3 * period { self.waits + 1 } else { 0 };
+        self.waits = if waited.as_secs_f64() > 0.6 * period { self.waits + 1 } else { 0 };
         let presented = match frame {
             T::Success(f) | T::Suboptimal(f) => {
                 let text = self.ui.text_system();
@@ -645,7 +706,8 @@ impl<A: App> Live<A> {
         };
         if !self.shown {
             self.shown = true;
-            self.window.set_visible(true);
+            self.hidden = self.start_hidden;
+            self.window.set_visible(!self.start_hidden);
             // macOS may bring a new window to the display in use; put it where it was asked to be.
             if let Some(at) = self.place.take() {
                 self.window.set_outer_position(at)

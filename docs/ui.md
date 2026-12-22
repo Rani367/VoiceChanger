@@ -21,7 +21,7 @@ with one set of transforms. wgpu 31 offers what was missing before: a Display P3
 swap chain's own frame signal on Windows, and a choice of shader compiler there.
 
 The price is that layout glue, input, focus, scrolling, text fields and accessibility are ours to keep
-working. They are about 9,000 lines including shaders, widgets and tests.
+working. They are about 9,700 lines in `src`, shaders included, and 2,100 of tests and examples.
 
 ## A small program
 
@@ -89,7 +89,7 @@ if let Some(t) = ui.presence(id, open, FLUID) { /* keep describing it until it h
 ```
 
 A spring that has not arrived asks for the next frame. Nothing else does, unless the app calls
-`ui.animate()` or `ui.wake_in(seconds)`. Under "reduce motion", springs that would overshoot jump to
+`ui.animate()` or `ui.wake_in(seconds)`. Under "reduce motion", springs with damping below 1 jump to
 their end and plain fades stay.
 
 ### Voices
@@ -130,7 +130,7 @@ See the tables at the end of this file. To repeat them:
 ```sh
 cargo run --release -p vc-ui --example bench -- "scale 2" 5   # a real window on the Retina display
 cargo run --release -p vc-ui --example gpu_cost               # GPU time, no window
-cargo run -p vc-ui --example shots -- /tmp/shots              # pictures of every state
+cargo run -p vc-ui --example shots -- /tmp/shots              # pictures of every state; a few are in crates/vc-ui/shots
 ```
 
 ## Windows: what to check first
@@ -154,3 +154,45 @@ None of this has been run there.
 - Metal gives a process only about 30 timestamp sets, so share one `Gpu` instead of making many.
 - A window that is fully covered, or on a locked screen, is not drawn at all.
 - `App::graphics_reset` must register shaders and images again in the same order as at the start.
+
+## Measurements
+
+Apple M5, 22 December 2026, gallery window of 1240 by 800 points at scale 2 on the built-in 120 Hz
+display. "On screen" is when Core Animation says each picture was shown. One refresh is 8.33 ms.
+
+**All window numbers are provisional.** The machine was never quiet: other builds, Unity and speech
+models were using the CPU and the GPU the whole time, and late frames came in the same stretches in
+which our own GPU work took three to ten times as long as it does alone.
+
+| Part of the script | Load 11 to 14: p50 / p99 / max, late | Load 69: p50 / p99 / max, late |
+|---|---|---|
+| Opening | 8.33 / 8.33 / 8.33 ms, 0 of 509 | 8.33 / 25.0 / 33.3 ms, 40 of 417 |
+| Changing voice every 0.7 s | 8.33 / 8.33 / 25.0 ms, 2 of 589 | 8.33 / 25.0 / 41.7 ms, 109 of 439 |
+| Side panel in and out | 8.33 / 8.33 / 33.3 ms, 6 of 589 | 8.33 / 25.0 / 41.7 ms, 89 of 481 |
+| Scrolling | 8.33 / 16.7 / 16.7 ms, 29 of 570 | 8.33 / 25.0 / 33.3 ms, 58 of 531 |
+| Speaking | 8.33 / 16.7 / 16.7 ms, 11 of 589 | 8.33 / 25.0 / 33.3 ms, 80 of 510 |
+
+The first column is from just before the last small changes to pacing and to the body's outline; the
+second is the final code.
+
+| | |
+|---|---|
+| GPU per frame at scale 2, no window, load 7 to 8 | p50 1.8 to 2.1 ms, p95 2.1 to 2.2 ms |
+| GPU per frame at scale 1, same run, disturbed by others | p50 1.1 to 3.2 ms |
+| CPU per frame on the main thread | p50 0.8 to 1.3 ms; p99 1.3 to 5.4 ms at load 8 |
+| Process CPU while everything moves at 120 Hz | 20 to 40% of one core |
+| Idle | no frames, 0.00 s of CPU in 15 s |
+| Launch to first frame | 108 to 294 ms usually; up to 817 ms at load 34 |
+| Gallery binary | 10.1 MB, 8.5 MB stripped |
+| Memory at rest | 55 to 95 MB |
+| Recovery from a lost graphics device | works, one gap of 142 ms |
+
+On the external 180 Hz display macOS handed out only 120 pictures a second to any window, an empty one
+included, and with display sync off too. The window notices this and settles on an even 120. That last
+step was only run on a busy machine, so its evenness is not confirmed.
+
+### Not tested
+
+- Anything on Windows, including the shader compiler, Snap Layouts, HDR and mixed scaling.
+- By hand: trackpad momentum, dragging the window's edge, moving between displays, VoiceOver,
+  real input methods. Each has code, and most have scripted tests.

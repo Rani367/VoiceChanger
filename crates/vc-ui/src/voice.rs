@@ -240,11 +240,16 @@ impl VoiceArt {
         p.shader_cached(self.body, r, Radii::default(), &u, s, false);
     }
 
+    /// Where the body sits in a portrait of `w` by `h`, and how large it is.
+    pub fn framing(seed: u32, w: f32, h: f32) -> (Vec2, f32) {
+        let r = |k| rand01(seed + 11, k);
+        (vec2(w * (0.50 + 0.36 * (r(2) - 0.5)), h * 0.39 + w * 0.14 * (r(3) - 0.5)), w * (0.42 + 0.15 * r(1)))
+    }
+
     /// A portrait's framing and stillness, fixed per voice.
     fn portrait(l: &Look, seed: u32, w: f32, h: f32, pose: &Pose) -> Params {
         let r = |k| rand01(seed + 11, k);
-        let radius = w * (0.42 + 0.15 * r(1));
-        let center = vec2(w * (0.50 + 0.36 * (r(2) - 0.5)), h * 0.39 + w * 0.14 * (r(3) - 0.5));
+        let (center, radius) = Self::framing(seed, w, h);
         let still = Pose {
             level: 0.18 + 0.25 * r(4) + pose.level * 0.6,
             live: 1.0,
@@ -266,6 +271,16 @@ impl VoiceArt {
     pub fn bake_card(&self, r: &mut Renderer, l: &Look, seed: u32, w: u32, h: u32) -> ImageId {
         let u = Self::portrait(l, seed, w as f32, h as f32, &Pose::default());
         r.bake(self.card, &u, w, h)
+    }
+}
+
+impl VoiceArt {
+    /// Renders a small square portrait for lists: the whole body on its ground, no darker foot.
+    pub fn bake_chip(&self, r: &mut Renderer, l: &Look, seed: u32, size: u32) -> ImageId {
+        let s = size as f32;
+        let still =
+            Pose { level: 0.25, live: 1.0, slow: rand01(seed + 11, 5) * 20.0, presence: 1.0, ..Default::default() };
+        r.bake(self.card, &params(l, &still, vec2(s, s) * 0.5, s * 0.46, 0.0), size, size)
     }
 }
 

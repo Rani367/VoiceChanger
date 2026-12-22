@@ -89,19 +89,32 @@ fn shade_body(px: vec2f) -> vec4f {
         pos.z -= d * 0.84;
         if pos.z < zend { return vec4f(0.0); }
     }
+    // How near a ray that misses came, and where: that is what softens the outline.
     var closest = 1e3;
+    var nearest = pos.z;
+    var older = vec2f(pos.z + 0.1, 2.0);
     var before = vec2f(pos.z, 1.0);
     var hit = false;
     for (var i = 0; i < 14; i++) {
         let len = length(pos);
         let d = len - body_at(pos / len).x;
-        closest = min(closest, d);
-        if d < pixel * 0.7 {
+        if d < 0.0 || (d < pixel * 0.4 && i < 2) {
             hit = true;
             // Stepped through the skin: go back to where the last two distances say it is.
             if d < 0.0 && i > 0 { pos.z = mix(before.x, pos.z, before.y / (before.y - d)); }
             break;
         }
+        if d < closest { closest = d; nearest = pos.z; }
+        if i > 1 && d > before.y && before.y < older.y {
+            // The nearest point lies between the steps; a parabola through three of them finds it.
+            let x = vec2f(older.x - before.x, pos.z - before.x);
+            let y = vec2f(older.y - before.y, d - before.y) / x;
+            let k = (y.x - y.y) / (x.x - x.y);
+            let l = y.x - k * x.x;
+            let low = before.y - l * l / max(4.0 * k, 1e-4);
+            if low < closest { closest = max(low, 0.0); nearest = before.x - l / max(2.0 * k, 1e-4); }
+        }
+        older = before;
         before = vec2f(pos.z, d);
         // Rays that graze a flank would creep; make them take bolder and bolder steps.
         pos.z -= max(d * 0.86, 0.010 + 0.008 * f32(i));
@@ -109,13 +122,8 @@ fn shade_body(px: vec2f) -> vec4f {
     }
     var cover = 1.0;
     if !hit {
-        cover = 1.0 - smoothstep(0.0, pixel * 1.8, closest);
-        if pos.z >= zend {
-            // Out of steps in a grazing valley: decide by the outline, which the folds leave alone.
-            let rho = sqrt(rho2);
-            let edge = body_at(vec3f(p / max(rho, 1e-4), 0.0)).x;
-            cover = max(cover, 1.0 - smoothstep(-pixel, pixel, rho - edge));
-        }
+        cover = 1.0 - smoothstep(0.0, pixel * 1.5, closest);
+        pos.z = nearest;
     }
     if cover <= 0.0 { return vec4f(0.0); }
 

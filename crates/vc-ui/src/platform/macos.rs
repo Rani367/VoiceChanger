@@ -46,7 +46,6 @@ define_class!(
     impl Tick {
         #[unsafe(method(tick:))]
         fn tick(&self, _link: &CADisplayLink) {
-            if std::env::var("LINK").is_ok() { eprintln!("tick {:.4} target {:.4} dur {:.5}", _link.timestamp(), _link.targetTimestamp(), _link.duration()); }
             self.ivars().window.request_redraw();
         }
     }
@@ -57,6 +56,8 @@ pub struct Native {
     view: Retained<NSView>,
     link: Retained<CADisplayLink>,
     running: bool,
+    /// The most this display turned out to show, and the rate it claims.
+    limit: Option<(f32, f32)>,
 }
 
 impl Native {
@@ -80,7 +81,7 @@ impl Native {
         link.setPaused(true);
         // SAFETY: the main run loop, in all its modes, so that menus and resizing do not stop it.
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
-        let this = Native { window: window.clone(), view, link, running: false };
+        let this = Native { window: window.clone(), view, link, running: false, limit: None };
         this.screen_changed();
         Some(this)
     }
@@ -92,13 +93,10 @@ impl Native {
     /// Ask for the display's full rate; without this ProMotion settles lower.
     pub fn screen_changed(&self) {
         let hz = self.ns_window().and_then(|w| w.screen()).map_or(60, |s| s.maximumFramesPerSecond()) as f32;
-        let mode = std::env::var("LINK").unwrap_or_default();
-        eprintln!("hz {hz} range {:?} mode {mode}", self.link.preferredFrameRateRange());
-        if mode == "none" { return }
-        if mode == "exact" {
-            self.link.setPreferredFrameRateRange(CAFrameRateRange { minimum: hz, maximum: hz, preferred: hz });
-            return;
-        }
+        let hz = match self.limit {
+            Some((limit, of)) if of == hz => limit.min(hz),
+            _ => hz,
+        };
         if self.link.preferredFrameRateRange().maximum != hz {
             self.link.setPreferredFrameRateRange(CAFrameRateRange {
                 minimum: hz.min(80.0),
@@ -106,6 +104,17 @@ impl Native {
                 preferred: hz,
             });
         }
+    }
+
+    /// Stay at or below this many frames a second for as long as the window is on this display.
+    pub fn cap(&mut self, limit: f32) {
+        let hz = self.ns_window().and_then(|w| w.screen()).map_or(60, |s| s.maximumFramesPerSecond()) as f32;
+        self.limit = Some((limit, hz));
+        self.screen_changed();
+    }
+
+    pub fn capped(&self) -> bool {
+        self.limit.is_some_and(|(limit, of)| limit < of)
     }
 
     /// Frames follow the display while `on`; otherwise nothing runs at all.
@@ -122,6 +131,8 @@ impl Native {
     /// How many seconds from now the frame being drawn will be seen, and the time between refreshes.
     pub fn frame_time(&self) -> Option<(f64, f64)> {
         let (at, d) = (self.link.targetTimestamp() - CACurrentMediaTime(), self.link.duration());
+        // Held back, the clock still ticks on whole refreshes, now one apart and now two.
+        let d = if self.capped() { d.max(1.0 / 120.0) } else { d };
         (self.running && at > -d && at < 0.1 && d > 0.0).then_some((at, d))
     }
 

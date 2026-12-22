@@ -152,7 +152,8 @@ pub(crate) fn toasts(ui: &mut Ui) {
         return;
     }
     let mut list = std::mem::take(&mut ui.toasts);
-    let (now, size) = (ui.time, ui.size);
+    let now = ui.time;
+    let area = ui.toast_area.unwrap_or(rect(0.0, 0.0, ui.size.x, ui.size.y));
     let t = ui.theme;
     let glass = t.glass(0.3);
     let n = list.len();
@@ -193,14 +194,14 @@ pub(crate) fn toasts(ui: &mut Ui) {
             }
             let drag =
                 ui.spring(id.with("drag"), toast.drag, if r.pressed { Motion::new(0.04, 1.0) } else { SNAPPY }.px());
-            let y = size.y - 66.0 - up + (1.0 - k) * 70.0 + drag;
+            let y = area.bottom() - 66.0 - up + (1.0 - k) * 70.0 + drag;
             let color = match toast.tone {
                 Tone::Plain => t.accent,
                 Tone::Good => t.good,
                 Tone::Warn => t.warn,
                 Tone::Bad => t.bad,
             };
-            let el = El::row().at((size.x - w) * 0.5, y).size(w, 44.0).radius(22.0).glass(glass).gap(10.0);
+            let el = El::row().at(area.center().x - w * 0.5, y).size(w, 44.0).radius(22.0).glass(glass).gap(10.0);
             let el = el.pads([0.0, if extra > 0.0 { 6.0 } else { 18.0 }, 0.0, 15.0]).opacity(k.clamp(0.0, 1.0));
             let el = el.scale(0.9 + 0.1 * k).shadow(Shadow::new(BLACK.alpha(0.4), 16.0, 8.0)).cursor(Cursor::Grab);
             let el = el.sense(Sense::DRAG).access(Role::Status, toast.text.as_str());
