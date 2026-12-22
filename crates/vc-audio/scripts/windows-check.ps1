@@ -81,16 +81,33 @@ if ($Disturb -and $haveOutput) {
         # The tool passes if it saw changes and plays again at the end.
         Step "recovery from a restarted service and a removed device" {
             $out = Join-Path $env:TEMP "vc-hotplug.txt"
-            $p = Start-Process $tool -ArgumentList "hotplug", "30" -PassThru -NoNewWindow -RedirectStandardOutput $out
+            $p = Start-Process $tool -ArgumentList "hotplug", "35" -PassThru -NoNewWindow -RedirectStandardOutput $out
             $null = $p.Handle   # keeps the exit code available
-            Start-Sleep 5
-            Restart-Service Audiosrv -Force
-            Start-Sleep 8
-            $cable = Get-PnpDevice -Class MEDIA -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -match "VBAudioVAC" } | Select-Object -First 1
-            if ($cable) {
-                Disable-PnpDevice -InstanceId $cable.InstanceId -Confirm:$false
-                Start-Sleep 4
-                Enable-PnpDevice -InstanceId $cable.InstanceId -Confirm:$false
+            try {
+                Start-Sleep 5
+                "restarting the audio service"
+                Restart-Service Audiosrv -Force
+                Start-Sleep 8
+                # Whichever Windows lets go of: the cable itself, or only its playback end.
+                $cable = Get-PnpDevice -Class MEDIA -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -match "VBAudioVAC" }
+                $ends = Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -match "VB-Audio" -and $_.InstanceId -match "0\.0\.0\." }
+                $gone = $false
+                foreach ($d in @($cable) + @($ends)) {
+                    if (-not $d) { continue }
+                    pnputil /disable-device $d.InstanceId
+                    if ((Get-PnpDevice -InstanceId $d.InstanceId).Status -ne "OK") {
+                        "removed $($d.FriendlyName)"
+                        $gone = $true
+                        Start-Sleep 5
+                        pnputil /enable-device $d.InstanceId
+                        break
+                    }
+                    "Windows would not remove $($d.FriendlyName)"
+                    pnputil /enable-device $d.InstanceId | Out-Null
+                }
+                if (-not $gone) { "NOT TESTED: removing a device. Only the service restart was." }
+            } catch {
+                "the disturbance itself failed: $_"
             }
             $p.WaitForExit()
             Get-Content $out

@@ -22,6 +22,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install VB-CABLE on this throwaway machine
         uses: LABSN/sound-ci-helpers@8d23f568d34e481a2ce2bc94445795476d29b53a # v1.0.5
+      - name: Allow microphone access on this throwaway machine
+        shell: pwsh
+        run: |
+          foreach ($root in 'HKLM:', 'HKCU:') {
+            $key = "$root\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+            foreach ($k in $key, "$key\NonPackaged") {
+              New-Item -Path $k -Force | Out-Null
+              Set-ItemProperty -Path $k -Name Value -Value Allow
+            }
+          }
       - name: Prove the backend
         shell: pwsh
         run: crates/vc-audio/scripts/windows-check.ps1 -Require output,cable -Disturb
