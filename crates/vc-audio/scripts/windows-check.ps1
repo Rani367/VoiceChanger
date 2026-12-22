@@ -139,9 +139,10 @@ public static class SoundPanel {
             $p.WaitForExit()
             $said = Get-Content $out
             $said
-            # Every disturbance needs its own reaction. The two clocks differ by the start of the tool.
+            # Every disturbance needs its own reaction. A stream that closes and comes back before anything
+            # has to be announced is the best one. The two clocks differ by the start of the tool.
             $noticed = foreach ($m in $script:marks.GetEnumerator()) {
-                $at = $said | Select-String '^\s*([\d.]+) s  notice Output' | ForEach-Object { [double]$_.Matches[0].Groups[1].Value } |
+                $at = $said | Select-String '^\s*([\d.]+) s  (?:notice Output|stream )' | ForEach-Object { [double]$_.Matches[0].Groups[1].Value } |
                     Where-Object { $_ -gt $m.Value - 1 -and $_ -lt $m.Value + 4 } | Select-Object -First 1
                 Write-Host ("{0}: {1}" -f $m.Key, $(if ($at) { "noticed at $at s" } else { "NOT NOTICED" }))
                 [bool]$at
