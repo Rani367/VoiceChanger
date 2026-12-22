@@ -2,7 +2,7 @@
 name: windows
 on:
   push:
-    branches: [main, windows-core]
+    branches: [main]
     paths: ["crates/vc-core/**", "crates/vc-dsp/**", "testdata/public-speech.txt", ".github/workflows/windows.yml"]
   workflow_dispatch:
 concurrency:
