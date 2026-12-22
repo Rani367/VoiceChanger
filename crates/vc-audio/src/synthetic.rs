@@ -1,11 +1,11 @@
 //! Tests the real hardware path without a microphone and without a sound: wraps a backend, adds an
 //! input device made of a real-time thread, and replaces everything sent to real outputs by digital
 //! silence after handing a copy to the test.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", windows))]
 
 use crate::{
     backend::*,
-    coreaudio::{host_now, make_real_time},
+    native::{enter_real_time, host_now},
     ring::RingWriter,
 };
 use std::{
@@ -102,6 +102,9 @@ impl<B: Backend> Backend for Synthetic<B> {
             Direction::Output => self.inner.default_device(d),
         }
     }
+    fn cables(&self) -> Result<Vec<Cable>> {
+        self.inner.cables()
+    }
     /// Only the synthetic device can be opened: this wrapper never touches a real microphone.
     fn open_input(&self, cfg: &StreamConfig, make: MakeInput<'_>) -> Result<Box<dyn Stream>> {
         if cfg.uid != SYNTHETIC_MIC_UID {
@@ -111,14 +114,14 @@ impl<B: Backend> Backend for Synthetic<B> {
         endpoint.buffer_frames = cfg.buffer_frames.clamp(endpoint.buffer_range.0, endpoint.buffer_range.1);
         let n = endpoint.buffer_frames as usize;
         let info = StreamInfo {
-            uid: cfg.uid.clone(), name: self.info.name.clone(), direction: Direction::Input, transport: Transport::Virtual, rate: self.info.rate, clock_domain: 0, endpoint,
+            uid: cfg.uid.clone(), name: self.info.name.clone(), direction: Direction::Input, transport: Transport::Virtual, rate: self.info.rate, clock_domain: 0, endpoint, detail: "synthetic".into(),
         };
         let mut sink = make(&info);
         let (stop, callbacks) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
         let (s, c, signal) = (stop.clone(), callbacks.clone(), self.signal.clone());
         let spf = 1.0 / (self.info.rate * (1.0 + self.ppm * 1e-6));
         let handle = std::thread::spawn(move || {
-            make_real_time(n as f64 * spf, 0.2 * n as f64 * spf);
+            let _priority = enter_real_time(n as f64 * spf, 0.2 * n as f64 * spf);
             let start = host_now() + 0.01;
             let mut buf = vec![0.0f32; n];
             let mut k = 0u64;

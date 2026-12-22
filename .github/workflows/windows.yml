@@ -1,9 +1,7 @@
+# Started by hand until every crate is finished.
 # macOS is tested on the developer's Mac; this proves the same code on real Windows.
 name: windows
 on:
-  push:
-    branches: [main]
-    paths: ["crates/**", "Cargo.*", "rust-toolchain.toml", "testdata/**", ".github/workflows/windows.yml"]
   workflow_dispatch:
 concurrency:
   group: windows-${{ github.ref }}
@@ -29,9 +27,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Library parts only until the WASAPI backend and the command-line tool build on Windows.
       - name: Test audio library
-        run: cargo test -p vc-audio --lib --locked
+        run: cargo test --profile ci -p vc-audio --lib --locked
       - name: Build renderer
-        run: cargo build -p vc-ui --lib --locked
+        run: cargo build --profile ci -p vc-ui --lib --locked
       - name: Keep screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1,9 +1,10 @@
-//! Hardware checks for the audio layer. Everything sent to a real output is digital silence, and no
-//! command opens a real microphone. `vmic` uses the virtual devices only.
+//! Hardware checks for the audio layer, on macOS and Windows. Everything sent to a real output is
+//! digital silence, and no command opens a real microphone. `cable` and `vmic` use virtual devices
+//! only.
 
 use std::{sync::Arc, time::Duration};
 use vc_audio::{
-    coreaudio::{CoreAudio, host_now},
+    native::host_now,
     ring::ring,
     synthetic::{SYNTHETIC_MIC_UID, Synthetic},
     *,
@@ -18,9 +19,11 @@ fn main() -> Res {
         Some("devices") => devices(),
         Some("silence") => silence(num(1, 2.0), num(2, 0.0) as u32),
         Some("session") => session(num(1, 20.0), num(2, 480.0) as usize, num(3, 0.0), a.get(4).is_some_and(|x| x == "normal")),
-        Some("hotplug") => hotplug(),
+        Some("hotplug") => hotplug(num(1, 60.0)),
         Some("cycle") => cycle(num(1, 50.0) as usize),
         Some("watch") => watch(num(1, 60.0)),
+        Some("cable") => cable(num(1, 10.0), a.get(2)),
+        #[cfg(target_os = "macos")]
         Some("vmic") => vmic(num(1, 10.0)),
         _ => {
             eprintln!(
@@ -28,10 +31,11 @@ fn main() -> Res {
                  \x20 devices                      list devices and their latencies\n\
                  \x20 silence [seconds] [frames]   play digital silence, with several buffer sizes or just one\n\
                  \x20 session [seconds] [block] [ppm] [normal]  full session: synthetic mic -> engine -> silenced speakers\n\
-                 \x20 hotplug                      create, switch to and remove a private test device (silent)\n\
-                 \x20 cycle [count]                open and close two silent streams again and again
+                 \x20 hotplug [seconds]            react to devices that come and go (silent)\n\
+                 \x20 cycle [count]                open and close two silent streams again and again\n\
                  \x20 watch [seconds]              print device events\n\
-                 \x20 vmic [seconds]               after driver/install.sh: loopback test through 'Voice Changer Mic'"
+                 \x20 cable [seconds] [sink]       quiet tone through the virtual microphone or cable, measures it\n\
+                 \x20 vmic [seconds]               macOS, after driver/install.sh: checks every sample through 'Voice Changer Mic'"
             );
             std::process::exit(2);
         }
@@ -52,16 +56,15 @@ fn describe(d: &DeviceInfo) {
 }
 
 fn devices() -> Res {
-    let b = CoreAudio::new();
+    let b = NativeBackend::new();
     for d in b.devices()? {
         describe(&d);
     }
     println!("default input: {:?}\ndefault output: {:?}", b.default_device(Direction::Input)?, b.default_device(Direction::Output)?);
-    for u in [VIRTUAL_MIC_UID, VIRTUAL_SINK_UID] {
-        match b.device(u) {
-            Ok(d) => describe(&d),
-            Err(e) => println!("{e}"),
-        }
+    let cables = b.cables()?;
+    println!("virtual microphones: {}, usable without asking: {}", cables.len(), cables.iter().filter(|c| c.known).count());
+    for c in cables {
+        println!("  {}{}: play into {}, comes out of {}", c.name, if c.known { "" } else { " (not a known cable, may be something else)" }, c.sink, c.mic);
     }
     Ok(())
 }
@@ -83,7 +86,7 @@ impl OutputSource for Zero {
 }
 
 fn silence(seconds: f64, only: u32) -> Res {
-    let b = CoreAudio::new();
+    let b = NativeBackend::new();
     let uid = b.default_device(Direction::Output)?.ok_or("no output device")?;
     println!("digital silence to {} for {seconds} s per size", b.device(&uid)?.name);
     println!("asked  got  block  callbacks  overloads  rejected  worst callback  worst jitter  lead before playback (ms)  clock");
@@ -94,6 +97,9 @@ fn silence(seconds: f64, only: u32) -> Res {
         b.sleep(Duration::from_secs_f64(seconds));
         let (st, i) = (s.stats(), s.info().clone());
         drop(s);
+        if frames == 15 || only != 0 {
+            println!("{}", i.detail);
+        }
         let l = *lead.lock().unwrap();
         println!(
             "{frames:5} {:4} {:6} {:10} {:10} {:9} {:12.3} ms {:10.3} ms   {:.2} .. {:.2} (buffer+safety {:.2})   {:+.1} ppm",
@@ -135,9 +141,9 @@ fn session(seconds: f64, block: usize, ppm: f64, normal_priority: bool) -> Res {
     let (tap, heard) = ring(1 << 23);
     let origin = tap.end();
     let tone = Arc::new(|t: f64| (0.5 * (std::f64::consts::TAU * HZ * t).sin()) as f32);
-    let mut hal = CoreAudio::new();
+    let mut hal = NativeBackend::new();
     if normal_priority {
-        hal.worker_priority = coreaudio::WorkerPriority::UserInteractive;
+        hal.worker_priority = WorkerPriority::UserInteractive;
     }
     println!("block {block}, worker {:?}", hal.worker_priority);
     let b = Arc::new(Synthetic::new(hal, ppm, tone, Some(tap)));
@@ -163,6 +169,7 @@ fn session(seconds: f64, block: usize, ppm: f64, normal_priority: bool) -> Res {
     }
     let (p, l) = (s.playout(Slot::Monitor), s.latency(Slot::Monitor).ok_or("not playing at the end")?);
     let (i, st) = s.output_stream(Slot::Monitor).map(|(i, s)| (i.clone(), s)).unwrap();
+    println!("{}", i.detail);
     println!("{}: {} frames, callbacks {}, overloads {}, rejected {}, worst callback {:.3} ms, worst jitter {:.3} ms", i.name, st.last_block_frames, st.callbacks, st.overloads, st.rejected, st.max_callback_seconds * 1e3, st.max_jitter_seconds * 1e3);
     println!("underruns {}, resyncs {}, engine skips {}", p.underruns, p.resyncs, s.engine().skips.load(std::sync::atomic::Ordering::Relaxed));
     ppms.sort_by(f64::total_cmp);
@@ -186,8 +193,31 @@ fn session(seconds: f64, block: usize, ppm: f64, normal_priority: bool) -> Res {
     Ok(())
 }
 
-fn hotplug() -> Res {
-    let b = Arc::new(Synthetic::new(CoreAudio::new(), 0.0, Arc::new(|_| 0.1), None));
+/// Windows offers no private test device, so a person has to provide the events.
+#[cfg(windows)]
+fn hotplug(seconds: f64) -> Res {
+    let b = Arc::new(Synthetic::new(NativeBackend::new(), 0.0, Arc::new(|_| 0.1), None));
+    let mut s = Session::new(b.clone(), Box::new(Busy { block: 480, seconds: 0.001, n: 0 }), SessionConfig::default())?;
+    s.set_input(Route::Uid(SYNTHETIC_MIC_UID.into()));
+    s.set_output(Slot::VirtualMic, Route::Off);
+    s.set_output(Slot::Monitor, Route::Default);
+    s.start();
+    println!("Within {seconds} s: unplug and replug headphones, change the default output, change the format of the device in Sound settings. Silence follows the default output.");
+    let mut switches = 0;
+    for _ in 0..(seconds / 0.02) as usize {
+        b.sleep(Duration::from_millis(20));
+        for n in s.tick() {
+            switches += matches!(n, Notice::Output(..)) as u32;
+            println!("  notice {n:?}, now {:?}", s.output_stream(Slot::Monitor).map(|x| x.0.detail.clone()));
+        }
+    }
+    println!("{switches} changes seen, playing at the end: {}", s.playout(Slot::Monitor).state == PlayoutState::Playing);
+    if switches > 1 && s.playout(Slot::Monitor).state == PlayoutState::Playing { Ok(()) } else { Err("no change was seen, or no recovery".into()) }
+}
+
+#[cfg(target_os = "macos")]
+fn hotplug(_seconds: f64) -> Res {
+    let b = Arc::new(Synthetic::new(NativeBackend::new(), 0.0, Arc::new(|_| 0.1), None));
     let speakers = b.default_device(Direction::Output)?.ok_or("no output device")?;
     let events = b.events()?;
     let mut s = Session::new(b.clone(), Box::new(Busy { block: 480, seconds: 0.001, n: 0 }), SessionConfig::default())?;
@@ -246,7 +276,7 @@ fn cycle(count: usize) -> Res {
             self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
-    let b = CoreAudio::new();
+    let b = NativeBackend::new();
     let uid = b.default_device(Direction::Output)?.ok_or("no output device")?;
     let freed = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (mut callbacks, mut rejected, mut slowest) = (0, 0, [0.0f64; 2]);
@@ -268,7 +298,7 @@ fn cycle(count: usize) -> Res {
 }
 
 fn watch(seconds: f64) -> Res {
-    let b = CoreAudio::new();
+    let b = NativeBackend::new();
     let rx = b.events()?;
     let end = host_now() + seconds;
     while host_now() < end {
@@ -279,12 +309,33 @@ fn watch(seconds: f64) -> Res {
     Ok(())
 }
 
+fn cable(seconds: f64, sink: Option<&String>) -> Res {
+    let b = NativeBackend::new();
+    let all = b.cables()?;
+    let c = match sink {
+        Some(u) => all.iter().find(|c| c.sink == *u),
+        None => all.iter().find(|c| c.known),
+    };
+    let c = c.ok_or("no virtual microphone found; see 'devices' for what is installed")?;
+    println!("{}: the system may ask for microphone access. No real microphone is used.", c.name);
+    let r = probe::test_cable(&b, c, seconds)?;
+    println!("into  {}: {:?}\nout of {}: {:?}", r.sink.detail, r.played, r.mic.detail, r.captured);
+    match r.latency {
+        Some(l) => println!("time in the cable {:.2} ms, volume {:.3}, largest deviation from the tone {:.4}", l * 1e3, r.gain, r.distortion),
+        None => println!("nothing arrived; is the volume of either end at zero, or microphone access denied?"),
+    }
+    if r.is_clean() { Ok(()) } else { Err("the cable does not deliver the tone unharmed".into()) }
+}
+
 /// Numbered frames: every sample says when it was sent.
+#[cfg(target_os = "macos")]
 struct Count(u64);
 /// Exact in f32 and quiet enough if it ever reached a loudspeaker by mistake.
+#[cfg(target_os = "macos")]
 fn code(n: u64) -> f32 {
     ((n % 65521) as f32 + 1.0) / 16_777_216.0
 }
+#[cfg(target_os = "macos")]
 impl OutputSource for Count {
     fn render(&mut self, t: &BlockTime, mono: &mut [f32]) {
         for (i, x) in mono.iter_mut().enumerate() {
@@ -293,7 +344,9 @@ impl OutputSource for Count {
         self.0 += mono.len() as u64;
     }
 }
+#[cfg(target_os = "macos")]
 struct Record(ring::RingWriter, Arc<clock::ClockCell>, bool);
+#[cfg(target_os = "macos")]
 impl InputSink for Record {
     fn capture(&mut self, t: &BlockTime, x: &[f32]) {
         if !self.2 {
@@ -304,8 +357,9 @@ impl InputSink for Record {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn vmic(seconds: f64) -> Res {
-    let b = CoreAudio::new();
+    let b = NativeBackend::new();
     let (mic, sink) = (b.device(VIRTUAL_MIC_UID), b.device(VIRTUAL_SINK_UID));
     let (Ok(mic), Ok(sink)) = (mic, sink) else {
         return Err("'Voice Changer Mic' is not installed (or the Mac needs a restart). See driver/install.sh".into());

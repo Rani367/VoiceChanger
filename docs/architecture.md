@@ -1,0 +1,55 @@
+# Architecture
+
+One Rust workspace, first-class on macOS and Windows. Platform code lives only in `vc-audio`, in the
+window layer of `vc-ui`, and in `app/src/platform`. Everything else is portable and tested on both.
+
+```text
+ mic -> vc-audio -> [ clean-up -> neural voice -> shape -> character -> loudness -> limiter ] -> vc-audio -> virtual mic
+                      vc-dsp      vc-voice        vc-dsp   vc-dsp       vc-dsp                          \-> headphones
+                                                                      soundboard mixes in after the voice
+ vc-core owns the graph, the library, files, takes, settings.   vc-ui draws.   app joins them.
+```
+
+| Crate | Owns | Must not know about |
+|---|---|---|
+| `vc-audio` | devices, clocks, drift, latency | voices, UI |
+| `vc-dsp` | signal processing on `&mut [f32]` | threads, files, devices |
+| `vc-voice` | voice types, neural engines, voice library data | devices, UI |
+| `vc-core` | commands, state, jobs, persistence, the live graph | pixels, windows |
+| `vc-ui` | renderer, motion, widgets | audio, voices |
+| `app` | screens, windows, tray, hotkeys, packaging | DSP details |
+
+## Rules every crate follows
+
+1. **Never leak the real voice.** Any fault, voice switch, device change, overload or quit gives silence.
+   The only path for the original voice is the explicit "Speak as me" control.
+2. Audio inside the graph is mono `f32` at 48 kHz, nominal range -1..1, in blocks. No allocation, locks,
+   logging or file access in anything called per block after `prepare`/`warm_up`.
+3. Every processor reports its latency in samples, and a test proves the number with an impulse or a chirp.
+4. Every live parameter change is smoothed (10-30 ms) or crossfaded. No clicks, tested.
+5. Loudness is matched: turning any effect on or off changes loudness by at most 0.5 LU.
+6. Nothing goes to the network. No accounts, telemetry or downloads at run time.
+7. Errors are values with a cause and one action that fixes them. No `unwrap` on anything a user can cause.
+8. Tests run without a microphone, speakers, a GPU or network, in seconds, on both systems.
+
+## Contracts
+
+* `vc_audio::Processor`: the live graph implements it. Two output buses are needed (what others hear,
+  what I hear), because the soundboard and monitoring have separate volumes.
+* `vc_voice::LiveEngine` / `FileEngine`: see `crates/vc-voice/src/lib.rs`. `vc-core` uses only these, so
+  it is built and tested with `vc_voice::mock`.
+* `vc_dsp::Block`: every in-place processor.
+* `vc_core::Core`: the UI sends `Command`s, reads an immutable `Arc<State>` snapshot, reads meters from
+  atomics, and gets a wake-up call when something changed. The UI never blocks on the core, the core
+  never waits for the UI, and audio waits for neither.
+
+## Product decisions
+
+* Hue is pitch: red for deep voices, violet for high ones, everywhere.
+* First run needs only the microphone: read one line, hear it in six voices, pick one. The virtual
+  microphone is a separate, skippable step.
+* Pitch is matched automatically from the user's median pitch to the voice's. The slider is an offset.
+* "Hear myself" is off by default and guarded when sound goes to speakers.
+* Bundled voices have invented names and a provenance page. Cloning asks for a consent phrase read live.
+  No voices of public figures.
+* Exported files carry a "synthetic voice" tag in their metadata.

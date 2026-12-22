@@ -22,13 +22,16 @@ pub enum Route {
     Off,
     /// Follow the system default device.
     Default,
+    /// The playback end of the installed virtual microphone: the driver in `driver/` on macOS, a
+    /// known virtual cable on Windows. Silent while there is none. Outputs only.
+    VirtualMic,
     /// One device by UID. While it is unplugged the route is silent, and it resumes on return.
     Uid(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
-    /// The hidden output behind "Voice Changer Mic".
+    /// The output behind the microphone that other apps select.
     VirtualMic = 0,
     /// What the user hears of themselves.
     Monitor = 1,
@@ -64,6 +67,10 @@ pub enum Notice {
     Output(Slot, Option<String>),
     /// The system default input is our own virtual mic; this device is used instead.
     OwnMicAvoided(String),
+    /// The system plays everything into our virtual microphone (this cable), so listeners would hear
+    /// it all. Installing a virtual cable on Windows can cause this. The user must pick another
+    /// default output.
+    CableIsDefaultOutput(String),
     /// A Bluetooth microphone forces the headset into its low-quality call mode.
     BluetoothInput(String),
     Failed(AudioError),
@@ -94,6 +101,8 @@ impl LatencyReport {
 
 struct Open {
     stream: Box<dyn Stream>,
+    /// The device's rate when the stream was opened. An exclusive stream may run at another one.
+    device_rate: f64,
     callbacks: u64,
     progress_at: f64,
 }
@@ -113,7 +122,8 @@ pub struct Session {
     engine_shared: Arc<EngineShared>,
     worker: Box<dyn Worker>,
     engine_failed: bool,
-    ring: RingReader,
+    /// One per [`Slot`].
+    rings: [RingReader; 2],
     clock: Arc<ClockCell>,
     input_route: Route,
     input: Option<Open>,
@@ -123,12 +133,11 @@ pub struct Session {
     dirty_since: Option<f64>,
     retry_at: f64,
     notices: Vec<Notice>,
+    cable_is_default: bool,
+    /// Errors already reported and not solved since. Opening is tried again every second.
+    failures: Vec<AudioError>,
     /// Device names last reported: input, then outputs.
     told: [Option<String>; 3],
-}
-
-fn is_ours(uid: &str) -> bool {
-    uid == VIRTUAL_MIC_UID || uid == VIRTUAL_SINK_UID
 }
 
 impl Session {
@@ -139,11 +148,11 @@ impl Session {
         let algorithm = processor.latency_frames() as f64 / cfg.engine_rate;
         // 0.7 s at 192 kHz, 2.7 s at 48 kHz.
         let (in_writer, in_reader) = ring(1 << 17);
-        let (out_writer, out_reader) = ring((2.0 * cfg.engine_rate) as usize);
+        let [(others, others_out), (me, me_out)] = [(); 2].map(|_| ring((2.0 * cfg.engine_rate) as usize));
         let (in_clock, out_clock) = (Arc::new(ClockCell::default()), Arc::new(ClockCell::default()));
         let (capture_shared, engine_shared) = (Arc::new(CaptureShared::default()), Arc::new(EngineShared::default()));
         let capture = Capture { writer: in_writer, clock: in_clock.clone(), shared: capture_shared.clone(), epoch: 0, start: 0.0 };
-        let work = EngineWork::new(processor, cfg.engine_rate, cfg.max_backlog, in_reader, in_clock, out_writer, out_clock.clone(), engine_shared.clone());
+        let work = EngineWork::new(processor, cfg.engine_rate, cfg.max_backlog, in_reader, in_clock, [others, me], out_clock.clone(), engine_shared.clone());
         let output = |route| Output { route, shared: PlayoutShared::new(1.0), open: None };
         Ok(Self {
             events: backend.events()?,
@@ -151,10 +160,10 @@ impl Session {
             backend, cfg, algorithm,
             capture: Arc::new(Mutex::new(Some(capture))),
             capture_shared, engine_shared, engine_failed: false,
-            ring: out_reader, clock: out_clock,
+            rings: [others_out, me_out], clock: out_clock,
             input_route: Route::Default, input: None,
-            outputs: [output(Route::Uid(VIRTUAL_SINK_UID.into())), output(Route::Off)],
-            running: false, dirty_since: None, retry_at: f64::INFINITY, notices: Vec::new(), told: [None, None, None],
+            outputs: [output(Route::VirtualMic), output(Route::Off)],
+            running: false, dirty_since: None, retry_at: f64::INFINITY, notices: Vec::new(), cable_is_default: false, failures: Vec::new(), told: [None, None, None],
         })
     }
 
@@ -322,37 +331,36 @@ impl Session {
         self.backend.sleep(Duration::from_secs_f64(rest));
     }
 
-    fn wanted_input(&mut self) -> Option<DeviceInfo> {
-        let uid = match &self.input_route {
+    fn wanted_output(&self, slot: Slot, cables: &[Cable]) -> Option<DeviceInfo> {
+        let uid = match &self.outputs[slot as usize].route {
             Route::Off => return None,
             Route::Uid(u) => u.clone(),
-            Route::Default => self.backend.default_device(Direction::Input).ok()??,
+            Route::Default => self.backend.default_device(Direction::Output).ok()??,
+            Route::VirtualMic => cables.iter().find(|c| c.known)?.sink.clone(),
         };
-        if !is_ours(&uid) {
-            return self.backend.device(&uid).ok().filter(|d| d.input.is_some());
+        self.backend.device(&uid).ok().filter(|d| d.output.is_some())
+    }
+
+    /// `mics` are the microphones that carry our own output: listening to them would be a loop.
+    /// The flag says that the system default is one of them and another device was chosen.
+    fn wanted_input(&self, mics: &[&str]) -> (Option<DeviceInfo>, bool) {
+        let uid = match &self.input_route {
+            Route::Off | Route::VirtualMic => return (None, false),
+            Route::Uid(u) => Some(u.clone()),
+            Route::Default => self.backend.default_device(Direction::Input).ok().flatten(),
+        };
+        // Compare what the device calls itself: a remembered id may be an older name for it.
+        let Some(d) = uid.and_then(|u| self.backend.device(&u).ok()) else { return (None, false) };
+        if !mics.contains(&d.uid.as_str()) {
+            return (d.input.is_some().then_some(d), false);
         }
-        // Listening to our own output would be a loop. Prefer the built-in microphone.
-        let all = self.backend.devices().ok()?;
-        let mut others: Vec<_> = all.into_iter().filter(|d| d.input.is_some() && !is_ours(&d.uid)).collect();
+        let mut others: Vec<_> = self.backend.devices().unwrap_or_default().into_iter().filter(|d| d.input.is_some() && !mics.contains(&d.uid.as_str())).collect();
         others.sort_by_key(|d| match d.transport {
             Transport::BuiltIn => 0,
             Transport::Usb => 1,
             _ => 2,
         });
-        others.into_iter().next()
-    }
-
-    fn wanted_output(&self, slot: Slot) -> Option<DeviceInfo> {
-        let uid = match &self.outputs[slot as usize].route {
-            Route::Off => return None,
-            Route::Uid(u) => u.clone(),
-            Route::Default => self.backend.default_device(Direction::Output).ok()??,
-        };
-        // The monitor must never feed the virtual mic a second copy.
-        if slot == Slot::Monitor && is_ours(&uid) {
-            return None;
-        }
-        self.backend.device(&uid).ok().filter(|d| d.output.is_some())
+        (others.into_iter().next(), self.input_route == Route::Default)
     }
 
     /// Makes the open streams match the routes.
@@ -361,11 +369,26 @@ impl Session {
         self.retry_at = f64::INFINITY;
         let fits = |o: &Option<Open>, want: &Option<DeviceInfo>| match (o, want) {
             (None, None) => true,
-            (Some(o), Some(w)) => o.stream.info().uid == w.uid && o.stream.info().rate == w.rate,
+            (Some(o), Some(w)) => o.stream.info().uid == w.uid && o.device_rate == w.rate,
             _ => false,
         };
-        let want_in = if self.running { self.wanted_input() } else { None };
-        let want_out = SLOTS.map(|s| if self.running { self.wanted_output(s) } else { None });
+        let cables = if self.running { self.backend.cables().unwrap_or_default() } else { Vec::new() };
+        let mut want_out = SLOTS.map(|s| if self.running { self.wanted_output(s, &cables) } else { None });
+        // The monitor must never feed the virtual mic a second copy.
+        let twice = want_out[1].as_ref().is_some_and(|m| m.uid == VIRTUAL_SINK_UID || want_out[0].as_ref().is_some_and(|v| v.uid == m.uid));
+        if twice {
+            want_out[1] = None;
+        }
+        let fed = |c: &&Cable| want_out.iter().flatten().any(|o| o.uid == c.sink);
+        let default_out = if self.running { self.backend.default_device(Direction::Output).ok().flatten() } else { None };
+        let bad = cables.iter().find(|c| fed(c) && default_out.as_ref() == Some(&c.sink));
+        if let Some(c) = bad.filter(|_| !self.cable_is_default) {
+            self.notices.push(Notice::CableIsDefaultOutput(c.name.clone()));
+        }
+        self.cable_is_default = bad.is_some();
+        let mut mics: Vec<&str> = cables.iter().filter(fed).map(|c| c.mic.as_str()).collect();
+        mics.push(VIRTUAL_MIC_UID);
+        let (want_in, avoided) = if self.running { self.wanted_input(&mics) } else { (None, false) };
         let change_in = !fits(&self.input, &want_in);
         let change_out = SLOTS.map(|s| !fits(&self.outputs[s as usize].open, &want_out[s as usize]));
 
@@ -379,7 +402,7 @@ impl Session {
                 match self.open_input(&w) {
                     Ok(o) => {
                         self.input = Some(o);
-                        if matches!(self.input_route, Route::Default) && self.backend.default_device(Direction::Input).ok().flatten().is_some_and(|u| is_ours(&u)) {
+                        if avoided {
                             self.notices.push(Notice::OwnMicAvoided(w.name.clone()));
                         }
                         if w.transport == Transport::Bluetooth {
@@ -403,15 +426,21 @@ impl Session {
             }
             self.outputs[i].shared.enabled.store(true, Relaxed);
         }
+        if self.retry_at.is_infinite() {
+            self.failures.clear();
+        }
     }
 
     fn failed(&mut self, e: AudioError) {
-        self.notices.push(Notice::Failed(e));
+        if !self.failures.contains(&e) {
+            self.notices.push(Notice::Failed(e.clone()));
+            self.failures.push(e);
+        }
         self.retry_at = self.backend.now() + 1.0;
     }
 
-    fn opened(&self, stream: Box<dyn Stream>) -> Open {
-        Open { stream, callbacks: 0, progress_at: self.backend.now() }
+    fn opened(&self, stream: Box<dyn Stream>, d: &DeviceInfo) -> Open {
+        Open { stream, device_rate: d.rate, callbacks: 0, progress_at: self.backend.now() }
     }
 
     fn open_input(&self, d: &DeviceInfo) -> Result<Open> {
@@ -423,7 +452,7 @@ impl Session {
             // Unreachable while `self.input` is dropped first; stay silent rather than panic.
             None => Box::new(Ignore),
         });
-        Ok(self.opened(self.backend.open_input(&cfg, make)?))
+        Ok(self.opened(self.backend.open_input(&cfg, make)?, d))
     }
 
     fn open_output(&self, slot: Slot, d: &DeviceInfo) -> Result<Open> {
@@ -431,8 +460,8 @@ impl Session {
         let shared = self.outputs[slot as usize].shared.clone();
         shared.enabled.store(true, Relaxed);
         let make: MakeOutput<'_> =
-            Box::new(|i| Box::new(Playout::new(self.ring.clone(), self.clock.clone(), shared, self.cfg.playout, i, self.cfg.engine_rate)));
-        Ok(self.opened(self.backend.open_output(&cfg, make)?))
+            Box::new(|i| Box::new(Playout::new(self.rings[slot as usize].clone(), self.clock.clone(), shared, self.cfg.playout, i, self.cfg.engine_rate)));
+        Ok(self.opened(self.backend.open_output(&cfg, make)?, d))
     }
 }
 

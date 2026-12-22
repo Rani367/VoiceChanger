@@ -1,0 +1,369 @@
+//! What went wrong or needs attention, in the user's words, each with one action that helps.
+
+use crate::{
+    codec::FileError,
+    command::Command,
+    state::{Choice, Light, TakeId},
+};
+use std::path::PathBuf;
+use vc_voice::{Quality, VoiceId};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notice {
+    pub id: u64,
+    pub problem: Problem,
+}
+
+/// The one action of a notice.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fix {
+    /// The core can do it: send [`Command::Fix`].
+    Do(Box<Command>),
+    /// Only the app can do it.
+    App(AppAction),
+    /// Nothing to do but to know it.
+    Close,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AppAction {
+    AskForMicrophone,
+    OpenMicrophoneSettings,
+    OpenSoundSettings,
+    InstallVirtualMic,
+    RestartAudio,
+    RestartComputer,
+    /// How to pick the virtual microphone in Discord, Zoom and others.
+    ShowAppGuide,
+    ShowVoices,
+    ShowHotkeys,
+    /// Show a file or folder in Finder or Explorer.
+    Reveal(PathBuf),
+    ChooseSoundFile,
+    Reinstall,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Microphone = 0,
+    Voice = 1,
+    Output = 2,
+    /// Not part of the live path.
+    Other = 3,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Problem {
+    // Microphone
+    MicNotAsked,
+    MicDenied,
+    /// Digital silence from this microphone.
+    MicDead(String),
+    NoMicrophone,
+    MicBusy(String),
+    /// Our own virtual microphone cannot be the input.
+    MicIsOurs,
+    BluetoothMic { name: String, better: Option<Choice> },
+    /// The chosen microphone is gone; `using` steps in until it is back.
+    MicLost { name: String, using: Option<String> },
+    TooQuiet,
+    Clipping,
+    Noisy,
+    // Voice
+    NoVoice,
+    VoiceFailed { voice: VoiceId, name: String, why: String },
+    ModelDamaged(String),
+    /// The computer could not keep up; the block is larger now.
+    Overloaded,
+    /// The same, but there is no larger block. `lighter` needs less computing.
+    TooSlow { lighter: Option<Quality> },
+    EngineCrashed,
+    FarPitch { semitones: f32 },
+    // Output
+    NoVirtualMic,
+    InstallFailed(String),
+    NotLoaded,
+    NeedsRestart,
+    OtherCable { name: String, uid: String },
+    Outdated,
+    NobodyListens { name: String },
+    /// All sound of the computer goes into the virtual microphone.
+    CableIsDefaultOutput(String),
+    OutputFailed(String),
+    HeadphonesLost(String),
+    HearNeedsHeadphones { name: String, uid: String },
+    HearTooLate { ms: u32 },
+    Howl,
+    // Rest
+    SettingsRepaired(PathBuf),
+    CannotSave { why: FileError, folder: PathBuf },
+    TakeUnreadable(PathBuf),
+    RecordingFailed(String),
+    FileFailed { id: u32, name: String, why: String },
+    Saved { name: String, path: PathBuf },
+    TakeDeleted(TakeId),
+    /// A file the user picked: a sound, a take or a sample.
+    Unusable { name: String, why: String },
+    ShortcutTaken { with: String },
+    CannotDo(String),
+}
+
+impl Problem {
+    pub fn part(&self) -> Part {
+        use Problem::*;
+        match self {
+            MicNotAsked | MicDenied | MicDead(_) | NoMicrophone | MicBusy(_) | MicIsOurs | BluetoothMic { .. } | MicLost { .. } | TooQuiet | Clipping | Noisy => Part::Microphone,
+            NoVoice | VoiceFailed { .. } | ModelDamaged(_) | Overloaded | TooSlow { .. } | EngineCrashed | FarPitch { .. } => Part::Voice,
+            NoVirtualMic | InstallFailed(_) | NotLoaded | NeedsRestart | OtherCable { .. } | Outdated | NobodyListens { .. } | CableIsDefaultOutput(_)
+            | OutputFailed(_) | HeadphonesLost(_) | HearNeedsHeadphones { .. } | HearTooLate { .. } | Howl => Part::Output,
+            SettingsRepaired(_) | CannotSave { .. } | TakeUnreadable(_) | RecordingFailed(_) | FileFailed { .. } | Saved { .. } | TakeDeleted(_) | Unusable { .. }
+            | ShortcutTaken { .. } | CannotDo(_) => Part::Other,
+        }
+    }
+
+    /// Red: nobody hears the voice. Amber: it works, but not as it should. Green: good news.
+    pub fn light(&self) -> Light {
+        use Problem::*;
+        match self {
+            MicNotAsked | MicDenied | MicDead(_) | NoMicrophone | MicBusy(_) | NoVoice | ModelDamaged(_) | EngineCrashed | NoVirtualMic | InstallFailed(_)
+            | NotLoaded | NeedsRestart | OtherCable { .. } | CableIsDefaultOutput(_) | OutputFailed(_) | CannotSave { .. } | RecordingFailed(_) => Light::Red,
+            Saved { .. } | TakeDeleted(_) => Light::Green,
+            _ => Light::Amber,
+        }
+    }
+
+    /// Seconds until news disappears by itself. `None`: stays until it is solved or dismissed.
+    pub fn expires(&self) -> Option<f64> {
+        use Problem::*;
+        match self {
+            Saved { .. } | TakeDeleted(_) | ShortcutTaken { .. } | CannotDo(_) | FarPitch { .. } | MicIsOurs | Unusable { .. } => Some(8.0),
+            Howl | Overloaded => Some(20.0),
+            _ => None,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        use Problem::*;
+        match self {
+            MicNotAsked => "Allow the microphone".into(),
+            MicDenied => "The microphone is blocked".into(),
+            MicDead(m) => format!("We are getting silence from {m}"),
+            NoMicrophone => "No microphone found".into(),
+            MicBusy(m) => format!("Another program keeps {m} to itself"),
+            MicIsOurs => "That is our own virtual microphone".into(),
+            BluetoothMic { name, .. } => format!("{name} sounds better as headphones only"),
+            MicLost { name, .. } => format!("{name} was unplugged"),
+            TooQuiet => "You are very quiet".into(),
+            Clipping => "You are too loud for the microphone".into(),
+            Noisy => "There is a lot of noise around you".into(),
+            NoVoice => "Pick a voice first".into(),
+            VoiceFailed { name, .. } => format!("{name} could not be loaded"),
+            ModelDamaged(_) => "A voice model is damaged".into(),
+            Overloaded => "Your computer could not keep up".into(),
+            TooSlow { .. } => "This quality is too much for your computer right now".into(),
+            EngineCrashed => "The voice stopped working".into(),
+            FarPitch { semitones } => format!("This voice is {} than yours", if *semitones > 0.0 { "much higher" } else { "much deeper" }),
+            NoVirtualMic => "Other apps cannot hear you yet".into(),
+            InstallFailed(_) => "The virtual microphone was not installed".into(),
+            NotLoaded => "The virtual microphone is installed but not running".into(),
+            NeedsRestart => "Restart to finish the installation".into(),
+            OtherCable { name, .. } => format!("{name} can carry your voice"),
+            Outdated => "The virtual microphone needs an update".into(),
+            NobodyListens { name } => format!("No app is using {name} yet"),
+            CableIsDefaultOutput(name) => format!("Everything your computer plays goes into {name}"),
+            OutputFailed(_) => "Sound cannot be played".into(),
+            HeadphonesLost(name) => format!("{name} disconnected"),
+            HearNeedsHeadphones { .. } => "Plug in headphones to hear yourself".into(),
+            HearTooLate { ms } => format!("You would hear yourself {ms} ms late"),
+            Howl => "Feedback was stopped".into(),
+            SettingsRepaired(_) => "Your settings were damaged and have been repaired".into(),
+            CannotSave { .. } => "Your changes cannot be saved".into(),
+            TakeUnreadable(_) => "A take cannot be read".into(),
+            RecordingFailed(_) => "The recording was not saved".into(),
+            FileFailed { name, .. } => format!("{name} was not converted"),
+            Saved { name, .. } => format!("Saved {name}"),
+            TakeDeleted(_) => "Take deleted".into(),
+            Unusable { name, .. } => format!("{name} cannot be used"),
+            ShortcutTaken { with } => format!("That shortcut is taken: {with}"),
+            CannotDo(what) => what.clone(),
+        }
+    }
+
+    pub fn detail(&self) -> String {
+        use Problem::*;
+        match self {
+            MicNotAsked => "Your voice stays on this computer.".into(),
+            MicDenied => "The system does not let this app use the microphone.".into(),
+            MicDead(_) => "It may be switched off, or the system blocks it for this app.".into(),
+            NoMicrophone => "Plug one in. It is used as soon as it appears.".into(),
+            MicBusy(_) => "Close that program or pick another microphone.".into(),
+            MicIsOurs => "Listening to it would make a loop.".into(),
+            BluetoothMic { better: Some(Choice::Device { name, .. }), .. } => format!("Its microphone switches to telephone quality and adds delay. {name} is better."),
+            BluetoothMic { .. } => "Its microphone switches to telephone quality and adds delay.".into(),
+            MicLost { using: Some(u), .. } => format!("Using {u} until it is back."),
+            MicLost { .. } => "Others hear silence until it is back.".into(),
+            TooQuiet => "Come closer to the microphone or raise its level.".into(),
+            Clipping => "Lower the input level or move back a little.".into(),
+            Noisy => "Strong noise removal helps the voice stay clear.".into(),
+            NoVoice => "Others hear silence until you do.".into(),
+            VoiceFailed { why, .. } => format!("{why} The previous voice stays."),
+            ModelDamaged(why) => format!("Install the app again to repair it. ({why})"),
+            Overloaded => "The delay is a little longer now, so nothing crackles.".into(),
+            TooSlow { .. } => "Close heavy programs or use a lighter quality.".into(),
+            EngineCrashed => "Others hear silence. Your real voice was not sent.".into(),
+            FarPitch { semitones } => format!("Moving your pitch by {:.0} semitones may sound less natural.", semitones.abs()),
+            NoVirtualMic => "Install the virtual microphone to use your voice in calls and games.".into(),
+            InstallFailed(why) => why.clone(),
+            NotLoaded => "Restarting the system's audio brings it back. Sound pauses for a second.".into(),
+            NeedsRestart => "The virtual microphone appears after a restart.".into(),
+            OtherCable { .. } => "It is already installed, so you can start without our own.".into(),
+            Outdated => "The installed one still works, but this version brings a newer one.".into(),
+            NobodyListens { name } => format!("Choose {name} as the microphone in your call or game."),
+            CableIsDefaultOutput(_) => "Others would hear it all. Choose your speakers as the system's output.".into(),
+            OutputFailed(why) => why.clone(),
+            HeadphonesLost(_) => "You no longer hear yourself, so nothing feeds back.".into(),
+            HearNeedsHeadphones { name, .. } => format!("{name} would feed back into the microphone."),
+            HearTooLate { .. } => "That makes speaking hard. Record something and play it back instead.".into(),
+            Howl => "Your headphones reached the microphone, so \"Hear myself\" was switched off.".into(),
+            SettingsRepaired(_) => "The damaged file was kept.".into(),
+            CannotSave { why, .. } => why.to_string(),
+            TakeUnreadable(p) => format!("{} was left as it is.", p.display()),
+            RecordingFailed(why) | FileFailed { why, .. } | Unusable { why, .. } => why.clone(),
+            Saved { path, .. } => path.display().to_string(),
+            TakeDeleted(_) => "It is removed for good when the app starts next.".into(),
+            ShortcutTaken { .. } => "Choose another one.".into(),
+            CannotDo(_) => String::new(),
+        }
+    }
+
+    /// Text of the button, and what it does.
+    pub fn fix(&self) -> (&'static str, Fix) {
+        use AppAction::*;
+        use Problem::*;
+        let run = |label, c| (label, Fix::Do(Box::new(c)));
+        let app = |label, a| (label, Fix::App(a));
+        match self {
+            MicNotAsked => app("Allow", AskForMicrophone),
+            MicDenied | MicDead(_) => app("Open settings", OpenMicrophoneSettings),
+            NoMicrophone => app("Open sound settings", OpenSoundSettings),
+            MicBusy(_) => run("Try again", Command::Power(true)),
+            MicIsOurs => run("Use the default", Command::Microphone(Choice::System)),
+            BluetoothMic { better, .. } => run("Switch microphone", Command::Microphone(better.clone().unwrap_or_default())),
+            MicLost { .. } => run("Keep this one", Command::Microphone(Choice::System)),
+            TooQuiet | Clipping => app("Open sound settings", OpenSoundSettings),
+            Noisy => run("Remove noise", Command::SetCleanup(crate::chain::Cleanup::Strong)),
+            NoVoice => app("Show voices", ShowVoices),
+            VoiceFailed { voice, .. } => run("Try again", Command::Choose(voice.clone())),
+            ModelDamaged(_) => app("Install again", Reinstall),
+            Overloaded => run("Less delay", Command::LessDelay),
+            TooSlow { lighter } => run("Use a lighter quality", Command::SetQuality(Some(lighter.unwrap_or(Quality::Fastest)))),
+            EngineCrashed => run("Start again", Command::Power(true)),
+            FarPitch { .. } => app("Closer voices", ShowVoices),
+            NoVirtualMic | InstallFailed(_) => app("Install", InstallVirtualMic),
+            NotLoaded => app("Restart audio", RestartAudio),
+            NeedsRestart => app("Restart", RestartComputer),
+            OtherCable { uid, .. } => run("Use it", Command::UseCable(Some(uid.clone()))),
+            Outdated => app("Update", InstallVirtualMic),
+            NobodyListens { .. } => app("Show me how", ShowAppGuide),
+            CableIsDefaultOutput(_) => app("Open sound settings", OpenSoundSettings),
+            OutputFailed(_) => run("Try again", Command::Power(true)),
+            HeadphonesLost(_) => run("Use the default", Command::Headphones(Choice::System)),
+            HearNeedsHeadphones { uid, .. } => run("These are headphones", Command::Private { uid: uid.clone(), private: true }),
+            HearTooLate { .. } => run("Record", Command::Record(true)),
+            Howl => run("Turn on again", Command::HearMyself { on: true, anyway: false }),
+            SettingsRepaired(p) | TakeUnreadable(p) => app("Show file", Reveal(p.clone())),
+            CannotSave { folder, .. } => app("Show folder", Reveal(folder.clone())),
+            RecordingFailed(_) => run("Record again", Command::Record(true)),
+            FileFailed { id, .. } => run("Try again", Command::RetryFile(*id)),
+            Saved { path, .. } => app("Show", Reveal(path.clone())),
+            TakeDeleted(id) => run("Undo", Command::RestoreTake(id.clone())),
+            Unusable { .. } => app("Choose another file", ChooseSoundFile),
+            ShortcutTaken { .. } => app("Shortcuts", ShowHotkeys),
+            CannotDo(_) => ("OK", Fix::Close),
+        }
+    }
+}
+
+/// The list in [`crate::State::notices`], kept short: one notice of each kind.
+#[derive(Default)]
+pub(crate) struct Notices {
+    entries: Vec<(Notice, f64)>,
+    /// The user has read these. They come back only after they were solved in between.
+    dismissed: Vec<Problem>,
+    next: u64,
+    pub changed: bool,
+}
+
+impl Notices {
+    pub fn raise(&mut self, problem: Problem, now: f64) {
+        let until = now + problem.expires().unwrap_or(f64::INFINITY);
+        if self.dismissed.contains(&problem) {
+            return;
+        }
+        let same = |p: &Problem| std::mem::discriminant(p) == std::mem::discriminant(&problem);
+        match self.entries.iter_mut().find(|(n, _)| same(&n.problem)) {
+            Some((n, _)) if n.problem == problem => {}
+            Some(entry) => {
+                self.next += 1;
+                *entry = (Notice { id: self.next, problem }, until);
+                self.changed = true;
+            }
+            None => {
+                self.next += 1;
+                self.entries.push((Notice { id: self.next, problem }, until));
+                self.changed = true;
+            }
+        }
+    }
+
+    pub fn clear(&mut self, which: impl Fn(&Problem) -> bool) {
+        self.dismissed.retain(|p| !which(p));
+        let before = self.entries.len();
+        self.entries.retain(|(n, _)| !which(&n.problem));
+        self.changed |= self.entries.len() != before;
+    }
+
+    /// Raises or clears a condition.
+    pub fn set(&mut self, on: bool, problem: Problem, now: f64) {
+        if on {
+            self.raise(problem, now);
+        } else {
+            self.clear(|p| std::mem::discriminant(p) == std::mem::discriminant(&problem));
+        }
+    }
+
+    pub fn has(&self, which: impl Fn(&Problem) -> bool) -> bool {
+        self.entries.iter().any(|(n, _)| which(&n.problem))
+    }
+
+    pub fn remove(&mut self, id: u64) -> Option<Notice> {
+        let i = self.entries.iter().position(|(n, _)| n.id == id)?;
+        self.changed = true;
+        Some(self.entries.remove(i).0)
+    }
+
+    pub fn dismiss(&mut self, id: u64) {
+        if let Some(n) = self.remove(id)
+            && n.problem.expires().is_none()
+        {
+            self.dismissed.push(n.problem);
+        }
+    }
+
+    pub fn expire(&mut self, now: f64) {
+        let before = self.entries.len();
+        self.entries.retain(|(_, until)| *until > now);
+        self.changed |= self.entries.len() != before;
+    }
+
+    /// Worst light of a part of the live path.
+    pub fn light(&self, part: Part) -> Option<Light> {
+        self.entries.iter().filter(|(n, _)| n.problem.part() == part).map(|(n, _)| n.problem.light()).max()
+    }
+
+    pub fn list(&self) -> Vec<Notice> {
+        let mut v: Vec<Notice> = self.entries.iter().map(|(n, _)| n.clone()).collect();
+        v.sort_by_key(|n| std::cmp::Reverse((n.problem.light(), n.id)));
+        v
+    }
+}

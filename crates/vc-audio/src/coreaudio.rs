@@ -1,6 +1,7 @@
 //! macOS HAL backend: one IOProc per device, no AudioUnit, no aggregate device.
 
-use crate::backend::*;
+pub use crate::common::WorkerPriority;
+use crate::{backend::*, common::*};
 use objc2_core_audio::*;
 use objc2_core_audio_types::{AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp, kAudioFormatFlagIsFloat, kAudioFormatLinearPCM};
 use objc2_core_foundation::{CFRetained, CFString};
@@ -12,7 +13,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::*},
-        mpsc::{Receiver, Sender, channel},
+        mpsc::{Receiver, channel},
     },
     time::Duration,
 };
@@ -211,29 +212,6 @@ fn describe(o: AudioObjectID) -> Result<DeviceInfo> {
 
 // ---- streams ------------------------------------------------------------------------------------
 
-type Subscribers = Arc<Mutex<Vec<Sender<DeviceEvent>>>>;
-
-fn broadcast(subs: &Subscribers, e: DeviceEvent) {
-    subs.lock().unwrap().retain(|s| s.send(e.clone()).is_ok());
-}
-
-#[derive(Default)]
-struct Counters {
-    callbacks: AtomicU64,
-    frames: AtomicU64,
-    overloads: AtomicU64,
-    rejected: AtomicU64,
-    max_callback: AtomicU64,
-    max_jitter: AtomicU64,
-    last_frames: AtomicU64,
-}
-
-fn raise(a: &AtomicU64, v: f64) {
-    if v > f64::from_bits(a.load(Relaxed)) {
-        a.store(v.to_bits(), Relaxed);
-    }
-}
-
 enum Client {
     In(Box<dyn InputSink>, u32),
     Out(Box<dyn OutputSource>, [u32; 2]),
@@ -423,16 +401,7 @@ impl Stream for HalStream {
         &self.info
     }
     fn stats(&self) -> StreamStats {
-        let c = &self.gate.counters;
-        StreamStats {
-            callbacks: c.callbacks.load(Relaxed),
-            frames: c.frames.load(Relaxed),
-            overloads: c.overloads.load(Relaxed),
-            rejected: c.rejected.load(Relaxed),
-            max_callback_seconds: f64::from_bits(c.max_callback.load(Relaxed)),
-            max_jitter_seconds: f64::from_bits(c.max_jitter.load(Relaxed)),
-            last_block_frames: c.last_frames.load(Relaxed) as u32,
-        }
+        self.gate.counters.stats()
     }
 }
 
@@ -492,17 +461,6 @@ fn check_format(device: AudioObjectID, d: Direction) -> Result<()> {
     Ok(())
 }
 
-/// How the engine's worker thread is scheduled.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WorkerPriority {
-    /// Real-time with the block length as its period. Waiting for a GPU or Neural Engine inside
-    /// `process` is fine; burning a core for more than half of the period is not.
-    #[default]
-    RealTime,
-    /// The highest normal priority.
-    UserInteractive,
-}
-
 #[derive(Clone, Default)]
 pub struct CoreAudio {
     subs: Subscribers,
@@ -534,7 +492,7 @@ impl CoreAudio {
         if e.buffer_frames as usize > MAX_FRAMES {
             return Err(AudioError::Unsupported(format!("buffer of {} frames", e.buffer_frames)));
         }
-        let info = StreamInfo { uid: now.uid.clone(), name: now.name.clone(), direction: d, transport: now.transport, rate: now.rate, clock_domain: now.clock_domain, endpoint: e };
+        let info = StreamInfo { uid: now.uid.clone(), name: now.name.clone(), direction: d, transport: now.transport, rate: now.rate, clock_domain: now.clock_domain, endpoint: e, detail: "HAL, 32-bit float".into() };
 
         let io = Box::into_raw(Box::new(UnsafeCell::new(Io { client: make(&info), mono: vec![0.0; MAX_FRAMES], last: 0.0, rate: info.rate })));
         let watch = Watch { uid: info.uid.clone(), rate: info.rate, channels: info.endpoint.channels, direction: d, subs: self.subs.clone() };
@@ -594,7 +552,16 @@ impl Backend for CoreAudio {
         })
     }
     fn spawn_worker(&self, name: &str, period: f64, work: Box<dyn Work>) -> Result<Box<dyn Worker>> {
-        Ok(Box::new(ThreadWorker::spawn(name, period, self.worker_priority, work)?))
+        let priority = self.worker_priority;
+        let enter = move || {
+            // SAFETY: affects only this thread.
+            unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
+            if priority == WorkerPriority::RealTime {
+                // The kernel accepts at most 50 ms of computation per period.
+                enter_real_time(period, (0.5 * period).min(0.05));
+            }
+        };
+        Ok(Box::new(ThreadWorker::spawn(name, host_now, enter, work)?))
     }
     fn events(&self) -> Result<Receiver<DeviceEvent>> {
         let (tx, rx) = channel();
@@ -638,61 +605,8 @@ unsafe extern "C-unwind" fn system_listener(_: AudioObjectID, n: u32, list: NonN
 
 // ---- threads ------------------------------------------------------------------------------------
 
-struct ThreadWorker {
-    thread: Option<std::thread::JoinHandle<()>>,
-    stop: Arc<AtomicBool>,
-    failed: Arc<AtomicBool>,
-}
-
-impl ThreadWorker {
-    fn spawn(name: &str, period: f64, priority: WorkerPriority, mut work: Box<dyn Work>) -> Result<Self> {
-        let (stop, failed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-        let (s, f) = (stop.clone(), failed.clone());
-        let body = move || {
-            // SAFETY: affects only this thread.
-            unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
-            if priority == WorkerPriority::RealTime {
-                // The kernel accepts at most 50 ms of computation per period.
-                make_real_time(period, (0.5 * period).min(0.05));
-            }
-            let r = catch_unwind(AssertUnwindSafe(|| {
-                while !s.load(Relaxed) {
-                    while !s.load(Relaxed) && work.prepare() {
-                        work.publish(host_now());
-                    }
-                    std::thread::park_timeout(Duration::from_millis(100));
-                }
-            }));
-            f.store(r.is_err(), Relaxed);
-        };
-        let thread = std::thread::Builder::new().name(name.into()).spawn(body).map_err(|e| AudioError::Os("thread", e.raw_os_error().unwrap_or(-1)))?;
-        Ok(Self { thread: Some(thread), stop, failed })
-    }
-}
-
-impl Worker for ThreadWorker {
-    fn waker(&self) -> Waker {
-        // On macOS this is an atomic swap, plus a semaphore signal when the thread sleeps.
-        let t = self.thread.as_ref().unwrap().thread().clone();
-        Arc::new(move || t.unpark())
-    }
-    fn failed(&self) -> bool {
-        self.failed.load(Relaxed)
-    }
-}
-
-impl Drop for ThreadWorker {
-    fn drop(&mut self) {
-        self.stop.store(true, Relaxed);
-        if let Some(t) = self.thread.take() {
-            t.thread().unpark();
-            let _ = t.join();
-        }
-    }
-}
-
 /// Gives the calling thread real-time scheduling for short periodic work. Seconds.
-pub fn make_real_time(period: f64, computation: f64) -> bool {
+pub fn enter_real_time(period: f64, computation: f64) -> bool {
     let t = |s: f64| (s / tick()) as u32;
     let mut p = libc::thread_time_constraint_policy_data_t { period: t(period), computation: t(computation), constraint: t(period), preemptible: 1 };
     // SAFETY: the policy struct matches the flavour and count.
@@ -838,24 +752,5 @@ mod tests {
         }
         assert_eq!(g.counters.callbacks.load(Relaxed), 0);
         drop(unsafe { Box::from_raw(io) });
-    }
-
-    #[test]
-    fn a_dead_worker_is_reported() {
-        struct Dies;
-        impl Work for Dies {
-            fn prepare(&mut self) -> bool {
-                panic!("test")
-            }
-            fn publish(&mut self, _: f64) {}
-        }
-        let w = ThreadWorker::spawn("t", 0.01, WorkerPriority::RealTime, Box::new(Dies)).unwrap();
-        for _ in 0..200 {
-            if w.failed() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("not reported");
     }
 }

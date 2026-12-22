@@ -511,6 +511,58 @@ fn devices_come_and_go() {
     assert_eq!(ALLOCATIONS.get(), 0);
 }
 
+/// The way it looks on Windows: the virtual microphone is a cable among ordinary devices, and
+/// installing it may have made it the default for everything.
+#[test]
+fn a_cable_is_used_and_never_listened_to() {
+    let sim = SimBackend::new(11);
+    let plug = |uid: &str, d, t| {
+        let mut x = SimDevice::new(uid, d, 48000.0);
+        x.info.transport = t;
+        sim.plug(x);
+    };
+    plug("cable out", Direction::Input, Transport::Virtual);
+    plug("cable in", Direction::Output, Transport::Virtual);
+    let cable = |sink: &str, mic: &str, known| Cable { sink: sink.into(), mic: mic.into(), name: mic.into(), known };
+    sim.set_cables(vec![cable("cable in", "cable out", true), cable("filter in", "filter out", false)]);
+    plug("filter out", Direction::Input, Transport::Virtual);
+    plug("filter in", Direction::Output, Transport::Virtual);
+    plug("speaker", Direction::Output, Transport::BuiltIn);
+    let mut s = Session::new(Arc::new(sim.clone()), Box::new(Through(480)), SessionConfig::default()).unwrap();
+    s.set_output(Slot::Monitor, Route::Default);
+    s.start();
+    let using = |s: &Session| (s.input_stream().map(|x| x.0.uid.clone()), s.output_stream(Slot::VirtualMic).map(|x| x.0.uid.clone()), s.output_stream(Slot::Monitor).map(|x| x.0.uid.clone()));
+    let n = run(&sim, &mut s, 1.0);
+    // No real microphone yet: the filter is the only input that is not our own.
+    assert_eq!(using(&s), (Some("filter out".into()), Some("cable in".into()), None), "{n:?}");
+    assert!(n.contains(&Notice::OwnMicAvoided("filter out".into())) && n.iter().filter(|n| **n == Notice::CableIsDefaultOutput("cable out".into())).count() == 1, "{n:?}");
+    // A real one arrives.
+    plug("mic", Direction::Input, Transport::BuiltIn);
+    run(&sim, &mut s, 1.0);
+    assert_eq!(using(&s).0, Some("mic".into()));
+    // The user repairs the default output: the monitor follows, and there is nothing to warn about.
+    sim.set_default(Direction::Output, "speaker");
+    let n = run(&sim, &mut s, 1.0);
+    assert_eq!(using(&s).2, Some("speaker".into()));
+    assert!(!n.iter().any(|n| matches!(n, Notice::CableIsDefaultOutput(_))));
+    // Somebody else's virtual microphone is a fine input, unless we play into it ourselves.
+    s.set_input(Route::Uid("filter out".into()));
+    assert_eq!(using(&s).0, Some("filter out".into()));
+    s.set_output(Slot::Monitor, Route::Uid("filter in".into()));
+    assert_eq!(using(&s), (Some("mic".into()), Some("cable in".into()), Some("filter in".into())));
+    // The monitor and the virtual microphone never share a device.
+    s.set_output(Slot::Monitor, Route::Uid("cable in".into()));
+    assert_eq!(using(&s).2, None);
+    // Without a known cable the slot stays silent instead of guessing.
+    sim.set_cables(vec![cable("filter in", "filter out", false)]);
+    s.set_output(Slot::Monitor, Route::Off);
+    assert_eq!(using(&s).1, None);
+    // Our own driver's microphone is refused even while nothing feeds it.
+    plug(VIRTUAL_MIC_UID, Direction::Input, Transport::Virtual);
+    s.set_input(Route::Uid(VIRTUAL_MIC_UID.into()));
+    assert_eq!(using(&s).0, Some("mic".into()));
+}
+
 #[test]
 fn start_and_stop_without_clicks() {
     let sim = usual(4);
@@ -555,6 +607,39 @@ fn broken_converter_output_is_contained() {
     assert!(s.engine().bad_samples.load(Relaxed) > 0);
 }
 
+/// What others hear and what the user hears are separate, and stay in step.
+#[test]
+fn two_buses() {
+    struct Split(Vec<f32>);
+    impl Processor for Split {
+        fn block_frames(&self) -> usize {
+            480
+        }
+        fn process(&mut self, x: &[f32], y: &mut [f32]) {
+            y.copy_from_slice(x);
+            self.0.clear();
+            self.0.extend(x.iter().map(|x| x * -0.5));
+        }
+        fn monitor(&mut self, y: &mut [f32]) -> bool {
+            y.copy_from_slice(&self.0);
+            true
+        }
+    }
+    let sim = usual(8);
+    let mut s = session(&sim, Box::new(Split(Vec::with_capacity(480))));
+    run(&sim, &mut s, 3.0);
+    let meters = SLOTS.map(|slot| {
+        let l = s.latency(slot).unwrap().total();
+        meter(&sim, &s.output_stream(slot).unwrap().0.uid, 48000.0, l)
+    });
+    run(&sim, &mut s, 3.0);
+    let last = meters.map(|m| *lock(&m).windows.last().unwrap());
+    assert!((last[0].level - 1.0).abs() < 0.01 && last[0].error.abs() < 60e-6, "{:?}", last[0]);
+    // Turned upside down, so the phase says half a period of either sine; the level says one half.
+    assert!((last[1].level - 0.5).abs() < 0.01, "{:?}", last[1]);
+    assert_eq!(ALLOCATIONS.get(), 0);
+}
+
 /// Every buffer size a device may impose, engine blocks from 64 to 4096, late callbacks included.
 #[test]
 fn odd_sizes_and_late_callbacks() {
@@ -584,4 +669,67 @@ fn odd_sizes_and_late_callbacks() {
             assert!(worst < 1e-3, "{buffer}/{block}: {:.1} dBFS", DB(worst));
         }
     }
+}
+
+/// What the Windows IO threads do per event must not allocate either. Runs on every system.
+#[test]
+fn windows_io_passes_do_not_allocate() {
+    use vc_audio::{common::Counters, winio::*, winlogic::*};
+    struct Port {
+        format: Format,
+        data: Vec<u8>,
+        now: f64,
+        served: bool,
+    }
+    impl RenderPort for Port {
+        fn queued(&mut self) -> Hr<u32> {
+            Ok(128)
+        }
+        fn position(&mut self) -> Hr<(u64, u64)> {
+            Ok(((self.now * 48000.0) as u64, (self.now * 1e7) as u64))
+        }
+        fn write(&mut self, n: u32, fill: &mut dyn FnMut(&mut [u8]) -> bool) -> Hr<()> {
+            fill(&mut self.data[..n as usize * self.format.block()]);
+            Ok(())
+        }
+    }
+    impl CapturePort for Port {
+        fn next(&mut self, take: &mut dyn FnMut(&Packet)) -> Hr<bool> {
+            self.served = !self.served;
+            if self.served {
+                let position = (self.now * 48000.0) as u64;
+                take(&Packet { data: &self.data[..128 * self.format.block()], frames: 128, flags: 0, position, qpc_hns: (self.now * 1e7) as u64 });
+            }
+            Ok(self.served)
+        }
+    }
+    struct Quiet;
+    impl OutputSource for Quiet {
+        fn render(&mut self, _: &BlockTime, x: &mut [f32]) {
+            x.fill(0.1);
+        }
+    }
+    impl InputSink for Quiet {
+        fn capture(&mut self, _: &BlockTime, _: &[f32]) {}
+    }
+    let before = ALLOCATIONS.get();
+    for sample in [Sample::F32, Sample::I16, Sample::I24, Sample::I32 { valid: 24 }] {
+        let format = Format::new(sample, 2, 48000);
+        let cfg = IoConfig { format, period: 128, buffer: 512, exclusive: false };
+        let mut port = Port { format, data: vec![0; 512 * format.block()], now: 1.0, served: false };
+        let counters = [(); 2].map(|_| Arc::new(Counters::default()));
+        let mut out = RenderIo::new(cfg, Box::new(Quiet), 48000, 0.0, counters[0].clone(), 1.0);
+        let mut inp = CaptureIo::new(cfg, 0, Box::new(Quiet), counters[1].clone(), 1.0);
+        for k in 1..2000 {
+            // A gap now and then takes the less travelled paths, too.
+            port.now += 128.0 / 48000.0 + if k % 500 == 0 { 0.02 } else { 0.0 };
+            let now = port.now + 0.003;
+            IN_CALLBACK.set(true);
+            let r = (out.pass(&mut port, now, || 0.0), inp.pass(&mut port, now, || 0.0));
+            IN_CALLBACK.set(false);
+            assert_eq!(r, (Ok(Verdict::Fine), Ok(Verdict::Fine)));
+        }
+        assert!(counters.iter().all(|c| c.stats().callbacks > 1900), "{:?}", counters.each_ref().map(|c| c.stats()));
+    }
+    assert_eq!(ALLOCATIONS.get(), before);
 }

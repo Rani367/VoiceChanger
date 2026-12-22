@@ -7,6 +7,11 @@ license.workspace = true
 publish.workspace = true
 description = "GPU renderer and widgets for Voice Changer: one look on macOS and Windows."
 
+[features]
+# Windows: link Microsoft's current shader compiler in, instead of using the slow one that comes
+# with the system. Its build script fetches a prebuilt library.
+static-dxc = ["wgpu/static-dxc"]
+
 [dependencies]
 accesskit = "0.25"
 accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06"] }
@@ -29,5 +34,13 @@ objc2-app-kit = "0.3"
 objc2-core-graphics = "0.3"
 objc2-quartz-core = { version = "0.3", features = ["CADisplayLink", "CAMetalLayer", "CAFrameRateRange"] }
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+block2 = "0.6"
+libc = "0.2"
+objc2-metal = { version = "0.3", features = ["MTLDrawable", "block2"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Accessibility"] }
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in", "hlsl-out", "msl-out"] }

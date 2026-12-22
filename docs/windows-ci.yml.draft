@@ -1,0 +1,230 @@
+# DRAFT. Copy to .github/workflows/windows.yml once the project has a GitHub repository.
+#
+# State on 22 December 2026: this file has never run. Its YAML was parsed on a Mac. The PowerShell in it
+# has not been executed or parsed by PowerShell. Background, costs and sources: docs/windows.md, part 2.
+#
+# It needs four things from the code. Until one exists, its step is skipped with a yellow warning,
+# never silently:
+#   vc-audio-tool vmic 10     exists on macOS. On Windows it must find VB-CABLE by itself, play numbered
+#                             samples or a chirp into it, record them back, print the delay, exit 0 or 1.
+#   example "shots" (vc-ui)   renders every screen into a texture, no window. "--software" asks wgpu for the
+#                             fallback adapter (WARP). Prints one line "adapter: <name>, <backend>, <type>".
+#   voice-changer --self-test starts everything except the real microphone, writes a report, exits 0 or 1.
+#   packaging/windows/setup.iss   the Inno Setup script. Takes /DArch= and /DBinDir=, installs per user.
+
+name: windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      gpu:
+        description: Also run on a real GPU (paid runner, see docs/windows.md)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  test:
+    name: ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, os: windows-2025, target: x86_64-pc-windows-msvc }
+          - { arch: arm64, os: windows-11-arm, target: aarch64-pc-windows-msvc }
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      BIN: target/${{ matrix.target }}/release
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        # rust-toolchain.toml picks the version. The arm64 target is not listed there.
+        run: |
+          rustup show active-toolchain
+          rustup target add ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+
+      - name: What this machine is
+        # A service session (0) cannot open a swapchain. Offscreen rendering does not care.
+        run: |
+          "session id: $([System.Diagnostics.Process]::GetCurrentProcess().SessionId)"
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, BuildNumber | Format-List
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores | Format-List
+          Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion | Format-List
+          Get-Item "$env:WINDIR\System32\DirectML.dll", "$env:WINDIR\System32\d3d10warp.dll" -ErrorAction SilentlyContinue |
+            ForEach-Object { "$($_.Name) $($_.VersionInfo.FileVersion)" }
+
+      - name: What the code offers so far
+        id: have
+        run: |
+          $meta = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          $targets = @($meta.packages | ForEach-Object { $_.targets } | ForEach-Object { $_.name })
+          $have = @{
+            audio     = $targets -contains 'vc-audio-tool'
+            shots     = $targets -contains 'shots'
+            app       = $targets -contains 'voice-changer'
+            installer = Test-Path packaging/windows/setup.iss
+          }
+          foreach ($k in $have.Keys) {
+            "$k=$($have[$k].ToString().ToLower())" >> $env:GITHUB_OUTPUT
+            if (-not $have[$k]) { "::warning::'$k' does not exist yet, its checks are skipped" }
+          }
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Build
+        run: cargo build --workspace --release --bins --examples --locked
+
+      - name: Tests
+        run: cargo test --workspace --release --locked
+
+      - name: Which system libraries the programs need
+        # Tells us if the VC++ runtime must be shipped, and catches a surprise DLL before a user does.
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\*\bin\Host*\*\dumpbin.exe' | Select-Object -First 1
+          foreach ($exe in Get-ChildItem "$env:BIN/*.exe") {
+            "== $($exe.Name)"
+            & $dumpbin /nologo /dependents $exe.FullName | Select-String '\.dll'
+          }
+
+      # ---- interface ------------------------------------------------------------------------------
+
+      - name: Render every screen with WARP
+        if: steps.have.outputs.shots == 'true'
+        run: |
+          New-Item -ItemType Directory -Force shots | Out-Null
+          & "$env:BIN/examples/shots.exe" --software --out shots | Tee-Object shots/log.txt
+          if ($LASTEXITCODE -ne 0) { throw "shots failed with $LASTEXITCODE" }
+          if (-not (Select-String -Path shots/log.txt -Pattern 'adapter: .*Dx12.*Cpu')) {
+            throw "the screens were not drawn by Direct3D 12 in software, so this test proves nothing"
+          }
+          if (-not (Get-ChildItem shots/*.png)) { throw "no pictures were written" }
+
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.have.outputs.shots == 'true'
+        with:
+          name: shots-${{ matrix.arch }}
+          path: shots
+          retention-days: 7
+
+      # ---- audio ----------------------------------------------------------------------------------
+
+      - name: Install VB-CABLE
+        # Pinned to v1.0.5: downloads VBCABLE_Driver_Pack46.zip from vb-audio.com, installs it with devcon,
+        # restarts the audio services. Its own tests pass on windows-2025 and windows-11-arm, for output only.
+        uses: LABSN/sound-ci-helpers@8d23f568d34e481a2ce2bc94445795476d29b53a
+
+      - name: Allow desktop programs to use the microphone
+        # These registry values come from community answers, not from Microsoft's documentation. If
+        # recording fails with 0x80070005 (access denied), look here first.
+        run: |
+          $path = 'SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
+          foreach ($key in "HKLM:\$path", "HKCU:\$path", "HKCU:\$path\NonPackaged") {
+            if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
+            Set-ItemProperty -Path $key -Name Value -Value Allow
+          }
+
+      - name: Both ends of the cable are there
+        run: |
+          $ends = @(Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction SilentlyContinue |
+            Where-Object FriendlyName -like '*VB-Audio Virtual Cable*')
+          $ends | Format-Table FriendlyName, InstanceId -AutoSize
+          if ($ends.Count -lt 2) { throw "expected a playback and a recording end, found $($ends.Count)" }
+
+      - name: Devices and loopback through the cable
+        # Correctness only. A shared virtual machine says nothing about real latency, so no limit is set.
+        if: steps.have.outputs.audio == 'true'
+        run: |
+          & "$env:BIN/vc-audio-tool.exe" devices
+          foreach ($try in 1, 2) {
+            & "$env:BIN/vc-audio-tool.exe" vmic 10
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            "::warning::loopback attempt $try failed with $LASTEXITCODE"
+          }
+          throw "loopback failed twice"
+
+      # ---- installer ------------------------------------------------------------------------------
+
+      - name: Build the installer
+        if: steps.have.outputs.installer == 'true' && steps.have.outputs.app == 'true'
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DArch=${{ matrix.arch }}" "/DBinDir=$PWD\$env:BIN" "/O$PWD\out" "/Fsetup" packaging\windows\setup.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with $LASTEXITCODE" }
+
+      - name: Install, self-test, uninstall, look for leftovers
+        if: steps.have.outputs.installer == 'true' && steps.have.outputs.app == 'true'
+        run: |
+          $dir = "$env:LOCALAPPDATA\Programs\Voice Changer"
+          function Run($exe, $arguments) {
+            $p = Start-Process $exe -ArgumentList $arguments -PassThru
+            $null = $p.Handle # without this, ExitCode can stay empty
+            if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "$exe did not finish in 2 minutes" }
+            if ($p.ExitCode -ne 0) { throw "$exe exited with $($p.ExitCode)" }
+          }
+          Run 'out\setup.exe' '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER'
+          Run "$dir\voice-changer.exe" '--self-test'
+          Run "$dir\unins000.exe" '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          # The uninstaller finishes in a copy of itself, after the first process has ended.
+          foreach ($i in 1..30) { if (-not (Test-Path $dir)) { break }; Start-Sleep 1 }
+          if (Test-Path $dir) { Get-ChildItem $dir -Recurse; throw "files were left behind" }
+          $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+          if ($run -and $run.PSObject.Properties.Name -contains 'Voice Changer') { throw "the autostart entry was left behind" }
+
+      - uses: actions/upload-artifact@v7
+        if: steps.have.outputs.installer == 'true' && steps.have.outputs.app == 'true'
+        with:
+          name: installer-${{ matrix.arch }}
+          path: out/setup.exe
+          retention-days: 7
+
+  # Real Direct3D 12 and DirectML on a Tesla T4. Costs 0.102 USD per minute and needs a payment method.
+  # Create the runner in the organisation settings, then store its label in the variable GPU_RUNNER.
+  gpu:
+    if: github.event_name == 'workflow_dispatch' && inputs.gpu && vars.GPU_RUNNER != ''
+    runs-on: ${{ vars.GPU_RUNNER }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: gpu
+      - run: cargo build --release --workspace --bins --examples --locked
+      - name: Screens on the real GPU
+        run: |
+          New-Item -ItemType Directory -Force shots | Out-Null
+          & target/release/examples/shots.exe --out shots
+          if ($LASTEXITCODE -ne 0) { throw "shots failed with $LASTEXITCODE" }
+      # Add here: the engine benchmark, CPU against DirectML, paced at the real block length.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: shots-gpu
+          path: shots
+          retention-days: 7

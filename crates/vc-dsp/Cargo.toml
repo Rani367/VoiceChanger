@@ -1,0 +1,22 @@
+[package]
+name = "vc-dsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Signal processing for Voice Changer: clean-up, shaping, character effects, loudness."
+
+[dependencies]
+earshot = "2"
+realfft = "3"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+ebur128 = "0.1"
+hound = "3"
+serde_json = "1"
+
+[[bench]]
+name = "stages"
+harness = false

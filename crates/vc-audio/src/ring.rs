@@ -30,7 +30,8 @@ struct Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        self.wire(false);
+        #[cfg(not(loom))]
+        crate::memory::unlock(&self.buf);
     }
 }
 
@@ -50,24 +51,12 @@ pub fn ring(frames: usize) -> (RingWriter, RingReader) {
         reserve: AtomicU64::new(cap as u64),
         end: AtomicU64::new(cap as u64),
     });
-    shared.wire(true);
+    #[cfg(not(loom))]
+    crate::memory::lock(&shared.buf);
     (RingWriter(shared.clone()), RingReader(shared))
 }
 
 impl Shared {
-    /// Keeps the samples in physical memory. A ring touches each page only once per turn, so under
-    /// memory pressure macOS would compress it, and an IO thread would then wait milliseconds for
-    /// the page. Best effort: without it the ring still works.
-    fn wire(&self, on: bool) {
-        #[cfg(all(unix, not(loom)))]
-        {
-            let (p, n) = (self.buf.as_ptr().cast(), size_of_val(&*self.buf));
-            // SAFETY: the range is exactly our live allocation; locking does not change its contents.
-            unsafe { if on { libc::mlock(p, n) } else { libc::munlock(p, n) } };
-        }
-        let _ = on;
-    }
-
     fn put(&self, n: usize, mut f: impl FnMut(usize) -> f32) {
         let cap = self.buf.len();
         let start = self.end.load(Relaxed);

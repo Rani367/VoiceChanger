@@ -131,6 +131,7 @@ struct State {
     now: f64,
     devices: Vec<SimDevice>,
     default: [Option<String>; 2],
+    cables: Option<Vec<Cable>>,
     signals: HashMap<String, Signal>,
     listeners: HashMap<String, Option<Listener>>,
     streams: Vec<SimStream>,
@@ -224,6 +225,11 @@ impl SimBackend {
         let mut s = self.state();
         s.streams.iter_mut().for_each(|x| x.fire = f64::INFINITY);
         s.send(DeviceEvent::ServiceRestarted);
+    }
+
+    /// Replaces the default answer of [`Backend::cables`].
+    pub fn set_cables(&self, c: Vec<Cable>) {
+        self.state().cables = Some(c);
     }
 
     /// What a microphone hears, as a function of true time.
@@ -374,7 +380,7 @@ impl SimBackend {
         endpoint.buffer_frames = cfg.buffer_frames.clamp(endpoint.buffer_range.0, endpoint.buffer_range.1);
         let info = StreamInfo {
             uid: cfg.uid.clone(), name: dev.info.name.clone(), direction: d, transport: dev.info.transport, rate: dev.info.rate,
-            clock_domain: dev.info.clock_domain, endpoint,
+            clock_domain: dev.info.clock_domain, endpoint, detail: "simulated".into(),
         };
         let id = s.next_id;
         s.next_id += 1;
@@ -463,6 +469,10 @@ impl Backend for SimBackend {
     }
     fn default_device(&self, d: Direction) -> Result<Option<String>> {
         Ok(self.state().default[d as usize].clone())
+    }
+    fn cables(&self) -> Result<Vec<Cable>> {
+        let given = self.state().cables.clone();
+        Ok(given.unwrap_or_else(|| own_driver(self)))
     }
     fn open_input(&self, cfg: &StreamConfig, make: MakeInput<'_>) -> Result<Box<dyn Stream>> {
         self.open(cfg, Direction::Input, |i| Callback::In(make(i)))

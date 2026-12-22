@@ -23,8 +23,12 @@ pub trait Processor: Send {
     fn latency_frames(&self) -> usize {
         0
     }
-    /// `output` arrives zeroed. Both slices are `block_frames` long.
+    /// `output` is what others hear. It arrives zeroed. Both slices are `block_frames` long.
     fn process(&mut self, input: &[f32], output: &mut [f32]);
+    /// What the user hears of the block just processed. Return false when it is the same.
+    fn monitor(&mut self, _output: &mut [f32]) -> bool {
+        false
+    }
     /// Input before and after this call is unrelated.
     fn reset(&mut self) {}
 }
@@ -44,7 +48,8 @@ pub struct EngineWork {
     max_backlog: f64,
     input: RingReader,
     input_clock: Arc<ClockCell>,
-    output: RingWriter,
+    /// One per [`crate::Slot`], always written together, so one clock describes both.
+    outputs: [RingWriter; 2],
     output_clock: Arc<ClockCell>,
     shared: Arc<EngineShared>,
     /// Newest input clock and the input epoch being processed.
@@ -59,7 +64,7 @@ pub struct EngineWork {
     kernel: Option<Kernel>,
     scratch: Vec<f32>,
     x: Vec<f32>,
-    y: Vec<f32>,
+    y: [Vec<f32>; 2],
 }
 
 impl EngineWork {
@@ -70,15 +75,15 @@ impl EngineWork {
         max_backlog: f64,
         input: RingReader,
         input_clock: Arc<ClockCell>,
-        output: RingWriter,
+        outputs: [RingWriter; 2],
         output_clock: Arc<ClockCell>,
         shared: Arc<EngineShared>,
     ) -> Self {
         let n = processor.block_frames();
         Self {
-            processor, rate, max_backlog, input, input_clock, output, output_clock, shared,
+            processor, rate, max_backlog, input, input_clock, outputs, output_clock, shared,
             clock: ClockPoint::default(), in_epoch: 0, out_epoch: 0, out_start: 0.0, pos: 0.0, step: 1.0,
-            kernel: None, scratch: Vec::new(), x: vec![0.0; n], y: vec![0.0; n],
+            kernel: None, scratch: Vec::new(), x: vec![0.0; n], y: [vec![0.0; n], vec![0.0; n]],
         }
     }
 
@@ -86,7 +91,7 @@ impl EngineWork {
     fn restart(&mut self, pos: f64) {
         self.pos = pos;
         self.out_epoch += 1;
-        self.out_start = self.output.end() as f64;
+        self.out_start = self.outputs[0].end() as f64;
         self.processor.reset();
     }
 
@@ -139,10 +144,14 @@ impl Work for EngineWork {
                 k.render(&self.scratch[..count], first, self.pos, self.step, &mut self.x);
             }
         }
-        self.y.fill(0.0);
-        self.processor.process(&self.x, &mut self.y);
+        let [others, me] = &mut self.y;
+        others.fill(0.0);
+        self.processor.process(&self.x, others);
+        if !self.processor.monitor(me) {
+            me.copy_from_slice(others);
+        }
         let mut bad = 0;
-        for v in &mut self.y {
+        for v in self.y.iter_mut().flatten() {
             if !v.is_finite() {
                 *v = 0.0;
                 bad += 1;
@@ -154,7 +163,7 @@ impl Work for EngineWork {
     }
 
     fn publish(&mut self, now: f64) {
-        let e = self.output.end() as f64;
+        let e = self.outputs[0].end() as f64;
         // Engine frame `e` was captured when capture frame `pos` was.
         let captured = self.clock.host_at(self.pos);
         self.output_clock.publish(ClockPoint {
@@ -166,7 +175,9 @@ impl Work for EngineWork {
             rate: self.rate,
             lag: now - captured,
         });
-        self.output.write(&self.y);
+        for (o, y) in self.outputs.iter_mut().zip(&self.y) {
+            o.write(y);
+        }
         self.pos += self.x.len() as f64 * self.step;
         self.shared.blocks.fetch_add(1, Relaxed);
     }

@@ -1,10 +1,11 @@
-//! The hardware abstraction. [`crate::coreaudio::CoreAudio`] and [`crate::sim::SimBackend`]
-//! implement it.
+//! The hardware abstraction. `coreaudio::CoreAudio` on macOS, `wasapi::Wasapi` on Windows and
+//! [`crate::sim::SimBackend`] implement it.
 //!
 //! Real-time rules for [`InputSink::capture`] and [`OutputSource::render`]: they run on the device's
 //! IO thread, so no locks, allocation, logging or system calls. Everything else runs on ordinary
 //! threads.
 
+use crate::{VIRTUAL_MIC_UID, VIRTUAL_SINK_UID};
 use std::{fmt, sync::Arc, sync::mpsc::Receiver, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -76,6 +77,8 @@ pub struct StreamInfo {
     pub rate: f64,
     pub clock_domain: u32,
     pub endpoint: Endpoint,
+    /// How the stream was opened, for diagnostics: mode, sample format, what had to be given up.
+    pub detail: String,
 }
 
 impl StreamInfo {
@@ -160,6 +163,23 @@ pub enum DeviceEvent {
 pub type MakeInput<'a> = Box<dyn FnOnce(&StreamInfo) -> Box<dyn InputSink> + 'a>;
 pub type MakeOutput<'a> = Box<dyn FnOnce(&StreamInfo) -> Box<dyn OutputSource> + 'a>;
 
+/// Two ends of one software device: what is played into `sink` comes out of the microphone `mic`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cable {
+    pub sink: String,
+    pub mic: String,
+    /// What the user picks as the microphone in other apps.
+    pub name: String,
+    /// Known to pass audio straight through. Others may be mixers or filters: let the user decide.
+    pub known: bool,
+}
+
+/// The cable made by the driver in `driver/`, if it is installed.
+pub fn own_driver<B: Backend + ?Sized>(b: &B) -> Vec<Cable> {
+    let ours = Cable { sink: VIRTUAL_SINK_UID.into(), mic: VIRTUAL_MIC_UID.into(), name: "Voice Changer Mic".into(), known: true };
+    b.device(&ours.sink).is_ok().then_some(ours).into_iter().collect()
+}
+
 pub trait Backend: Send + Sync + 'static {
     fn now(&self) -> f64;
     /// Lets time pass on a control thread.
@@ -169,6 +189,11 @@ pub trait Backend: Send + Sync + 'static {
     /// Looks a device up by UID, including hidden ones.
     fn device(&self, uid: &str) -> Result<DeviceInfo>;
     fn default_device(&self, d: Direction) -> Result<Option<String>>;
+    /// Installed virtual microphones, best first. On macOS that is the driver in `driver/`, on
+    /// Windows any virtual cable.
+    fn cables(&self) -> Result<Vec<Cable>> {
+        Ok(own_driver(self))
+    }
     /// Opens and starts a stream. The callback is built once the real format is known.
     fn open_input(&self, cfg: &StreamConfig, make: MakeInput<'_>) -> Result<Box<dyn Stream>>;
     fn open_output(&self, cfg: &StreamConfig, make: MakeOutput<'_>) -> Result<Box<dyn Stream>>;
@@ -183,6 +208,11 @@ pub enum AudioError {
     /// The device has no channels in this direction.
     NoSuchDirection(String, Direction),
     Unsupported(String),
+    /// The system's privacy settings keep this app from using the microphone. Windows reports it
+    /// when the stream opens; macOS delivers zeros instead (see `CaptureShared::zero_run`).
+    MicrophoneDenied,
+    /// Another program uses this device exclusively.
+    InUse(String),
     /// A system call failed with this status.
     Os(&'static str, i32),
 }
@@ -194,6 +224,13 @@ impl fmt::Display for AudioError {
             Self::NoSuchDirection(u, Direction::Input) => write!(f, "{u} has no input"),
             Self::NoSuchDirection(u, Direction::Output) => write!(f, "{u} has no output"),
             Self::Unsupported(s) => write!(f, "unsupported: {s}"),
+            Self::MicrophoneDenied => write!(f, "the system's privacy settings block the microphone for this app"),
+            Self::InUse(u) => write!(f, "another program uses this device exclusively: {u}"),
+            // HRESULTs have the top bit set and are known by their hexadecimal form.
+            Self::Os(what, code) if (*code as u32) >> 28 == 8 => {
+                write!(f, "{what} failed: 0x{:08X}", *code as u32)?;
+                crate::winlogic::hresult_name(*code).map_or(Ok(()), |n| write!(f, " ({n})"))
+            }
             Self::Os(what, code) => {
                 let b = (*code as u32).to_be_bytes();
                 write!(f, "{what} failed: {code}")?;
