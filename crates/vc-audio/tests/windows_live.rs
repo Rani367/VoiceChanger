@@ -90,7 +90,10 @@ fn play(b: &Wasapi, uid: &str, frames: u32, seconds: f64) {
     let home = Arc::new(Mutex::new(None));
     let h = home.clone();
     let s = b.open_output(&cfg(uid, frames), Box::new(move |_| Box::new(Silence { stamps: Vec::with_capacity(100_000), allocations: [0; 2], home: h }))).unwrap();
+    // A shared test machine can sleep much longer than asked, so compare with the time that passed.
+    let t = b.now();
     b.sleep(Duration::from_secs_f64(seconds));
+    let seconds = b.now() - t;
     let (i, st) = (s.info().clone(), s.stats());
     let t = b.now();
     drop(s);

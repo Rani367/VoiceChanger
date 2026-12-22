@@ -673,9 +673,14 @@ pub fn find_cables(all: &[EndpointFacts]) -> Vec<Cable> {
         let known = is_known_cable(&mic.hardware_ids);
         let sink = match sinks.as_slice() {
             [one] if mics == 1 => Some(*one),
-            // Several ends on one adapter: go by the description, or take any end of a driver that
-            // has a single microphone for all of them.
-            many => many.iter().find(|s| stem(&s.description) == stem(&mic.description)).or(many.first().filter(|_| known && mics == 1)).copied(),
+            // Several ends on one adapter: go by the description. A known driver with a single
+            // microphone feeds it from every end: take the plain one, and always the same one,
+            // because Windows lists them in any order.
+            many => {
+                let named = many.iter().find(|s| stem(&s.description) == stem(&mic.description));
+                let plain = || many.iter().min_by_key(|s| (s.description.contains("16"), &s.uid)).filter(|_| known && mics == 1);
+                named.or_else(plain).copied()
+            }
         };
         if let Some(s) = sink {
             found.push(Cable { sink: s.uid.clone(), mic: mic.uid.clone(), name: mic.name.clone(), known });
@@ -865,6 +870,13 @@ mod tests {
         all[4] = end(Output, "ci", "Stimme", "ROOT\\MEDIA\\0000", "VBAudioVACWDM");
         all[6] = end(Input, "co", "Discord (x)", "ROOT\\MEDIA\\0000", "VBAudioVACWDM");
         assert!(matches!(&find_cables(&all)[0], Cable { sink, mic, known: true, .. } if sink == "ci" && mic == "co"));
+        // VB-CABLE Pack46 as Windows Server 2025 really lists it, in both orders seen.
+        let pack46 = |first: usize| {
+            let ends = [("Speakers (VB-Audio Virtual Cable)", "z"), ("CABLE In 16 Ch (VB-Audio Virtual Cable)", "a")];
+            let (x, y) = (ends[first], ends[1 - first]);
+            [(Output, x.1, x.0), (Output, y.1, y.0), (Input, "co", "CABLE Output (VB-Audio Virtual Cable)")].map(|(d, id, n)| end(d, id, n, "ROOT\\MEDIA\\0000", "VBAudioVACWDM"))
+        };
+        assert_eq!((find_cables(&pack46(0))[0].sink.as_str(), find_cables(&pack46(1))[0].sink.as_str()), ("z", "z"));
         // Three cables on one adapter, in any order.
         let lines: Vec<_> = [3, 1, 2]
             .iter()

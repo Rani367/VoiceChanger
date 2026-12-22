@@ -197,19 +197,32 @@ fn session(seconds: f64, block: usize, ppm: f64, normal_priority: bool) -> Res {
 #[cfg(windows)]
 fn hotplug(seconds: f64) -> Res {
     let b = Arc::new(Synthetic::new(NativeBackend::new(), 0.0, Arc::new(|_| 0.1), None));
+    let events = b.events()?;
     let mut s = Session::new(b.clone(), Box::new(Busy { block: 480, seconds: 0.001, n: 0 }), SessionConfig::default())?;
     s.set_input(Route::Uid(SYNTHETIC_MIC_UID.into()));
     s.set_output(Slot::VirtualMic, Route::Off);
     s.set_output(Slot::Monitor, Route::Default);
     s.start();
+    let begin = b.now();
+    let mut callbacks = 0;
     println!("Within {seconds} s: unplug and replug headphones, change the default output, change the format of the device in Sound settings. Silence follows the default output.");
     let mut switches = 0;
     for _ in 0..(seconds / 0.02) as usize {
         b.sleep(Duration::from_millis(20));
+        let t = b.now() - begin;
+        for e in events.try_iter() {
+            println!("  {t:6.2} s  system: {e:?}");
+        }
         for n in s.tick() {
             switches += matches!(n, Notice::Output(..)) as u32;
-            println!("  notice {n:?}, now {:?}", s.output_stream(Slot::Monitor).map(|x| x.0.detail.clone()));
+            println!("  {t:6.2} s  notice {n:?}, now {:?}", s.output_stream(Slot::Monitor).map(|x| x.0.detail.clone()));
         }
+        // A counter that starts again is a new stream, even when nothing had to be announced.
+        let c = s.output_stream(Slot::Monitor).map_or(0, |x| x.1.callbacks);
+        if c < callbacks {
+            println!("  {t:6.2} s  stream {}", if c == 0 { "closed" } else { "replaced" });
+        }
+        callbacks = c;
     }
     println!("{switches} changes seen, playing at the end: {}", s.playout(Slot::Monitor).state == PlayoutState::Playing);
     if switches > 1 && s.playout(Slot::Monitor).state == PlayoutState::Playing { Ok(()) } else { Err("no change was seen, or no recovery".into()) }
