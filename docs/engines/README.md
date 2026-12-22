@@ -122,7 +122,7 @@ The whole way, recording to clean-up to engine (Antoni, Blake, Erick, english_wi
 
 Best, sources Antoni and Blake, 206 files. mos 4.31 on average; one voice in twenty is below 4.09, one in ten above 4.44; lowest single file 3.86. Similarity 0.68 (0.55 to 0.82).
 
-- **Hide: Linen (p253).** Mean mos 3.92, the only voice below the bar of 4.0 that [voices.md](../voices.md) sets. No file of any voice is below its second bar, 3.79.
+- **Hidden: Linen (p253).** Mean mos 3.92, the only voice below the bar of 4.0 that [voices.md](../voices.md) sets. No file of any voice is below its second bar, 3.79.
 - **Watch: Russet (p225)**, mos 4.02 and wer 44 % on Blake.
 - **Least like their speaker:** Trellis (p335) 0.55, Barley (p303), Kayak (p341), Orchard (p260) and Zigzag (p294) 0.56 to 0.57. They are natural voices, only not close to their recordings; nobody will notice.
 - Words: Antoni loses 0.9 % on average, Blake 31 %. She speaks fast, and the approved engine has the same trouble with her, so this says little about the voices.

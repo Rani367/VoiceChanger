@@ -87,8 +87,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
-          # A part would leave half a cache, and that one would stay.
-          save-if: ${{ steps.do.outputs.tests == 'true' && steps.do.outputs.app == 'true' }}
+          # Each choice of parts builds other things.
+          key: tests-${{ steps.do.outputs.tests }}-app-${{ steps.do.outputs.app }}
 
       # ---- tests ----
       - name: Fetch openly licensed speech for the tests
@@ -131,12 +131,14 @@ jobs:
       - name: The voice on the software adapter
         id: gpu
         if: always() && steps.do.outputs.gpu == 'true'
+        timeout-minutes: 25
         env:
           VC_MODELS: ${{ github.workspace }}\stand-in
           VC_CACHE: ${{ github.workspace }}\cache-gpu
           VC_SOFTWARE_GRAPHICS: 1
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
+          # The software adapter needs about seven seconds for a block of 80 ms, so this proves that it is right and not that it is fast.
           cargo test --profile ci -p vc-voice --test graphics --no-fail-fast -- --nocapture --test-threads 1 2>&1 | Tee-Object out/graphics.txt
           $code = $LASTEXITCODE
           cargo test --profile ci -p vc-voice --test graphics -- --nocapture --ignored a_lost_device 2>&1 | Tee-Object -Append out/graphics.txt

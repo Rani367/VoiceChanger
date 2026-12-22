@@ -7,8 +7,9 @@
 
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use vc_voice::{
+    LiveEngine,
     runtime::{Device, GraphSpec, Places, Runtime, nearness},
-    rvc::{Networks, Plan, Rvc, spec::Role, tune},
+    rvc::{Networks, Options, Plan, Rvc, spec::Role, tune},
 };
 
 /// The engine, one test at a time.
@@ -46,40 +47,15 @@ fn talk(seconds: f32) -> Vec<f32> {
 fn level(x: &[f32]) -> f32 {
     10.0 * (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).max(1e-20).log10()
 }
-fn plan(networks: Networks, size: &str) -> Plan {
-    Plan { networks, size: size.into(), threads: 1, wait: 0 }
+fn plan(networks: Networks) -> Plan {
+    Plan { networks, size: "8_6".into(), threads: 1, wait: 0 }
 }
 
-/// Nothing may be left to the processor without a word: the library does that with operators that the device does not know,
-/// and then every block travels to the card and back several times.
-#[test]
-#[cfg(windows)]
-fn every_operator_runs_on_the_device() {
-    let Some((rvc, _turn)) = rvc() else { return };
-    for size in SIZES {
-        let (g, shape) = rvc.spec().graph(Role::Whole, size, Networks::Graphics, 1).unwrap();
-        let log = std::env::temp_dir().join(format!("vc-graphics-{}-{size}", std::process::id()));
-        *card::PROFILE.lock().unwrap() = Some(log.clone());
-        let mut net = rvc.runtime().graph("rvc", &g, &shape).unwrap();
-        *card::PROFILE.lock().unwrap() = None;
-        net.run().unwrap();
-        // The library writes its record when the network is closed.
-        drop(net);
-        let folder = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|f| f.path());
-        let file = folder.into_iter().find(|p| p.to_string_lossy().starts_with(&*log.to_string_lossy())).expect("a record of the run");
-        let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        let _ = std::fs::remove_file(file);
-        let mut ran = std::collections::BTreeMap::new();
-        for e in record.as_array().unwrap().iter().filter(|e| e["name"].as_str().is_some_and(|n| n.ends_with("_kernel_time"))) {
-            *ran.entry((e["args"]["provider"].as_str().unwrap_or("?").to_owned(), e["args"]["op_name"].as_str().unwrap_or("?").to_owned())).or_insert(0) += 1;
-        }
-        println!("{size}: {ran:?}");
-        assert!(!ran.is_empty() && ran.keys().all(|(provider, _)| provider == "DmlExecutionProvider"), "{size}");
-    }
-}
-
-/// The graph alone: the same file, the same input, on the device and on the processor. Several runs, because what the
+/// The graph alone: the same file and the same input, on the device and on the processor. Two runs, because what the
 /// graph remembers stays in the device's memory.
+///
+/// And nothing may be left to the processor without a word: the library does that with operators that the device does not
+/// know, and then every block travels to the card and back several times.
 #[test]
 #[cfg_attr(not(windows), ignore = "compiles for a minute and needs a graphics processor")]
 fn the_graph_gives_the_processors_numbers() {
@@ -88,10 +64,12 @@ fn the_graph_gives_the_processors_numbers() {
         let (on_device, shape) = rvc.spec().graph(Role::Whole, size, Networks::Graphics, 1).unwrap();
         let on_processor = GraphSpec { device: Device::Cpu, ..on_device.clone() };
         let answers = [on_processor, on_device].map(|g| {
+            #[cfg(windows)]
+            let record = (g.device == Device::Gpu).then(card::record);
             let mut net = rvc.runtime().graph("rvc", &g, &shape).unwrap();
             let mut state = 1u32;
             let started = std::time::Instant::now();
-            let sound: Vec<Vec<f32>> = (0..4)
+            let sound: Vec<Vec<f32>> = (0..2)
                 .map(|_| {
                     for i in [0, 2, 3, 4] {
                         net.input(i).iter_mut().for_each(|y| {
@@ -105,13 +83,29 @@ fn the_graph_gives_the_processors_numbers() {
                     net.output(0).to_vec()
                 })
                 .collect();
-            println!("{size} on {:?}: {:.0} ms per block", g.device, 250.0 * started.elapsed().as_secs_f32());
+            println!("{size} on {:?}: {:.0} ms per block", g.device, 500.0 * started.elapsed().as_secs_f32());
+            #[cfg(windows)]
+            if let Some(record) = record {
+                // The library finishes it when the network is closed.
+                drop(net);
+                let (device, others) = record.read();
+                println!("{size}: {device} pieces ran on the device, elsewhere {others:?}");
+                assert!(device > 0 && others.is_empty(), "{size}: {others:?}");
+            }
             sound
         });
         let near: Vec<f32> = answers[0].iter().zip(&answers[1]).map(|(a, b)| nearness(a, b)).collect();
-        println!("{size}: {near:.0?} dB from the processor in four blocks at {:.0} dBFS", level(&answers[0][3]));
+        println!("{size}: {near:.0?} dB from the processor in two blocks at {:.0} dBFS", level(&answers[0][1]));
         assert!(near.iter().all(|n| *n > 25.0), "{size}: {near:?}");
     }
+}
+
+/// Speech through an engine that waits for its results, and milliseconds per block.
+fn convert(rvc: &Rvc, p: &Plan, x: &[f32]) -> (Vec<f32>, f32) {
+    let mut e = rvc.live_with(p, Options { patient: true, ..Options::default() }).unwrap();
+    let (mut y, started) = (vec![0.0; x.len()], std::time::Instant::now());
+    x.as_chunks::<480>().0.iter().zip(y.as_chunks_mut::<480>().0).for_each(|(x, y)| e.process(x, y));
+    (y, 1e3 * started.elapsed().as_secs_f32() / (x.len() / 3840) as f32)
 }
 
 /// The whole engine, with its threads: speech through the graphics processor against speech through the processor alone.
@@ -119,12 +113,12 @@ fn the_graph_gives_the_processors_numbers() {
 #[cfg_attr(not(windows), ignore = "compiles for a minute and needs a graphics processor")]
 fn the_engine_makes_the_same_sound() {
     let Some((rvc, _turn)) = rvc() else { return };
-    let speech = &talk(0.96);
-    let (right, ms) = tune::convert_check(rvc, &tune::reference_plan("8_6"), speech).unwrap();
+    // Eight blocks: the software adapter needs seconds for each.
+    let speech = &talk(0.64);
+    let (right, ms) = convert(rvc, &plan(tune::reference_plan("8_6").networks), speech);
     println!("processor: {:.0} dBFS, {ms:.0} ms per block", level(&right));
-    let others = if cfg!(windows) { vec![Networks::Eight, Networks::Graphics] } else { vec![Networks::Plain, Networks::Eight, Networks::Graphics] };
-    for n in others {
-        let (y, ms) = tune::convert_check(rvc, &plan(n, "8_6"), speech).unwrap();
+    for n in [Networks::Plain, Networks::Eight, Networks::Graphics] {
+        let (y, ms) = convert(rvc, &plan(n), speech);
         let near = nearness(&right, &y);
         println!("{n:?}: {near:.0} dB from it, {ms:.0} ms per block");
         assert!(near > 18.0, "{n:?}: {near}");
@@ -137,7 +131,7 @@ fn the_engine_makes_the_same_sound() {
 #[ignore = "takes the device away from all other tests, so it runs alone"]
 fn a_lost_device_does_not_cost_the_voice() {
     use std::{panic::{AssertUnwindSafe, catch_unwind}, time::Duration};
-    use vc_voice::{LiveEngine, NeuralStudio, Quality, Studio};
+    use vc_voice::{NeuralStudio, Quality, Studio};
 
     let mut places = Places::of_project().unwrap();
     if !places.models.join("rvc/weights.bin").exists() {
@@ -158,14 +152,15 @@ fn a_lost_device_does_not_cost_the_voice() {
     let studio = NeuralStudio::open(places, || {}).unwrap();
     assert_eq!(studio.plan(Quality::Best).networks, Networks::Graphics);
 
-    let x = talk(1.6);
+    // Eight blocks. The first sound comes after three.
+    let x = talk(0.64);
     // At a pace that this device keeps up with, however slow it is.
-    let (_, ms) = tune::convert_check(studio.rvc(), &plan_of(&studio), &x[..48_000]).unwrap();
+    let (_, ms) = convert(studio.rvc(), &plan_now(&studio), &x[..7680]);
     println!("{ms:.0} ms per block on the device");
     let call = Duration::from_secs_f32(1.3 * ms / 8000.0);
     let speak = |e: &mut dyn LiveEngine, call: Duration| -> Result<Vec<f32>, ()> {
         let mut y = vec![0.0; x.len()];
-        for (x, y) in x.chunks_exact(480).zip(y.chunks_exact_mut(480)) {
+        for (x, y) in x.as_chunks::<480>().0.iter().zip(y.as_chunks_mut::<480>().0) {
             std::thread::sleep(call);
             catch_unwind(AssertUnwindSafe(|| e.process(x, y))).map_err(drop)?;
         }
@@ -174,8 +169,8 @@ fn a_lost_device_does_not_cost_the_voice() {
     let mut e = studio.live(Quality::Best).unwrap();
     e.set_voice(&studio.voices()[30]).unwrap();
     let y = speak(&mut *e, call).expect("the device works");
-    println!("on the device: {:.0} dBFS, {} blocks missed", level(&y[48_000..]), e.misses());
-    assert!(level(&y[48_000..]) > -70.0);
+    println!("on the device: {:.0} dBFS, {} blocks missed", level(&y[15_360..]), e.misses());
+    assert!(level(&y[15_360..]) > -70.0);
 
     card::lose();
     // The words that were ready may still be heard. Then an error, and never the own voice.
@@ -188,15 +183,15 @@ fn a_lost_device_does_not_cost_the_voice() {
     println!("the next engine: {:?}, ready after {:.1} s", studio.plan(Quality::Best), gone.elapsed().as_secs_f32());
     assert_eq!(studio.plan(Quality::Best).networks, Networks::Plain);
     e.set_voice(&studio.voices()[30]).unwrap();
-    let (_, ms) = tune::convert_check(studio.rvc(), &plan_of(&studio), &x[..48_000]).unwrap();
+    let (_, ms) = convert(studio.rvc(), &plan_now(&studio), &x);
     let again = speak(&mut *e, Duration::from_secs_f32(1.3 * ms / 8000.0)).expect("the processor works");
-    println!("on the processor: {:.0} dBFS, {} blocks missed", level(&again[48_000..]), e.misses());
-    assert!(level(&again[48_000..]) > -70.0);
+    println!("on the processor: {:.0} dBFS, {} blocks missed", level(&again[15_360..]), e.misses());
+    assert!(level(&again[15_360..]) > -70.0);
     drop(e);
     let _ = std::fs::remove_dir_all(cache);
 }
 #[cfg(windows)]
-fn plan_of(s: &vc_voice::NeuralStudio) -> Plan {
+fn plan_now(s: &vc_voice::NeuralStudio) -> Plan {
     Plan { wait: 0, ..s.plan(vc_voice::Quality::Best) }
 }
 
@@ -205,7 +200,7 @@ mod card {
     //! DirectML as the app reaches it, or on Microsoft's software adapter, which the library's own search passes over.
 
     use ort::{AsPointer, session::builder::SessionBuilder};
-    use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::PathBuf, sync::{Mutex, OnceLock}};
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::PathBuf, sync::{Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}}};
     use windows::{
         Win32::{
             Graphics::{
@@ -230,7 +225,30 @@ mod card {
     /// `IDMLDevice`
     const DML: GUID = GUID::from_u128(0x6dbd6437_96fd_423f_a98c_ae5e7c2a573f);
     /// Where the next network writes what ran on which device.
-    pub static PROFILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+    static RECORD: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    pub struct Record(PathBuf);
+
+    /// The next network that is opened writes down what runs where.
+    pub fn record() -> Record {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let start = std::env::temp_dir().join(format!("vc-graphics-{}-{}", std::process::id(), COUNT.fetch_add(1, Relaxed)));
+        *RECORD.lock().unwrap() = Some(start.clone());
+        Record(start)
+    }
+
+    impl Record {
+        /// How many pieces of the network ran on the device, and the names of all others.
+        pub fn read(self) -> (usize, Vec<String>) {
+            let start = self.0.to_string_lossy().into_owned();
+            let path = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|f| f.path()).find(|p| p.to_string_lossy().starts_with(&start)).expect("a record of the run");
+            let all: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let _ = std::fs::remove_file(path);
+            let ran = all.as_array().unwrap().iter().filter(|e| e["name"].as_str().is_some_and(|n| n.ends_with("_kernel_time")));
+            let (device, others): (Vec<_>, Vec<_>) = ran.map(|e| &e["args"]).partition(|a| a["provider"] == "DmlExecutionProvider");
+            (device.len(), others.iter().map(|a| a["op_name"].to_string()).collect())
+        }
+    }
 
     fn card() -> &'static Card {
         static CARD: OnceLock<Card> = OnceLock::new();
@@ -261,7 +279,7 @@ mod card {
     fn add(b: &mut SessionBuilder) -> ort::Result<()> {
         let api = ort::ep::directml::api().ok_or_else(|| ort::Error::new("this library has no DirectML"))?;
         let card = card();
-        if let Some(path) = &*PROFILE.lock().unwrap() {
+        if let Some(path) = RECORD.lock().unwrap().take() {
             let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
             // SAFETY: the library copies the text.
             unsafe { ort::Error::result_from_status((ort::api().EnableProfiling)(b.ptr_mut(), path.as_ptr())) }?;

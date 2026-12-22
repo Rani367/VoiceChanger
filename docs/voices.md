@@ -1,6 +1,6 @@
 # The voice library
 
-115 voices come with the program: 103 speakers of a public speech corpus that passed the tests in [engines/rvc.md](engines/rvc.md), and 12 blends that fill gaps between them. 24 are on the first shelf ("featured"), and 6 of those are offered on the first run ("starters").
+114 voices come with the program: 102 speakers of a public speech corpus that passed the tests in [engines/rvc.md](engines/rvc.md), and 12 blends that fill gaps between them. One more, Linen (p253), was taken out later because its live sound scored below the bar ([engines/README.md](engines/README.md)): it is on the shelf "Hidden" in `words.tsv`. 24 are on the first shelf ("featured"), and 6 of those are offered on the first run ("starters").
 
 | File | What it is |
 |---|---|
@@ -208,7 +208,6 @@ Deep to high. Scores are `score.py` means over four sources, whole-file conversi
 | Jubilee | Brilliant and direct | 214 | feminine | Indian | 0.3 | 0.4 | 0.9 | 4.16 | 3.28 | 7 | p248 |
 | Yarrow | Bright, airy lift | 215 | feminine | Unknown | 0.8 | 0.6 | 0.7 | 4.29 | 3.29 | 5 | p351 |
 | Mica | Full daylight | 216 | feminine | South African | 0.2 | 0.4 | 1.0 | 4.45 | 3.33 | 11 | p323 |
-| Linen | High, soft, smooth | 220 | feminine | Welsh | 0.8 | 0.2 | 0.5 | 4.08 | 3.31 | 5 | p253 |
 | Prairie | Feathered and frayed | 221 | feminine | English | 0.8 | 0.6 | 0.6 | 4.36 | 3.29 | 5 | p276 |
 | Kindling | Bright, breathy rasp | 226 | feminine | English | 0.8 | 1.0 | 0.8 | 4.33 | 3.26 | 5 | p240 |
 | Zither | Fizz and shine | 226 | feminine | American | 0.7 | 0.9 | 1.0 | 4.20 | 3.34 | 5 | p305 |
