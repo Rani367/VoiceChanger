@@ -102,9 +102,10 @@ happens:
 4. If the device does not appear, a restart is offered. If Windows now plays or records through the cable,
    the interface gets the names of the devices from before.
 
-Not verified: **the name in the certificate of Pack46.** The setup of Pack43 is signed by "Vincent Burel"
-([static report](https://tria.ge/240709-qjt9taxdmf/static1)); `cable::is_genuine` accepts that name in either
-order and names that begin with "VB-Audio". With another name nothing is started and the message shows it.
+**The name in the certificate** of Pack46 is "BUREL VINCENT Entrepreneur individuel", read by our own check on a Windows machine
+on 22 December 2026; before that, the app would have refused the real file. `cable::is_genuine` accepts the owner's name in either
+order and names that begin with "VB-Audio". With another name nothing is started and the message shows it. On the same
+machine its setup needed no restart, and its entry in the list of apps names the setup, which the app now opens to remove it.
 The address of the package is from [VB-Audio's page](https://vb-audio.com/Cable/) and changes with every new
 pack; then the way over the page still works.
 

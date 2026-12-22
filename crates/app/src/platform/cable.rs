@@ -72,12 +72,13 @@ pub fn setup_among<'a>(files: impl IntoIterator<Item = &'a str>, arm: bool) -> O
     files.into_iter().map(|f| (rank(f), f)).filter(|(r, _)| *r > 0).max_by_key(|(r, _)| *r).map(|(_, f)| f)
 }
 
-/// Whether a certificate that Windows trusts belongs to VB-Audio. Its setup of 2015 (Pack43) is signed
-/// by "Vincent Burel", the owner. Nobody here has seen the certificate of Pack46: if the name is another
-/// one, nothing is started and the message shows it.
+/// Whether a certificate that Windows trusts belongs to VB-Audio. That is one man: the setup of 2015 (Pack43) is signed by
+/// "Vincent Burel", and that of Pack46 by "BUREL VINCENT Entrepreneur individuel", as read on 22 December 2026. With
+/// another name nothing is started, and the message shows it.
 pub fn is_genuine(publisher: &str) -> bool {
     let name = publisher.to_lowercase();
-    let mut words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    // French for a business of one person, which its owner has to add since 2022.
+    let mut words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !["", "entrepreneur", "individuel", "ei"].contains(w)).collect();
     words.sort_unstable();
     words == ["burel", "vincent"] || name.starts_with("vb-audio") || name.starts_with("vb audio")
 }
@@ -160,10 +161,11 @@ mod tests {
 
     #[test]
     fn publishers() {
-        for ok in ["Vincent Burel", "BUREL VINCENT", "VB-Audio Software"] {
+        // The second one is what Windows says about the setup of Pack46.
+        for ok in ["Vincent Burel", "BUREL VINCENT Entrepreneur individuel", "VB-Audio Software"] {
             assert!(is_genuine(ok), "{ok}");
         }
-        for no in ["", "Vincent", "Vincent Burel Fans Ltd", "Not VB-Audio", "Microsoft Windows"] {
+        for no in ["", "Vincent", "Vincent Burel Fans Ltd", "Entrepreneur individuel", "Vincent Dupont Entrepreneur individuel", "Not VB-Audio", "Microsoft Windows"] {
             assert!(!is_genuine(no), "{no}");
         }
     }

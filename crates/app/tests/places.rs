@@ -765,11 +765,9 @@ fn quality_in_plain_words() {
     b.run(0.2);
     assert_eq!((b.state().quality.now, b.state().quality.automatic), (Quality::Best, false));
     b.click("Pick for me");
-    b.run(0.1);
-    b.finish_jobs();
+    // It begins when everything else has ended, for example saving what was chosen before.
+    b.until("measured", |s| s.quality.automatic && s.quality.loads.is_some());
     b.run(0.3);
-    let q = b.state().quality;
-    assert!(q.automatic && q.loads.is_some());
     assert!(b.sees("Measure again"));
 }
 

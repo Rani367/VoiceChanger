@@ -13,22 +13,21 @@ use std::path::PathBuf;
 #[derive(Default)]
 pub(super) struct Files {
     next: u32,
-    job: Option<(u32, Job)>,
+    job: Option<(u32, Way, Job)>,
     /// Shared with the takes and the copies of voices.
     pub engines: Pool,
-    /// When engines were last in use.
-    used: f64,
+    /// When each kind of engine was last in use, in the order of [`WAYS`].
+    used: [f64; 2],
 }
+
+const WAYS: [Way; 2] = [Way::Natural, Way::AsLive];
 
 /// Unused engines are freed after this many seconds.
 const KEEP: f64 = 60.0;
 
 impl Files {
-    pub fn busy(&self) -> bool {
-        self.job.is_some()
-    }
     pub fn shut_down(&self) {
-        self.job.iter().for_each(|(_, j)| j.cancel());
+        self.job.iter().for_each(|j| j.2.cancel());
     }
 }
 
@@ -48,7 +47,7 @@ impl App {
 
     pub(super) fn cancel_file(&mut self, id: u32) {
         match &self.files.job {
-            Some((running, job)) if *running == id => job.cancel(),
+            Some((running, _, job)) if *running == id => job.cancel(),
             _ => self.edit_file(id, |f| {
                 if f.progress == Progress::Waiting {
                     f.progress = Progress::Failed("Cancelled.".into());
@@ -71,17 +70,22 @@ impl App {
     }
 
     pub(super) fn step_files(&mut self) {
-        if self.converting() {
-            self.files.used = self.now;
-        } else if self.now - self.files.used > KEEP && !self.files.engines.is_empty() {
-            let engines = self.files.engines.clone();
-            let free = move |_: &Job| {
-                engines.clear();
-                Ok(())
-            };
-            self.spawn("free engines", free, |_, _| ());
+        let at_work = [self.files.job.as_ref().map(|j| j.1), self.converting()];
+        for (i, way) in WAYS.into_iter().enumerate() {
+            if at_work.contains(&Some(way)) {
+                self.files.used[i] = self.now;
+            } else if self.now - self.files.used[i] > KEEP
+                && let Some(engine) = self.files.engines.free(way)
+            {
+                // Giving the memory back can take a moment.
+                let free = move |_: &Job| {
+                    drop(engine);
+                    Ok(())
+                };
+                self.spawn("free engine", free, |_, _| ());
+            }
         }
-        if let Some((id, job)) = &self.files.job {
+        if let Some((id, _, job)) = &self.files.job {
             let (id, p) = (*id, Progress::Working(job.progress()));
             if self.state.files.iter().any(|f| f.id == id && f.progress != p) {
                 self.edit_file(id, |f| f.progress = p);
@@ -93,7 +97,7 @@ impl App {
             return self.edit_file(f.id, |f| f.progress = Progress::Failed("This voice is no longer there.".into()));
         };
         let (studio, engines, cleanup, out, id) = (self.cfg.studio.clone(), self.files.engines.clone(), self.state.cleanup, self.export_folder(), f.id);
-        let name = file_name(&f.source);
+        let (name, way) = (file_name(&f.source), f.way);
         let work = move |job: &Job| {
             let audio = codec::read(&f.source, |p| job.go_on(0.05 * p))?;
             // The speaker may be anybody, so without enough speech there is no pitch to assume.
@@ -118,6 +122,6 @@ impl App {
             }
         });
         self.edit_file(id, |f| f.progress = Progress::Working(0.0));
-        self.files.job = Some((id, job));
+        self.files.job = Some((id, way, job));
     }
 }

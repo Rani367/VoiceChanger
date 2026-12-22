@@ -170,7 +170,7 @@ Two sources are few: 0.1 mos between two voices means nothing.
   Whether the graphics processor, or threads in the audio device's work group, get through was not tried.
 - With a busy processor the graphics processor is the steadier one, so the start-up test tries it on an M5 too when the processor fails.
 - Opening the studio: under 0.1 s once the checksums are known; the very first start was not measured. A live engine is ready after 1.5 to 2.5 s, or 6 s with the approved networks. The start-up test takes 20 to 55 s, longer if it compiles.
-- Files: 10 s of sound in 4.2 to 7.1 s on the graphics processor at load 21 to 43 (provisional). Opening the file engine peaks at 4.7 GB of memory.
+- Files: 10 s of sound in 4.2 to 7.1 s on the graphics processor at load 21 to 43 (provisional). Opening the file engine peaked at 4.7 GB of memory; see [what the app does about it](#files-takes-and-copies-in-the-app).
 - An hour in one file keeps its place to the 10 ms at the end, and silence costs little (62 s and 98 s for an hour with 24 s of speech). It is not bounded in memory: input and output lie there whole, 0.7 GB each at 48 kHz.
 - 30 simulated minutes of the live engine: loudness within 0.1 dB, pitch within 0.4 Hz, no late block, memory falling (`tests/hard_use.rs`, `--ignored`).
 
@@ -187,6 +187,51 @@ For graphics cards there is no figure of ours at all; w-okada's own DirectX engi
   in `shrink.py` gives bit for bit the same result on the processor. Do it with the next change of the models.
 - When the device is removed in the middle of a word: an error within a block, silence, and the next engine on the processor speaks again, 3.7 s later on one core.
 - Without a card the library says "No devices detected", the start-up test notes it, and the processor does the work.
+
+## Files, takes and copies in the app
+
+Code: `render.rs`, `melody.rs`, `turns.rs`, `app/files.rs` and `app/takes.rs` in `vc-core`. Tool: `cargo run --release -p voice-changer --example convert`.
+
+| In the app | Engine | mos, 10 sources, Tundra (p237) | similarity | wer, 8 sources |
+|---|---|---|---|---|
+| **Most natural**, unless something else is chosen | `Studio::file` | 4.37 | 0.68 | 31 |
+| **Like my live voice** | `Studio::file_as_live` | 4.26 | 0.68 | 26 |
+
+The difference in mos is 0.12 ± 0.05; the one in wer (-5 ± 4) is no proof. Glenn and Deepak, the two hard sources, fail both ways (mos 3.3 to 3.9). The choice is remembered (`Settings::way`), and a version or a file keeps the one it was asked for.
+
+**Trying a voice** (the first six, the library, blends) always sounds as live, because a voice is chosen for speaking. It also needs far less memory. It is slower: at load 32 each of the six voices took 9 s and the first 12 s;
+the natural engine needed 3 to 5 s and 6 to 8 s at load 14 to 25.
+
+**Pitch and expression in natural files.** The automatic match is left out, since the engine finds the voice's pitch by itself. The user's own change is made afterwards with `vc_dsp`'s `Psola`.
+Its own `melody` setting stretches every pulse and cost 0.4 to 1.3 mos, so `melody.rs` measures the melody of the whole recording, smooths it, and moves the pitch along that curve. Difference to the unchanged natural file, 5 sources x p237, p276, through the core:
+
+| Change | mos | similarity | | Change | mos | similarity |
+|---|---|---|---|---|---|---|
+| +3 semitones | -0.22 ± 0.05 | -0.06 | | lively (+1) | -0.04 ± 0.02 | -0.05 |
+| -3 | -0.25 ± 0.08 | -0.10 | | calm (-1) | -0.19 ± 0.04 | -0.03 |
+| +6 | -0.43 ± 0.07 | -0.11 | | +3 and lively (+0.5) | -0.18 ± 0.05 | -0.06 |
+| -6 | -0.54 ± 0.19 | -0.15 | | ±12, 20 files, the shifter alone | -0.8 and -1.1 | -0.2 and -0.1 |
+
+The live way loses about as much with the same setting (8 files each: natural minus live is +0.17 without a change, +0.00 to +0.03 at ±3, +0.31 at -6, +0.02 to +0.18 for expression). So the controls stay on.
+Only far up the live way wins, by 0.15 ± 0.08 at +6 and 0.32 ± 0.20 at +12, and the choice says so from +6 on.
+
+**One at a time.** Takes, files and copies share one turn (`turns.rs`). What somebody waits for goes first: a file in progress stands aside and goes on afterwards. All of it runs at ordinary priority.
+A live voice did not suffer measurably: beside a conversion 63 blocks were missing in 138 s, without one 95 in 190 s. Other programs caused most of that (load 3 to 11), so a small effect could hide in it. Lower priorities did not help and made conversions up to twice as long.
+
+**Memory.** Nothing for files is loaded at the start, except once: the start-up test of a new installation compiles two networks for the graphics processor, about 2 GB for some seconds. Each kind of engine is freed 60 s after its last use.
+That alone did not help on macOS 27: its allocator kept 1 to 4 GB of what was freed, growing with every opening. `MallocLargeCache=0` ends that. It has to be set before the program starts, so it stands in `packaging/macos/Info.plist` under `LSEnvironment`; when you start a program from a terminal, set it yourself.
+
+| Whole app core, live engine ready, M5 | as macOS does it | with `MallocLargeCache=0` |
+|---|---|---|
+| Most while converting natural files | 4.1 to 6.2 GB | 3.9 GB |
+| 60 s later | 1.2 GB | 0.7 GB |
+| File engine alone, after it was dropped three times | 1.8 to 4.2 GB | 0.05 GB |
+
+Both ways one after the other hold both engines for a minute: 5.5 GB at most. The setting costs about a quarter of the speed of conversions; the live voice was as punctual with it as without.
+
+**Copies of a voice.** They take 50 to 70 s and up to 3.7 GB, show how far they are, and can be stopped: the computing ended within 5 s, and what was read stays. The app says before and afterwards that files come close to the person and that live only leans towards them.
+Two copies (Antoni, Blake) made and used through the core, three other sources each: files reach a similarity of 0.57 and 0.67 to the person, as live 0.51 and 0.55; two halves of their own recordings reach 0.75 and 0.70, other voices 0.1.
+This scorer is one of the two that the search for a live copy optimises, so it flatters the live ones. Measured with others they go 35 to 50 % of the way, and that is what the app promises.
 
 ## Testing on a PC
 
@@ -218,6 +263,7 @@ Watch for: graphics times that grow after some seconds (the card clocks down), "
 | `... --example voice_changer -- IN.wav OUT` | recording through clean-up, live engine and file engine |
 | `... --example convert_live -- OUT --sources A,B --targets p227,... or all` | sets for `score.py` |
 | `... --example convert_files -- OUT` | the same for the file engine, and clones |
+| `cargo run --release -p voice-changer --example convert -- OUT IN.wav ...` | files, takes and copies through the whole core, beside a live voice if you like, with memory and missed blocks |
 | `tools/ml/app/shrink.py`, `assemble.py`, `spec.py` | make the model folder and its list |
 | `tools/ml/app/check_shrunk.py DIR` | the small graphs against the originals |
 
@@ -226,7 +272,7 @@ Watch for: graphics times that grow after some seconds (the card clocks down), "
 - Nobody has listened. `out/studio/approved` and `out/studio/best` hold the same 36 conversions from both engines, `out/studio/library` all voices.
 - No timing on a quiet Mac, on any other Mac, or on any PC. DirectML ran only on the software adapter (WARP), where one block takes seconds.
 - A driver update does not start the test again. Deleting the cache folder does.
-- The pitch and expression sliders do nothing in the file engine. `file_as_live` follows them.
+- The file engine itself ignores pitch and expression; `vc-core` adds them afterwards ([below](#files-takes-and-copies-in-the-app)).
 - Live clones only lean towards the person; see `clone.rs`.
 - `know_speaker` and then another voice: the first 4 s score mos 4.08 instead of 4.15 (12 files), which is next to nothing.
 - **Whispering does not work well**: mos 2.1 and more than half of the words changed (8 files, whispers made from real speech). Voices far below or above the usual range lose half of the words too.

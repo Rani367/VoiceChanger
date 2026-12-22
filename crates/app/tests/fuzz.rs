@@ -531,6 +531,8 @@ impl Fuzz {
             self.frame();
         }
         assert_eq!(self.b.manual.jobs(), 0, "jobs never end");
+        // A welcome that has waited for the microphone goes live as soon as it is there.
+        self.send(Power(false));
         for (i, p) in Place::ALL.into_iter().enumerate() {
             let k = KeyPress::typed(char::from(b'1' + i as u8)).with(Mods { logo: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Default::default() });
             self.event(Event::Key(k.clone()));

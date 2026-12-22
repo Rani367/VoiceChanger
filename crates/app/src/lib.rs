@@ -39,6 +39,7 @@
 //! cargo run -p voice-changer --example films -- /tmp/films               # every movement, twelve pictures to a sheet
 //! cargo run --release -p voice-changer --example pace                    # time per picture
 //! cargo run -p voice-changer -- --data /tmp/try                          # the app, with its own folder
+//! cargo run --release -p voice-changer --example convert -- OUT IN.wav   # files and copies with the real engines, no window
 //! ```
 
 pub mod art;

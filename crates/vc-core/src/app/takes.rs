@@ -56,6 +56,7 @@ struct Recording {
 struct Render {
     take: TakeId,
     file: String,
+    way: Way,
     job: Job,
 }
 
@@ -683,9 +684,9 @@ impl App {
         }
     }
 
-    /// Whether an engine for recordings is at work.
-    pub(super) fn converting(&self) -> bool {
-        self.takes.render.is_some() || self.files.busy()
+    /// Which engine is at work for a take.
+    pub(super) fn converting(&self) -> Option<Way> {
+        self.takes.render.as_ref().map(|r| r.way)
     }
 
     fn step_renders(&mut self) {
@@ -718,7 +719,7 @@ impl App {
                 },
             );
             self.edit_version(&id, &v.file, Progress::Working(0.0));
-            self.takes.render = Some(Render { take: id, file: v.file, job });
+            self.takes.render = Some(Render { take: id, file: v.file, way: v.way, job });
         }
     }
 

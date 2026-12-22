@@ -35,12 +35,13 @@ impl Pool {
     fn idle(&self) -> MutexGuard<'_, Idle> {
         self.idle.lock().unwrap_or_else(|e| e.into_inner())
     }
+    /// Takes out an engine that nobody uses. Dropping it gives its memory back.
+    pub fn free(&self, way: Way) -> Option<Box<dyn FileEngine>> {
+        let mut l = self.idle();
+        l.iter().position(|(w, _)| *w == way).map(|i| l.swap_remove(i).1)
+    }
     fn take(&self, way: Way, studio: &dyn Studio) -> Result<Box<dyn FileEngine>, JobError> {
-        let spare = {
-            let mut l = self.idle();
-            l.iter().position(|(w, _)| *w == way).map(|i| l.swap_remove(i).1)
-        };
-        Ok(match (spare, way) {
+        Ok(match (self.free(way), way) {
             (Some(e), _) => e,
             (None, Way::Natural) => studio.file()?,
             (None, Way::AsLive) => studio.file_as_live()?,
@@ -53,10 +54,7 @@ impl Pool {
         // Freeing its memory can take a moment.
         drop(extra);
     }
-    pub fn is_empty(&self) -> bool {
-        self.idle().is_empty()
-    }
-    /// Frees their memory, which can take a moment.
+    /// Frees the memory of all, which can take a moment.
     pub fn clear(&self) {
         let all = std::mem::take(&mut *self.idle());
         drop(all);

@@ -168,11 +168,12 @@ fn the_computer_is_measured_in_a_quiet_moment() {
 
     r.send(Power(false));
     r.until("again", |s| s.quality.measuring);
+    // Counted before the answer: the next engine may be there before this thread looks.
+    let built = r.knobs.built.load(Relaxed);
     studio.endless.store(false, Relaxed);
     let s = r.until("measured", |s| s.quality.loads.is_some());
     assert_eq!((s.quality.loads, s.quality.now, s.quality.measuring), (Some([25, 38, 75]), Quality::Balanced, false));
     // The engine that was ready did not know the answer yet.
-    let built = r.knobs.built.load(Relaxed);
     r.settle();
     r.run(1.0);
     r.settle();

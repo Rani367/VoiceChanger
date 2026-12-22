@@ -156,7 +156,8 @@ fn notes(folder: &Path) -> Vec<(SystemTime, PathBuf)> {
 fn last_crash(folder: &Path) -> Option<PathBuf> {
     let mark = folder.join("last-start");
     let since = mark.metadata().and_then(|m| m.modified()).ok();
-    let _ = fs::write(&mark, b"");
+    // Not empty: Windows does not call it a change when nothing replaces nothing, and the same crash would be told at every start.
+    let _ = fs::write(&mark, date(SystemTime::now()));
     let since = since?;
     let ours = notes(folder).into_iter().filter(|(_, p)| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("crash ")));
     ours.chain(os::crash_reports()).filter(|(t, _)| *t >= since).max().map(|(_, p)| p)

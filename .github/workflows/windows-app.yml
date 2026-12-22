@@ -27,7 +27,7 @@ env:
 jobs:
   windows-x64:
     runs-on: windows-2025
-    timeout-minutes: 90
+    timeout-minutes: 120
     defaults:
       run:
         shell: pwsh
@@ -171,8 +171,15 @@ jobs:
         if: always() && steps.do.outputs.pictures == 'true'
         timeout-minutes: 30
         run: |
-          foreach ($set in 'shots', 'shots_first', 'shots_places') {
-            Measure-Command { cargo run --profile ci -p voice-changer --example $set -- out/pictures large '@1' 2>&1 | Out-Host; if ($LASTEXITCODE -ne 0) { throw "$set failed" } } | ForEach-Object { "$set took $([int]$_.TotalSeconds) s" }
+          # Some of each kind: in software every picture takes seconds. Without the names all are drawn, in 15 minutes.
+          $some = @{
+            shots        = 'rest', 'live', 'live-deep', 'live-violet', 'speak-as-me', 'muted', 'overloaded', 'microphone-blocked', 'install', 'guide', 'keys', 'sound-tuned', 'filtered', 'elsewhere', 'library'
+            shots_first  = 'welcome', 'welcome-reading', 'welcome-six', 'welcome-split-2', 'welcome-offer', 'mine'
+            shots_places = 'studio-take', 'board', 'settings', 'settings-quality', 'settings-shortcuts', 'settings-privacy', 'settings-remove', 'settings-credits'
+          }
+          foreach ($set in $some.Keys) {
+            cargo run --profile ci -p voice-changer --example $set -- out/pictures large '@1' $some[$set] 2>&1 | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "$set failed" }
           }
           cargo run --profile ci -p voice-changer --example shots -- out/pictures small '@2' live sound settings guide 2>&1 | Out-Host
 

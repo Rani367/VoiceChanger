@@ -20,7 +20,7 @@ use vc_core::{
     chain::{Character, Cleanup, Shape},
     codec::{self, Format},
     keys::HotAction,
-    state::{Choice, CloneStage, Progress, Side, Volumes, Whose},
+    state::{Choice, CloneStage, Progress, Side, Volumes, Way, Whose},
     store::Scratch,
     testing::{ToneStudio, speech},
 };
@@ -146,7 +146,7 @@ impl Fuzz {
         let (talk, bad, pad) = (path("talk.wav"), path("bad.mp3"), path("pad.wav"));
         let (a, b) = (self.coin(), self.coin());
         let x = self.rng.uniform() as f32;
-        Some(match self.below(66) {
+        Some(match self.below(67) {
             0..=6 => Choose(voice(i)),
             7..=11 => Power(true),
             12..=13 => Power(false),
@@ -155,7 +155,7 @@ impl Fuzz {
             17 => SpeakAsMe(a),
             18 => Compare(a),
             19 => if a { LessDelay } else { TryAgain },
-            20 => Offset(24.0 * x - 12.0),
+            20 => if a { Offset(24.0 * x - 12.0) } else { Expression(2.0 * x - 1.0) },
             21 => SetShape(Shape { size: if a { 0.0 } else { x }, breath: x, ..Default::default() }),
             22 => SetCharacter(if a { None } else { Some(Character { id: s.characters.get(i % s.characters.len().max(1))?.id.clone(), amount: x }) }),
             23 => UseCharacter(s.characters.get(i % s.characters.len().max(1))?.id.clone()),
@@ -166,14 +166,14 @@ impl Fuzz {
             28 => UsePreset(1 + i as u32 % 3),
             29 => DeletePreset(1 + i as u32 % 3),
             30 => Favourite(voice(i), a),
-            31 => Preview(voice(i)),
+            31 => if a { Preview(voice(i)) } else { PreviewAs(voice(i), if b { Way::Natural } else { Way::AsLive }) },
             32 => Blend { parts: vec![(voice(i), x), (voice((i + 1) % 12), 1.0)], name: "Mix".into() },
             33 => DeleteVoice(own?),
             34 => RenameVoice(own?, format!("Name {i}")),
             35 => Choose(own?),
             36 => CloneStart { name: "Me".into(), whose: Whose::Mine },
             37 => if a { CloneMore } else { CloneAddFile(talk) },
-            38 => if a { CloneFinish } else { CloneCancel },
+            38 => [CloneFinish, CloneCancel, CloneStop][i % 3].clone(),
             39..=40 => ReadLine,
             41..=42 => StopReading,
             43..=45 => Record(a),
@@ -199,6 +199,7 @@ impl Fuzz {
             62 => if a { RestorePad } else { MovePad { id: s.board.pads.last()?.id, to: i } },
             63 => DeleteVersion(take?.id.clone(), i % 3),
             64 => TrimTake(take?.id.clone(), Some([0.7 * x, if a { 0.8 } else { f32::NAN }])),
+            65 => SetWay(if a { Way::Natural } else { Way::AsLive }),
             _ => {
                 let n = s.notices.get(i % s.notices.len().max(1))?.id;
                 if a { Fix(n) } else { Dismiss(n) }
@@ -380,6 +381,7 @@ impl Fuzz {
         }
         if let Some(c) = &s.cloning {
             assert!(c.speech == 0.0 || !matches!(c.stage, CloneStage::Consent { .. }), "speech for a clone before the consent: {c:?}");
+            assert!((0.0..=1.0).contains(&c.made), "{c:?}");
         }
         assert!(s.notices.len() < 25);
         for (i, t) in s.takes.iter().enumerate() {

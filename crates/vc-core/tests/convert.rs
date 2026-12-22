@@ -166,6 +166,23 @@ fn the_heavy_engine_goes_when_it_is_idle() {
     r.settle();
 }
 
+/// Somebody tries voices for a while after converting a file: that needs the light engine only.
+#[test]
+fn the_heavy_engine_goes_while_the_other_one_works() {
+    let mut r = Rig::new();
+    let file = talk(&r, "Talk.wav", 200.0, 3.0);
+    r.send(ConvertFiles(vec![file.clone()], sound(4), Format::Wav));
+    converted(&mut r);
+    r.send(SetWay(Way::AsLive));
+    for i in 0..8 {
+        r.send(ConvertFiles(vec![file.clone()], sound(i), Format::Wav));
+        converted(&mut r);
+        r.run(10.0);
+    }
+    r.settle();
+    assert_eq!([0, 1].map(|i| r.knobs.files[i].load(Relaxed)), [0, 1]);
+}
+
 /// A person says the sentence, so that a voice can be made.
 fn agreed(r: &mut Rig) {
     r.send(CloneStart { name: "Me".into(), whose: Whose::Mine });
