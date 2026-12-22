@@ -83,37 +83,66 @@ if ($Disturb -and $haveOutput) {
         # The tool passes if it saw changes and plays again at the end.
         Step "recovery from a restarted service and a removed device" {
             $out = Join-Path $env:TEMP "vc-hotplug.txt"
-            # Three losses: the playing device, the audio service, and the playing device again.
+            # What "Disable" in the Sound control panel calls. Undocumented, so for this test only.
+            # pnputil is no substitute: Windows keeps offering the endpoint and streams play on.
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+[ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")] class PolicyConfigClient {}
+[ComImport, Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IPolicyConfig {
+    void a(); void b(); void c(); void d(); void e(); void f(); void g(); void h(); void i(); void j(); void k();
+    [PreserveSig] int SetEndpointVisibility([MarshalAs(UnmanagedType.LPWStr)] string id, [MarshalAs(UnmanagedType.Bool)] bool visible);
+}
+public static class SoundPanel {
+    public static int Show(string id, bool visible) { return ((IPolicyConfig)new PolicyConfigClient()).SetEndpointVisibility(id, visible); }
+}
+"@
+            $begin = Get-Date
             $p = Start-Process $tool -ArgumentList "hotplug", "50", "3" -PassThru -NoNewWindow -RedirectStandardOutput $out
             $null = $p.Handle   # keeps the exit code available
-            function Stamp([string] $what) { "$((Get-Date).ToUniversalTime().ToString('HH:mm:ss'))  $what" }
-            # Switches the default output off for six seconds. That is the device the tool plays to.
-            function Unplug-Playing {
+            $script:marks = [ordered]@{}
+            function Mark([string] $what) {
+                $script:marks[$what] = ((Get-Date) - $begin).TotalSeconds
+                "{0,7:n2} s  {1}" -f $script:marks[$what], $what
+            }
+            # Disables the default output for six seconds. That is the device the tool plays to.
+            function Disable-Playing([string] $when) {
                 $line = & $tool devices | Select-String "^default output: Some"
                 $id = [regex]::Match("$line", '\{0\.0\.0\.0+\}\.\{[0-9a-f-]+\}').Value
-                Stamp "switching the playing device off: $id"
-                pnputil /disable-device "SWD\MMDEVAPI\$id"
+                Mark "device disabled $when"
+                "    $id, result $([SoundPanel]::Show($id, $false))"
                 Start-Sleep 2
-                Stamp "a new program now sees:"
-                & $tool devices | Select-String "^\S.*\[|^default output" | ForEach-Object { "    $_" }
+                $seen = & $tool devices | Select-String "^\S.*\[|^default output"
+                $seen | ForEach-Object { "    a new program sees $_" }
+                if ($seen -match [regex]::Escape($id)) { throw "Windows still offers the device, so this proves nothing" }
                 Start-Sleep 4
-                pnputil /enable-device "SWD\MMDEVAPI\$id"
-                Stamp "switched on again"
+                "    enabled again, result $([SoundPanel]::Show($id, $true))"
                 Start-Sleep 5
             }
+            $fair = $false
             try {
                 Start-Sleep 5
-                Unplug-Playing
-                Stamp "restarting the audio service"
+                Disable-Playing "before the restart"
+                Mark "audio service restarted"
                 Restart-Service Audiosrv -Force
                 Start-Sleep 7
-                Unplug-Playing
+                Disable-Playing "after the restart"
+                $fair = $true
             } catch {
                 "the disturbance itself failed: $_"
             }
             $p.WaitForExit()
-            Get-Content $out
-            $global:LASTEXITCODE = $p.ExitCode
+            $said = Get-Content $out
+            $said
+            # Every disturbance needs its own reaction. The two clocks differ by the start of the tool.
+            $noticed = foreach ($m in $script:marks.GetEnumerator()) {
+                $at = $said | Select-String '^\s*([\d.]+) s  notice Output' | ForEach-Object { [double]$_.Matches[0].Groups[1].Value } |
+                    Where-Object { $_ -gt $m.Value - 1 -and $_ -lt $m.Value + 4 } | Select-Object -First 1
+                Write-Host ("{0}: {1}" -f $m.Key, $(if ($at) { "noticed at $at s" } else { "NOT NOTICED" }))
+                [bool]$at
+            }
+            $global:LASTEXITCODE = [int](-not ($fair -and $p.ExitCode -eq 0 -and $noticed -notcontains $false))
         }
     }
 }
