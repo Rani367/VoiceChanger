@@ -1,0 +1,12 @@
+/target
+/out
+/models
+/spikes/*/target
+/driver/build
+.venv/
+__pycache__/
+.DS_Store
+*.part
+# Kept on this Mac only: abandoned prototypes, and recordings of real volunteers (fetch.py can restore them).
+/spikes
+/testdata/sources

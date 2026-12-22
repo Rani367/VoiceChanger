@@ -1,0 +1,33 @@
+[package]
+name = "vc-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "GPU renderer and widgets for Voice Changer: one look on macOS and Windows."
+
+[dependencies]
+accesskit = "0.25"
+accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06"] }
+arboard = { version = "3", default-features = false }
+bytemuck = { version = "1", features = ["derive"] }
+etagere = "0.3"
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
+parley = "0.14"
+raw-window-handle = "0.6"
+swash = "0.2"
+taffy = "0.17"
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "metal", "dx12"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-core-graphics = "0.3"
+objc2-quartz-core = { version = "0.3", features = ["CADisplayLink", "CAMetalLayer", "CAFrameRateRange"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Accessibility"] }

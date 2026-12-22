@@ -1,0 +1,26 @@
+[project]
+name = "voice-ml-tools"
+version = "0.1.0"
+description = "Development-only: export models to ONNX and check Rust output against the reference. Not shipped."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "torch",
+  "torchaudio",
+  "onnx",
+  "onnxscript",
+  "onnxruntime",
+  "soundfile",
+  "librosa",
+  "scipy",
+  "numpy",
+  "huggingface-hub",
+  "safetensors",
+  "distillmos>=0.9.1",
+  "pyloudnorm>=0.2.0",
+  "s3tokenizer>=0.3.0",
+  "diffusers>=0.43.0",
+  "einops>=0.8.2",
+  "conformer>=0.3.2",
+  "omegaconf>=2.4.0",
+  "coremltools>=9.0",
+]
