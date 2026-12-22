@@ -19,7 +19,7 @@ fn main() -> Res {
         Some("devices") => devices(),
         Some("silence") => silence(num(1, 2.0), num(2, 0.0) as u32),
         Some("session") => session(num(1, 20.0), num(2, 480.0) as usize, num(3, 0.0), a.get(4).is_some_and(|x| x == "normal")),
-        Some("hotplug") => hotplug(num(1, 60.0)),
+        Some("hotplug") => hotplug(num(1, 60.0), num(2, 1.0) as u32),
         Some("cycle") => cycle(num(1, 50.0) as usize),
         Some("watch") => watch(num(1, 60.0)),
         Some("cable") => cable(num(1, 10.0), a.get(2)),
@@ -31,7 +31,7 @@ fn main() -> Res {
                  \x20 devices                      list devices and their latencies\n\
                  \x20 silence [seconds] [frames]   play digital silence, with several buffer sizes or just one\n\
                  \x20 session [seconds] [block] [ppm] [normal]  full session: synthetic mic -> engine -> silenced speakers\n\
-                 \x20 hotplug [seconds]            react to devices that come and go (silent)\n\
+                 \x20 hotplug [seconds] [losses]   react to devices that come and go (silent); Windows: fails if fewer losses are noticed\n\
                  \x20 cycle [count]                open and close two silent streams again and again\n\
                  \x20 watch [seconds]              print device events\n\
                  \x20 cable [seconds] [sink]       quiet tone through the virtual microphone or cable, measures it\n\
@@ -195,7 +195,10 @@ fn session(seconds: f64, block: usize, ppm: f64, normal_priority: bool) -> Res {
 
 /// Windows offers no private test device, so a person has to provide the events.
 #[cfg(windows)]
-fn hotplug(seconds: f64) -> Res {
+fn hotplug(seconds: f64, expected: u32) -> Res {
+    // UTC, to compare with the log of whoever disturbs us.
+    let clock_time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() % 86400;
+    println!("started at {:02}:{:02}:{:02}", clock_time / 3600, clock_time / 60 % 60, clock_time % 60);
     let b = Arc::new(Synthetic::new(NativeBackend::new(), 0.0, Arc::new(|_| 0.1), None));
     let events = b.events()?;
     let mut s = Session::new(b.clone(), Box::new(Busy { block: 480, seconds: 0.001, n: 0 }), SessionConfig::default())?;
@@ -206,7 +209,7 @@ fn hotplug(seconds: f64) -> Res {
     let begin = b.now();
     let mut callbacks = 0;
     println!("Within {seconds} s: unplug and replug headphones, change the default output, change the format of the device in Sound settings. Silence follows the default output.");
-    let mut switches = 0;
+    let (mut losses, mut playing) = (0, None);
     for _ in 0..(seconds / 0.02) as usize {
         b.sleep(Duration::from_millis(20));
         let t = b.now() - begin;
@@ -214,7 +217,10 @@ fn hotplug(seconds: f64) -> Res {
             println!("  {t:6.2} s  system: {e:?}");
         }
         for n in s.tick() {
-            switches += matches!(n, Notice::Output(..)) as u32;
+            if let Notice::Output(_, now) = &n {
+                losses += (playing.is_some() && *now != playing) as u32;
+                playing.clone_from(now);
+            }
             println!("  {t:6.2} s  notice {n:?}, now {:?}", s.output_stream(Slot::Monitor).map(|x| x.0.detail.clone()));
         }
         // A counter that starts again is a new stream, even when nothing had to be announced.
@@ -224,12 +230,13 @@ fn hotplug(seconds: f64) -> Res {
         }
         callbacks = c;
     }
-    println!("{switches} changes seen, playing at the end: {}", s.playout(Slot::Monitor).state == PlayoutState::Playing);
-    if switches > 1 && s.playout(Slot::Monitor).state == PlayoutState::Playing { Ok(()) } else { Err("no change was seen, or no recovery".into()) }
+    let plays = s.playout(Slot::Monitor).state == PlayoutState::Playing;
+    println!("lost the playing device {losses} times (expected {expected}), playing at the end: {plays}");
+    if losses >= expected && plays { Ok(()) } else { Err("a loss went unnoticed, or there was no recovery".into()) }
 }
 
 #[cfg(target_os = "macos")]
-fn hotplug(_seconds: f64) -> Res {
+fn hotplug(_seconds: f64, _losses: u32) -> Res {
     let b = Arc::new(Synthetic::new(NativeBackend::new(), 0.0, Arc::new(|_| 0.1), None));
     let speakers = b.default_device(Direction::Output)?.ok_or("no output device")?;
     let events = b.events()?;

@@ -22,6 +22,7 @@
 param(
     [string[]] $Require = @(),
     [switch] $Disturb,
+    [switch] $OnlyRecovery,   # with -Disturb: skip everything else
     [string] $Log = "windows-check.log"
 )
 
@@ -57,20 +58,21 @@ if (-not $results["build"]) { Pop-Location; exit 1 }
 $target = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
 $tool = Join-Path $target "release\vc-audio-tool.exe"
 
-Step "logic and simulation" { cargo test --release -p vc-audio }
-Step "live tests" { cargo test --release -p vc-audio --test windows_live -- --ignored --test-threads=1 --nocapture }
-Step "devices" { & $tool devices }
-
 $haveOutput = -not (& $tool devices | Select-String -Quiet "default output: None")
 $haveCable = [bool](& $tool devices | Select-String -Quiet "usable without asking: [1-9]")
-if ($haveOutput) {
+Step "devices" { & $tool devices }
+if (-not $OnlyRecovery) {
+    Step "logic and simulation" { cargo test --release -p vc-audio }
+    Step "live tests" { cargo test --release -p vc-audio --test windows_live -- --ignored --test-threads=1 --nocapture }
+}
+if ($haveOutput -and -not $OnlyRecovery) {
     Step "silence, all buffer sizes" { & $tool silence 2 }
     # The session checks every sample of 20 s for clicks, with a 10 ms and a 40 ms engine block.
     Step "session, 10 ms blocks" { & $tool session 20 480 }
     Step "session, 40 ms blocks" { & $tool session 20 1920 }
     Step "open and close" { & $tool cycle 30 }
 }
-if ($haveCable) { Step "virtual cable" { & $tool cable 10 } }
+if ($haveCable -and -not $OnlyRecovery) { Step "virtual cable" { & $tool cable 10 } }
 
 if ($Disturb -and $haveOutput) {
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -81,31 +83,31 @@ if ($Disturb -and $haveOutput) {
         # The tool passes if it saw changes and plays again at the end.
         Step "recovery from a restarted service and a removed device" {
             $out = Join-Path $env:TEMP "vc-hotplug.txt"
-            $p = Start-Process $tool -ArgumentList "hotplug", "35" -PassThru -NoNewWindow -RedirectStandardOutput $out
+            # Three losses: the playing device, the audio service, and the playing device again.
+            $p = Start-Process $tool -ArgumentList "hotplug", "50", "3" -PassThru -NoNewWindow -RedirectStandardOutput $out
             $null = $p.Handle   # keeps the exit code available
+            function Stamp([string] $what) { "$((Get-Date).ToUniversalTime().ToString('HH:mm:ss'))  $what" }
+            # Switches the default output off for six seconds. That is the device the tool plays to.
+            function Unplug-Playing {
+                $line = & $tool devices | Select-String "^default output: Some"
+                $id = [regex]::Match("$line", '\{0\.0\.0\.0+\}\.\{[0-9a-f-]+\}').Value
+                Stamp "switching the playing device off: $id"
+                pnputil /disable-device "SWD\MMDEVAPI\$id"
+                Start-Sleep 2
+                Stamp "a new program now sees:"
+                & $tool devices | Select-String "^\S.*\[|^default output" | ForEach-Object { "    $_" }
+                Start-Sleep 4
+                pnputil /enable-device "SWD\MMDEVAPI\$id"
+                Stamp "switched on again"
+                Start-Sleep 5
+            }
             try {
                 Start-Sleep 5
-                "restarting the audio service"
+                Unplug-Playing
+                Stamp "restarting the audio service"
                 Restart-Service Audiosrv -Force
-                Start-Sleep 8
-                # Whichever Windows lets go of: the cable itself, or only its playback end.
-                $cable = Get-PnpDevice -Class MEDIA -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -match "VBAudioVAC" }
-                $ends = Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -match "VB-Audio" -and $_.InstanceId -match "0\.0\.0\." }
-                $gone = $false
-                foreach ($d in @($cable) + @($ends)) {
-                    if (-not $d) { continue }
-                    pnputil /disable-device $d.InstanceId
-                    if ((Get-PnpDevice -InstanceId $d.InstanceId).Status -ne "OK") {
-                        "removed $($d.FriendlyName)"
-                        $gone = $true
-                        Start-Sleep 5
-                        pnputil /enable-device $d.InstanceId
-                        break
-                    }
-                    "Windows would not remove $($d.FriendlyName)"
-                    pnputil /enable-device $d.InstanceId | Out-Null
-                }
-                if (-not $gone) { "NOT TESTED: removing a device. Only the service restart was." }
+                Start-Sleep 7
+                Unplug-Playing
             } catch {
                 "the disturbance itself failed: $_"
             }
