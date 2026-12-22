@@ -6,10 +6,10 @@ on:
     paths: ["crates/vc-audio/**", ".github/workflows/windows-audio.yml"]
   workflow_dispatch:
     inputs:
-      only_recovery:
-        description: Only take devices away and bring them back
-        type: boolean
-        default: true
+      only:
+        description: Run just one part
+        type: choice
+        options: ["", recovery, cable]
 concurrency:
   group: windows-audio-${{ github.ref }}
   cancel-in-progress: true
@@ -39,7 +39,7 @@ jobs:
           }
       - name: Prove the backend
         shell: pwsh
-        run: crates/vc-audio/scripts/windows-check.ps1 -Require output,cable -Disturb -OnlyRecovery:$${{ inputs.only_recovery || false }}
+        run: crates/vc-audio/scripts/windows-check.ps1 -Require output,cable -Disturb -Only '${{ inputs.only }}'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

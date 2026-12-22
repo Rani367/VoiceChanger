@@ -244,7 +244,7 @@ fn a_session_runs_on_a_real_clock() {
 fn a_virtual_cable_carries_a_tone() {
     let b = Wasapi::new();
     let Some(c) = b.cables().unwrap().into_iter().find(|c| c.known) else { return missing("cable") };
-    let r = match probe::test_cable(&b, &c, 5.0) {
+    let r = match probe::test_cable(&b, &c, 5.0, 128) {
         Err(AudioError::MicrophoneDenied) => panic!("Windows blocks the microphone: Settings > Privacy & security > Microphone > Let desktop apps access your microphone"),
         r => r.unwrap(),
     };

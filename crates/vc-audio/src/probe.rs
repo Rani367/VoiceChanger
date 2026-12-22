@@ -18,6 +18,8 @@ const HZ: f64 = 500.0;
 const LEVEL: f64 = 0.01;
 /// Silence before the tone, so that both clocks are known when it starts.
 const LEAD_IN: f64 = 1.0;
+/// Deviation from a pure tone that still counts as whole: half of what a lost sample gives.
+const CLEAN: f64 = 0.03;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CableReport {
@@ -28,6 +30,8 @@ pub struct CableReport {
     pub gain: f64,
     /// Largest deviation from a pure tone, 1 = as large as the tone. A lost sample gives about 0.06.
     pub distortion: f64,
+    /// Where the tone broke, seconds after its start. Breaks closer than 20 ms count as one.
+    pub breaks: Vec<f64>,
     pub played: StreamStats,
     pub captured: StreamStats,
     pub sink: StreamInfo,
@@ -37,22 +41,29 @@ pub struct CableReport {
 impl CableReport {
     /// The tone arrived whole.
     pub fn is_clean(&self) -> bool {
-        self.latency.is_some() && self.distortion < 0.03
+        self.latency.is_some() && self.distortion < CLEAN
     }
 }
 
-/// Silence, then a tone that is a function of time, so its start can be recognised.
+/// Silence, then a tone that starts at a known time. From then on it counts samples: following the
+/// clock would turn every correction of the clock into a break that no listener would hear.
 struct Tone {
     clock: Dll,
     start: Arc<AtomicU64>,
+    /// Time since the start at the next block, and per frame.
+    running: Option<(f64, f64)>,
 }
 impl OutputSource for Tone {
     fn render(&mut self, t: &BlockTime, x: &mut [f32]) {
         self.clock.update(t.sample_time, t.host_time);
-        let start = f64::from_bits(self.start.load(Relaxed));
+        let (at, spf) = self.running.unwrap_or_else(|| (self.clock.host() - f64::from_bits(self.start.load(Relaxed)), self.clock.spf()));
         for (i, x) in x.iter_mut().enumerate() {
-            let at = self.clock.host() + i as f64 * self.clock.spf() - start;
+            let at = at + i as f64 * spf;
             *x = if at > 0.0 { (LEVEL * (TAU * HZ * at).sin()) as f32 } else { 0.0 };
+        }
+        let next = at + x.len() as f64 * spf;
+        if next > 0.0 {
+            self.running = Some((next, spf));
         }
     }
 }
@@ -70,9 +81,10 @@ impl InputSink for Record {
     }
 }
 
-/// Takes `seconds` plus about two. Run it on a control thread.
-pub fn test_cable(b: &dyn Backend, c: &Cable, seconds: f64) -> Result<CableReport> {
-    let cfg = |u: &str| StreamConfig { uid: u.into(), buffer_frames: 128, channel: 0 };
+/// Takes `seconds` plus about two. Run it on a control thread. `frames` is the buffer size of both
+/// ends; what listeners hear is made with [`crate::SessionConfig::buffer_frames`].
+pub fn test_cable(b: &dyn Backend, c: &Cable, seconds: f64, frames: u32) -> Result<CableReport> {
+    let cfg = |u: &str| StreamConfig { uid: u.into(), buffer_frames: frames, channel: 0 };
     let (start, at) = (Arc::new(AtomicU64::new(f64::MAX.to_bits())), Arc::new(ClockCell::default()));
     let mut heard = None;
     let mic = b.open_input(&cfg(&c.mic), Box::new(|i| {
@@ -81,7 +93,7 @@ pub fn test_cable(b: &dyn Backend, c: &Cable, seconds: f64) -> Result<CableRepor
         Box::new(Record { clock: Dll::new(i.rate), ring: w, at: at.clone() })
     }))?;
     let s = start.clone();
-    let sink = b.open_output(&cfg(&c.sink), Box::new(move |i| Box::new(Tone { clock: Dll::new(i.rate), start: s })))?;
+    let sink = b.open_output(&cfg(&c.sink), Box::new(move |i| Box::new(Tone { clock: Dll::new(i.rate), start: s, running: None })))?;
     b.sleep(Duration::from_secs_f64(LEAD_IN));
     let t0 = b.now() + 0.2;
     start.store(t0.to_bits(), Relaxed);
@@ -97,7 +109,7 @@ pub fn test_cable(b: &dyn Backend, c: &Cable, seconds: f64) -> Result<CableRepor
     r.read(origin, &mut x);
     // The tone may arrive at any volume; its loudest part tells which.
     let gain = x.iter().fold(0.0f32, |m, v| m.max(v.abs())) as f64 / LEVEL;
-    let mut report = CableReport { latency: None, gain, distortion: 0.0, played, captured, sink: sink_info, mic: mic_info };
+    let mut report = CableReport { latency: None, gain, distortion: 0.0, breaks: Vec::new(), played, captured, sink: sink_info, mic: mic_info };
     let Some(clock) = at.read().filter(|p| p.epoch == 1 && gain > 1e-3) else { return Ok(report) };
     // The first sample above a tenth of the level is 32 us into a sine.
     let onset = x.iter().position(|v| v.abs() as f64 > 0.1 * gain * LEVEL).unwrap();
@@ -106,8 +118,14 @@ pub fn test_cable(b: &dyn Backend, c: &Cable, seconds: f64) -> Result<CableRepor
     // A sine satisfies x[n] = 2cos(w) x[n-1] - x[n-2]; clicks and gaps do not.
     let k = 2.0 * (TAU * HZ * clock.spf).cos();
     let body = &x[(onset + 480).min(x.len())..];
-    let worst = body.windows(3).map(|w| (w[2] as f64 - k * w[1] as f64 + w[0] as f64).abs()).fold(0.0, f64::max);
-    report.distortion = worst / (gain * LEVEL);
+    for (i, w) in body.windows(3).enumerate() {
+        let off = (w[2] as f64 - k * w[1] as f64 + w[0] as f64).abs() / (gain * LEVEL);
+        report.distortion = report.distortion.max(off);
+        let at = (i + 480) as f64 * clock.spf;
+        if off >= CLEAN && report.breaks.last().is_none_or(|b| at - b > 0.02) {
+            report.breaks.push(at);
+        }
+    }
     Ok(report)
 }
 
@@ -145,14 +163,16 @@ mod tests {
             if hole && (1.0e6 + 2.0..1.0e6 + 2.001).contains(&t) { 0.0 } else { 0.5 * x }
         }));
         let c = Cable { sink: "sink".into(), mic: "mic".into(), name: "x".into(), known: true };
-        test_cable(&sim, &c, 2.0).unwrap()
+        test_cable(&sim, &c, 2.0, 128).unwrap()
     }
 
     #[test]
     fn a_cable_is_measured() {
         let r = run(false, true);
         assert!(r.is_clean() && (r.latency.unwrap() - 0.0125).abs() < 5e-5 && (r.gain - 0.5).abs() < 0.01, "{r:?}");
-        assert!(!run(true, true).is_clean());
+        assert!(r.breaks.is_empty());
+        let r = run(true, true);
+        assert!(!r.is_clean() && r.breaks.len() == 1 && (r.breaks[0] - 0.8).abs() < 0.02, "{:?}", r.breaks);
         let r = run(false, false);
         assert!(!r.is_clean() && r.latency.is_none());
     }

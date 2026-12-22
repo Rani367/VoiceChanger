@@ -22,7 +22,7 @@ fn main() -> Res {
         Some("hotplug") => hotplug(num(1, 60.0), num(2, 1.0) as u32),
         Some("cycle") => cycle(num(1, 50.0) as usize),
         Some("watch") => watch(num(1, 60.0)),
-        Some("cable") => cable(num(1, 10.0), a.get(2)),
+        Some("cable") => cable(num(1, 10.0), num(2, 128.0) as u32, a.get(3)),
         #[cfg(target_os = "macos")]
         Some("vmic") => vmic(num(1, 10.0)),
         _ => {
@@ -34,7 +34,7 @@ fn main() -> Res {
                  \x20 hotplug [seconds] [losses]   react to devices that come and go (silent); Windows: fails if fewer losses are noticed\n\
                  \x20 cycle [count]                open and close two silent streams again and again\n\
                  \x20 watch [seconds]              print device events\n\
-                 \x20 cable [seconds] [sink]       quiet tone through the virtual microphone or cable, measures it\n\
+                 \x20 cable [seconds] [frames] [sink]  quiet tone through the virtual microphone or cable, measures it\n\
                  \x20 vmic [seconds]               macOS, after driver/install.sh: checks every sample through 'Voice Changer Mic'"
             );
             std::process::exit(2);
@@ -329,7 +329,7 @@ fn watch(seconds: f64) -> Res {
     Ok(())
 }
 
-fn cable(seconds: f64, sink: Option<&String>) -> Res {
+fn cable(seconds: f64, frames: u32, sink: Option<&String>) -> Res {
     let b = NativeBackend::new();
     let all = b.cables()?;
     let c = match sink {
@@ -338,12 +338,13 @@ fn cable(seconds: f64, sink: Option<&String>) -> Res {
     };
     let c = c.ok_or("no virtual microphone found; see 'devices' for what is installed")?;
     println!("{}: the system may ask for microphone access. No real microphone is used.", c.name);
-    let r = probe::test_cable(&b, c, seconds)?;
+    let r = probe::test_cable(&b, c, seconds, frames)?;
     println!("into  {}: {:?}\nout of {}: {:?}", r.sink.detail, r.played, r.mic.detail, r.captured);
     match r.latency {
         Some(l) => println!("time in the cable {:.2} ms, volume {:.3}, largest deviation from the tone {:.4}", l * 1e3, r.gain, r.distortion),
         None => println!("nothing arrived; is the volume of either end at zero, or microphone access denied?"),
     }
+    println!("{} breaks in {seconds} s: {:.2?}", r.breaks.len(), &r.breaks[..r.breaks.len().min(20)]);
     if r.is_clean() { Ok(()) } else { Err("the cable does not deliver the tone unharmed".into()) }
 }
 

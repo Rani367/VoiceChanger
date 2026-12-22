@@ -22,7 +22,7 @@
 param(
     [string[]] $Require = @(),
     [switch] $Disturb,
-    [switch] $OnlyRecovery,   # with -Disturb: skip everything else
+    [ValidateSet('', 'recovery', 'cable')] [string] $Only = '',   # skip everything else
     [string] $Log = "windows-check.log"
 )
 
@@ -61,20 +61,23 @@ $tool = Join-Path $target "release\vc-audio-tool.exe"
 $haveOutput = -not (& $tool devices | Select-String -Quiet "default output: None")
 $haveCable = [bool](& $tool devices | Select-String -Quiet "usable without asking: [1-9]")
 Step "devices" { & $tool devices }
-if (-not $OnlyRecovery) {
+if (-not $Only) {
     Step "logic and simulation" { cargo test --release -p vc-audio }
     Step "live tests" { cargo test --release -p vc-audio --test windows_live -- --ignored --test-threads=1 --nocapture }
 }
-if ($haveOutput -and -not $OnlyRecovery) {
+if ($haveOutput -and -not $Only) {
     Step "silence, all buffer sizes" { & $tool silence 2 }
     # The session checks every sample of 20 s for clicks, with a 10 ms and a 40 ms engine block.
     Step "session, 10 ms blocks" { & $tool session 20 480 }
     Step "session, 40 ms blocks" { & $tool session 20 1920 }
     Step "open and close" { & $tool cycle 30 }
 }
-if ($haveCable -and -not $OnlyRecovery) { Step "virtual cable" { & $tool cable 10 } }
+if ($haveCable -and $Only -ne 'recovery') {
+    # A minute each: one lost block in ten seconds is easily missed, and listeners would hear it.
+    foreach ($frames in 128, 256, 480) { Step "virtual cable, $frames frames" { & $tool cable 60 $frames } }
+}
 
-if ($Disturb -and $haveOutput) {
+if ($Disturb -and $haveOutput -and $Only -ne 'cable') {
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     if (-not $admin) {
         "-Disturb needs an administrator" | Say
