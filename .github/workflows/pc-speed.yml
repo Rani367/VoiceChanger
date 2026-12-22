@@ -2,7 +2,7 @@
 name: pc-speed
 on:
   push:
-    branches: [main, pc-speed]
+    branches: [main]
     paths: ["tools/ml/pc/**", ".github/workflows/pc-speed.yml"]
   workflow_dispatch:
 permissions:
