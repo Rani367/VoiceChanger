@@ -68,7 +68,11 @@ impl App {
     pub(super) fn refresh_library(&mut self) {
         let l = &mut self.state.library;
         let me = Personal { pitch: self.state.own_pitch, favourites: &l.favourites, recents: &l.recents };
-        let (shown, starters) = (l.query.run(&l.voices, &me), library::starters(&l.voices, &me, 6));
+        let shown = l.query.run(&l.voices, &me);
+        let mut starters = library::nearest(&l.voices, &me, &self.cfg.studio.starters());
+        if starters.is_empty() {
+            starters = library::starters(&l.voices, &me, 6)
+        }
         if *l.shown != *shown {
             l.shown = shown.into();
         }
@@ -193,15 +197,21 @@ impl App {
         let mix = |f: fn(PitchRange) -> f32| parts.iter().map(|(v, w)| f(v.info.pitch).log2() * w / sum).sum::<f32>().exp2();
         let mean = |f: fn(Traits) -> f32| parts.iter().map(|(v, w)| f(v.info.traits) * w / sum).sum::<f32>();
         let names: Vec<&str> = parts.iter().map(|p| p.0.info.name.as_str()).collect();
+        // "Ada", "Ada and Bo", "Ada, Bo and Cleo".
+        let names = names.split_last().map_or(String::new(), |(last, rest)| if rest.is_empty() { (*last).into() } else { format!("{} and {last}", rest.join(", ")) });
         let main = parts.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|p| &p.0.info);
         let same = parts.iter().all(|p| Some(p.0.info.presents) == main.map(|m| m.presents));
         let every = |f: fn(&Provenance) -> &str| {
-            let mut all: Vec<&str> = parts.iter().map(|p| f(&p.0.info.provenance)).filter(|s| !s.is_empty()).collect();
-            all.dedup();
+            let mut all: Vec<&str> = Vec::new();
+            for text in parts.iter().map(|p| f(&p.0.info.provenance).trim_end_matches('.')) {
+                if !text.is_empty() && !all.contains(&text) {
+                    all.push(text)
+                }
+            }
             all.join("; ")
         };
         let info = VoiceInfo {
-            id: Self::new_id(kind), name, tagline: "Your blend".into(), about: format!("A blend of {}.", names.join(" and ")),
+            id: Self::new_id(kind), name, tagline: "Your blend".into(), about: format!("A blend of {names}."),
             presents: main.filter(|_| same).map_or(Presents::Between, |m| m.presents), accent: main.map_or(String::new(), |m| m.accent.clone()), kind: Kind::Blended,
             pitch: PitchRange { low: mix(|p| p.low), median: mix(|p| p.median), high: mix(|p| p.high) },
             traits: Traits { breath: mean(|t| t.breath), grit: mean(|t| t.grit), brightness: mean(|t| t.brightness) },
@@ -403,7 +413,7 @@ impl App {
         };
         let (id, audio, consent) = (run.id, run.audio.clone(), run.consent.clone());
         let info = VoiceInfo {
-            id: Self::new_id("clone"), name: c.name.clone(), tagline: "Your clone".into(), about: "Made on this computer from a recording.".into(),
+            id: Self::new_id("clone"), name: c.name.clone(), tagline: "Your copy".into(), about: "Made on this computer from a recording.".into(),
             presents: Presents::Between, accent: String::new(), kind: Kind::Cloned, pitch: PitchRange { low: 100.0, median: 130.0, high: 180.0 },
             traits: Traits { breath: 0.5, grit: 0.5, brightness: 0.5 },
             provenance: Provenance {

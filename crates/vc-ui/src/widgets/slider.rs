@@ -13,6 +13,7 @@ pub struct Slider {
     ends: Option<(&'static str, &'static str)>,
     format: Box<dyn Fn(f32) -> String>,
     disabled: bool,
+    still: bool,
 }
 
 impl Slider {
@@ -28,11 +29,22 @@ impl Slider {
             ends: None,
             format: Box::new(|v| format!("{v:.0}")),
             disabled: false,
+            still: false,
         }
+    }
+    /// Leaves the wheel to the scrolling page it is on. Otherwise whoever scrolls past it changes it.
+    pub fn in_page(mut self) -> Self {
+        self.still = true;
+        self
     }
     /// The value a double click goes back to. The bar grows from here, and the thumb sticks a little.
     pub fn home(mut self, v: f32) -> Self {
         (self.home, self.from_home) = (v, true);
+        self
+    }
+    /// The value a double click goes back to, for a bar that still grows from the left.
+    pub fn usual(mut self, v: f32) -> Self {
+        self.home = v;
         self
     }
     /// How far an arrow key moves.
@@ -110,7 +122,7 @@ impl Slider {
             match (action, data) {
                 (Action::Increment, _) => *value += self.step,
                 (Action::Decrement, _) => *value -= self.step,
-                (Action::SetValue, Some(ActionData::NumericValue(v))) => *value = v as f32,
+                (Action::SetValue, Some(ActionData::NumericValue(v))) if v.is_finite() => *value = v as f32,
                 _ => {}
             }
         }
@@ -131,11 +143,12 @@ impl Slider {
         ui.with(El::col().key(self.label).w_full().gap(7.0).opacity(if self.disabled { 0.45 } else { 1.0 }), |ui| {
             ui.with(El::row().w_full().between(), |ui| {
                 ui.add(El::text(self.label, type_::LABEL));
-                let ink = t.faint.lerp(t.text, talk.max(hover * 0.6));
+                let ink = t.soft.lerp(t.text, talk.max(hover * 0.6));
                 ui.add(El::text(text.clone(), type_::SMALL.weight(560.0).tabular()).color(ink));
             });
             let el = El::row().w_full().h(28.0).radius(14.0).bg(t.well).border(1.0, WHITE.alpha(0.045 + 0.05 * hover));
-            let el = el.sense(Sense::CLICK.and(Sense::DRAG).and(Sense::WHEEL)).focusable(Takes::Arrows).ring(3.0);
+            let wheel = if self.still { Sense::NONE } else { Sense::WHEEL };
+            let el = el.sense(Sense::CLICK.and(Sense::DRAG).and(wheel)).focusable(Takes::Arrows).ring(3.0);
             let el = el.cursor(Cursor::EwResize).disabled(self.disabled).access(Role::Slider, self.label);
             let (min, max, step, now) = (self.min as f64, self.max as f64, self.step as f64, *value as f64);
             let el = el.access_with(|n| {
@@ -159,12 +172,9 @@ impl Slider {
                 let zero = if from_home { at(home) } else { r.x + 9.0 };
                 let h = 5.0 + 1.5 * hover;
                 let bar = rect(zero.min(cx), cy - h * 0.5, (cx - zero).abs(), h);
-                let (a, b) = (t.accent.fade(0.55), t.accent);
-                let (a, b) = if cx >= zero { (a, b) } else { (b, a) };
-                p.quad(Quad::new(bar, Fill::Linear(vec2(0.0, 0.0), vec2(1.0, 0.0), a, b)).radius(h * 0.5));
+                p.quad(Quad::new(bar, t.accent).radius(h * 0.5));
                 let (w, h) = (14.0 + 1.0 * hover + 3.0 * hold, 19.0 + 1.0 * hover - 1.5 * hold);
                 let thumb = rect(cx - w * 0.5, cy - h * 0.5, w, h);
-                p.shadow(thumb, (w * 0.5).into(), Shadow::new(t.accent.alpha(0.5 * hold.clamp(0.0, 1.0)), 9.0, 0.0));
                 p.shadow(thumb, (w * 0.5).into(), Shadow::new(BLACK.alpha(0.40), 3.5, 1.5));
                 p.quad(Quad::new(thumb, Color::lch(0.985, 0.006, t.hue)).radius(w * 0.5));
             });

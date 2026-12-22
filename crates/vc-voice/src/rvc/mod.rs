@@ -1,151 +1,69 @@
-//! The live engine: RVC v2 with a table of speakers. `docs/engines/rvc.md` describes every step and why it is
-//! there; `tools/ml/rvc/stream.py` is the reference that the tests compare with.
+//! The live engine: RVC v2 with a table of speakers, in the form that computes little again. `docs/engines/rvc.md`
+//! and `docs/engines/speed.md` describe every step and why it is there.
 //!
-//! ```text
-//!  process -> [ voice-listen: decimate, content ] -> [ voice-speak: latent, decode, blend, gate ] -> process
-//!                      \-> [ voice-pitch ] -/
-//! ```
-//! `process` only waits. It returns the block it was given, or with a pipeline the one before.
+//! [`Rvc`] is the model folder, [`Plan`] says how to run it, [`RvcLive`] is a running engine, and [`tune`] finds the
+//! plans that suit a computer.
 
+mod approved;
+mod controls;
 mod dsp;
 mod gate;
 mod listen;
+mod live;
 mod npy;
 mod speak;
 pub mod spec;
 mod stage;
 #[cfg(test)]
 mod tests;
+pub mod tune;
 
+pub use dsp::Noise;
 pub use gate::Threshold;
-pub use spec::{Role, Setting, Spec};
+pub use live::{Format, Meeting, RvcLive, Times};
+pub use spec::{Networks, Spec};
 
 use crate::{
-    LiveEngine, Params, PitchRange, Quality, Result, Voice, VoiceData, VoiceError, VoiceInfo,
-    runtime::{Device, Graph, GraphSpec, ModelFile, Runtime},
+    PitchRange, Quality, Result, Voice, VoiceData, VoiceError, VoiceInfo,
+    runtime::{Graph, GraphSpec, ModelFile, Runtime, Shape},
 };
-use dsp::Noise;
-use listen::Listener;
-use speak::Speaker;
-use spec::{CONTENT, PAD, VOICE};
-use stage::Chain;
-use std::{sync::Arc, time::Instant};
+use approved::Approved;
+use controls::Controls;
+use listen::{Content, Listener, Nets, Quiet};
+use serde::{Deserialize, Serialize};
+use speak::{Body, Speaker};
+use spec::{Role, VOICE};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering::Relaxed},
+};
 
 /// Value of [`crate::VoiceData::engine`] for voices of this engine: one vector of 256 numbers.
 pub const ENGINE: &str = "rvc";
 /// Folder below [`crate::runtime::Places::models`].
 const FOLDER: &str = "rvc";
+/// The same for the networks that the user approved first. They are optional.
+const APPROVED: &str = "rvc-approved";
 
-/// How the pitch of the speaker becomes the pitch of the voice.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Melody {
-    /// Natural logarithm of the pitch factor.
-    shift: f32,
-    /// Factor on the distance from the middle of the speaker's melody.
-    range: f32,
+/// The live vector of a voice, if it belongs to this engine.
+fn vector_of(v: &Voice) -> Option<&[f32]> {
+    v.data.vectors.first().map(|x| &**x).filter(|x| v.data.engine == ENGINE && x.len() == VOICE && x.iter().all(|x| x.is_finite()))
 }
-
-impl Melody {
-    fn of(p: Params) -> Self {
-        Self { shift: p.semitones / 12.0 * std::f32::consts::LN_2, range: 1.0 + p.expression.clamp(-1.0, 1.0) }
-    }
-    fn toward(&self, to: &Self, share: f32) -> Self {
-        Self { shift: self.shift + (to.shift - self.shift) * share, range: self.range + (to.range - self.range) * share }
-    }
-    /// `middle` is the logarithm of a pitch, if one is known. Unvoiced stays 0.
-    fn apply(&self, hz: f32, middle: Option<f32>) -> f32 {
-        match middle {
-            _ if hz <= 0.0 => 0.0,
-            Some(m) if self.range != 1.0 => (m + (hz.ln() - m) * self.range + self.shift).exp().clamp(20.0, 2000.0),
-            _ => hz * self.shift.exp(),
-        }
-    }
-}
-
-/// Everything a user can change while speaking.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Controls {
-    voice: [f32; VOICE],
-    melody: Melody,
-}
-
-impl Default for Controls {
-    fn default() -> Self {
-        Self { voice: [0.0; VOICE], melody: Melody::of(Params::default()) }
-    }
-}
-
-impl Controls {
-    fn approach(&mut self, to: &Self, share: f32) {
-        self.voice.iter_mut().zip(&to.voice).for_each(|(a, b)| *a += (b - *a) * share);
-        self.melody = self.melody.toward(&to.melody, share);
-    }
-}
-
-/// Seconds spent on one block.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Times {
-    pub pitch: f32,
-    pub content: f32,
-    pub latent: f32,
-    pub decoder: f32,
-    /// From handing the block in until it is converted.
-    pub whole: f32,
-}
-
-/// One block on its way through the threads.
-struct Job {
-    started: Instant,
-    /// The first block of a new stream.
-    restart: bool,
-    controls: Controls,
-    input: Vec<f32>,
-    /// Content features, one row per 20 ms, silence at the end.
-    phone: Vec<f32>,
-    /// Pitch of the speaker, one value per frame.
-    hz: Vec<f32>,
-    /// Mean square of the input frames before, in and after the block that leaves.
-    power: Vec<f32>,
-    output: Vec<f32>,
-    /// Level in dBFS below which the gate closes.
-    threshold: f32,
-    times: Times,
-}
-
-impl Job {
-    fn new(s: &Setting) -> Self {
-        Self {
-            started: Instant::now(),
-            restart: false,
-            controls: Controls::default(),
-            input: vec![0.0; s.samples()],
-            phone: vec![0.0; (s.text / 2 + PAD) * CONTENT],
-            hz: vec![0.0; s.text],
-            power: vec![0.0; s.block + 2],
-            output: vec![0.0; s.samples()],
-            threshold: 0.0,
-            times: Times::default(),
-        }
-    }
-}
-
-/// The content of a voice of this engine.
 fn vector(v: &Voice) -> Result<&[f32]> {
-    match v.data.vectors.first() {
-        Some(x) if v.data.engine == ENGINE && x.len() == VOICE => Ok(x),
-        _ => Err(VoiceError::Unsupported(v.info.name.clone())),
-    }
+    vector_of(v).ok_or_else(|| VoiceError::Unsupported(v.info.name.clone()))
 }
 
 /// A voice between others, as [`crate::Studio::blend`] wants it: the weighted mean of the vectors, and in
 /// `info.pitch` the geometric mean of the pitches.
 pub fn blend(parts: &[(Arc<Voice>, f32)], mut info: VoiceInfo) -> Result<Voice> {
     let sum: f32 = parts.iter().map(|p| p.1).sum();
-    if parts.iter().any(|p| p.1 < 0.0) || sum <= 0.0 {
+    if !parts.iter().all(|p| p.1 >= 0.0) || !(sum > 0.0 && sum.is_finite()) {
         return Err(VoiceError::Unsupported("nothing to blend".into()));
     }
+    // What has no weight has no say, not even about a pitch that nobody knows.
+    let parts: Vec<_> = parts.iter().filter(|p| p.1 > 0.0).collect();
     let mut mean = vec![0.0; VOICE];
-    for (v, weight) in parts {
+    for (v, weight) in &parts {
         mean.iter_mut().zip(vector(v)?).for_each(|(m, x)| *m += x * weight / sum);
     }
     let pitch = |f: fn(&PitchRange) -> f32| parts.iter().map(|(v, w)| f(&v.info.pitch).ln() * w / sum).sum::<f32>().exp();
@@ -153,203 +71,199 @@ pub fn blend(parts: &[(Arc<Voice>, f32)], mut info: VoiceInfo) -> Result<Voice> 
     Ok(Voice { info, data: VoiceData { engine: ENGINE.into(), vectors: vec![mean.into()] } })
 }
 
+/// How to run the engine on a computer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    pub networks: Networks,
+    /// A name in [`Spec::sizes`].
+    pub size: String,
+    /// Processor threads per network.
+    pub threads: usize,
+    /// Frames of 10 ms from the end of a block until its result is played.
+    pub wait: usize,
+}
+
+/// Everything that only measuring and testing need to change.
+pub struct Options {
+    pub gate: Threshold,
+    pub noise: Noise,
+    pub patient: bool,
+    /// Frames that a change of the controls takes, instead of what the data says.
+    pub glide: Option<usize>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { gate: Threshold::Automatic, noise: Noise::new(1), patient: false, glide: None }
+    }
+}
+
 /// The model folder: builds engines and knows the speakers.
 pub struct Rvc {
     runtime: Arc<Runtime>,
+    folder: &'static str,
     spec: Spec,
     prior: Arc<[f32]>,
     speakers: Vec<Arc<[f32]>>,
+    quiet: Quiet,
+    approved: Option<Approved>,
+    /// The user's own speech at 48 kHz, for new engines.
+    speech: Mutex<Option<Arc<[f32]>>>,
+    /// The graphics processor gave an error or broken sound while somebody spoke.
+    graphics_failed: Arc<AtomicBool>,
+}
+
+fn read(runtime: &Runtime, folder: &str, f: &ModelFile) -> Result<Vec<u8>> {
+    let path = runtime.verified(folder, f)?;
+    std::fs::read(&path).map_err(|e| VoiceError::Model(format!("{}: {e}", path.display())))
+}
+
+/// A table of rows with `row` numbers each.
+fn table(runtime: &Runtime, folder: &str, f: &ModelFile, row: usize) -> Result<Vec<f32>> {
+    let bytes = read(runtime, folder, f)?;
+    let values = npy::parse(&bytes).and_then(|a| a.f32()).filter(|v| !v.is_empty() && v.len().is_multiple_of(row));
+    values.ok_or_else(|| not_what_it_should_be(f))
+}
+
+fn not_what_it_should_be(f: &ModelFile) -> VoiceError {
+    VoiceError::Model(format!("{} is not the file it should be", f.file))
 }
 
 impl Rvc {
     pub fn open(runtime: Arc<Runtime>) -> Result<Self> {
+        let approved = runtime.models().join(APPROVED).is_dir().then(|| Approved::open(runtime.clone(), APPROVED)).transpose()?;
         let spec = Spec::of_folder(&runtime.models().join(FOLDER))?;
-        let table = |f: &ModelFile, row: usize| {
-            let path = runtime.verified(FOLDER, f)?;
-            let bytes = std::fs::read(&path).map_err(|e| VoiceError::Model(format!("{}: {e}", path.display())))?;
-            let values = npy::parse(&bytes).and_then(|a| a.f32()).filter(|v| !v.is_empty() && v.len().is_multiple_of(row));
-            values.ok_or_else(|| VoiceError::Model(format!("{} is not the table it should be", path.display())))
-        };
-        let prior = table(&spec.prior, 2 * spec::FEATURE)?.into();
-        let speakers = table(&spec.speakers, VOICE)?.as_chunks::<VOICE>().0.iter().map(|v| Arc::from(&v[..])).collect();
-        Ok(Self { runtime, spec, prior, speakers })
+        Self::with(runtime, FOLDER, spec, approved)
+    }
+
+    fn with(runtime: Arc<Runtime>, folder: &'static str, spec: Spec, approved: Option<Approved>) -> Result<Self> {
+        runtime.verified(folder, &spec.weights)?;
+        let prior = table(&runtime, folder, &spec.prior, 2 * spec::FEATURE)?.into();
+        let speakers = table(&runtime, folder, &spec.speakers, VOICE)?.as_chunks::<VOICE>().0.iter().map(|v| Arc::from(&v[..])).collect();
+        let quiet = quiet(&read(&runtime, folder, &spec.quiet)?).ok_or_else(|| not_what_it_should_be(&spec.quiet))?;
+        Ok(Self { runtime, folder, spec, prior, speakers, quiet, approved, speech: Mutex::default(), graphics_failed: Arc::default() })
     }
 
     pub fn spec(&self) -> &Spec {
         &self.spec
     }
+    pub fn runtime(&self) -> &Arc<Runtime> {
+        &self.runtime
+    }
     /// The vector of a row of the speaker table, the content of [`crate::VoiceData::vectors`].
     pub fn speaker(&self, row: usize) -> Option<&Arc<[f32]>> {
         self.speakers.get(row)
     }
+    pub fn graphics_failed(&self) -> bool {
+        self.graphics_failed.load(Relaxed)
+    }
+    pub fn distrust_graphics(&self) {
+        self.graphics_failed.store(true, Relaxed);
+    }
+    pub fn has_approved(&self) -> bool {
+        self.approved.is_some()
+    }
 
-    /// Opens all networks for a quality, compiling them for the graphics processor where the data asks for it.
-    /// That can take minutes the first time; until it is done, [`Rvc::live`] uses the processor instead. An
-    /// error here says why a network will stay on the processor.
-    pub fn compile(&self, q: Quality) -> Result<()> {
-        let s = self.spec.setting(q);
-        for r in [Role::Front, Role::Content, Role::Pitch, Role::Latent, Role::Decoder] {
-            let (g, shape) = (self.spec.graph(r), self.spec.shape(r, &s));
-            if !self.runtime.is_compiled(g, &shape) {
-                self.runtime.graph(FOLDER, g, &shape)?;
-            }
+    /// The middle pitch of the voiced parts of a recording at 48 kHz, in Hz.
+    pub fn median_pitch(&self, x: &[f32]) -> Result<Option<f32>> {
+        let size = &self.spec.best[0];
+        let (frames, mut hz) = (self.spec.sizes[size].pitch, Vec::new());
+        let mut net = self.graph(Role::Pitch, &Plan { networks: Networks::Plain, size: size.clone(), threads: 1, wait: 0 })?;
+        let x: Vec<f32> = x.iter().map(|x| crate::sane(*x, 1.0)).collect();
+        let mut low = vec![0.0; x.len() / 3];
+        dsp::Decimator::new(3 * low.len()).push(&x[..3 * low.len()], &mut low);
+        let (mut spectrum, mut found) = (dsp::LogMel::new(dsp::Scale::Slaney), vec![0.0; frames]);
+        for x in low.chunks_exact(dsp::LogMel::samples(frames)) {
+            let rms = (x.iter().map(|x| x * x).sum::<f32>() / x.len() as f32).sqrt();
+            spectrum.run(x, rms * listen::NOISE_FLOOR, net.input(0));
+            net.run()?;
+            dsp::decode_fcpe(net.output(0), &mut found);
+            // The first and last frames of a window are poor.
+            hz.extend(found[3..frames - 1].iter().filter(|hz| **hz > 0.0));
         }
-        Ok(())
+        hz.sort_by(f32::total_cmp);
+        // Less than a third of a second says nothing.
+        Ok((hz.len() > 30).then(|| hz[hz.len() / 2]))
     }
 
-    pub fn live(&self, q: Quality) -> Result<RvcLive> {
-        self.live_with(self.spec.setting(q), Threshold::Automatic, Noise::new(1))
-    }
-    /// See [`crate::Studio::live_larger`].
-    pub fn live_larger(&self, q: Quality, step: usize) -> Result<Option<RvcLive>> {
-        self.spec.larger(q, step).map(|s| self.live_with(s, Threshold::Automatic, Noise::new(1))).transpose()
-    }
-    /// An engine with chosen sizes, a chosen gate, and the noise it is given (`None`: its own).
-    /// For measuring; `noise` lists the values in the order the engine asks for them.
-    pub fn live_for_test(&self, s: Setting, gate: Threshold, noise: Option<Vec<f32>>) -> Result<RvcLive> {
-        self.live_with(s, gate, noise.map_or_else(|| Noise::new(1), |values| Noise::Recorded { values, at: 0 }))
+    /// The user's own clean speech at 48 kHz, 3 to 5 s of it. Engines hear it once in [`crate::LiveEngine::warm_up`]: then
+    /// their first seconds are as good as the rest.
+    pub fn know_speaker(&self, speech: &[f32]) {
+        // The end counts most, and every second costs time.
+        let from = speech.len().saturating_sub(5 * 48_000);
+        *self.speech.lock().unwrap_or_else(|e| e.into_inner()) = (speech.len() >= 48_000).then(|| speech[from..].into());
     }
 
-    fn live_with(&self, s: Setting, gate: Threshold, noise: Noise) -> Result<RvcLive> {
-        s.check()?;
-        let mut devices = Vec::new();
-        let mut open = |r| -> Result<Graph> {
-            let (graph, device) = self.graph(r, &s)?;
-            devices.push((r, device));
-            Ok(graph)
+    fn graph(&self, r: Role, p: &Plan) -> Result<Graph> {
+        let (g, shape) = self.spec.graph(r, &p.size, p.networks, p.threads)?;
+        self.runtime.graph(self.folder, &g, &shape)
+    }
+
+    /// Whether [`Rvc::live`] would first compile networks for the graphics processor, which can take a minute.
+    pub fn is_compiled(&self, p: &Plan) -> bool {
+        let whole = |(g, s): (GraphSpec, Shape)| self.runtime.is_compiled(self.folder, &g, &s);
+        p.networks != Networks::Graphics || self.spec.graph(Role::Whole, &p.size, p.networks, 1).is_ok_and(whole)
+    }
+
+    pub fn live(&self, p: &Plan) -> Result<RvcLive> {
+        self.live_with(p, Options::default())
+    }
+
+    pub fn live_with(&self, p: &Plan, o: Options) -> Result<RvcLive> {
+        let speech = self.speech.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let meeting = Meeting { wait: if o.patient { p.wait } else { p.wait.max(1) }, patient: o.patient };
+        // Something like a voice, until the user's choice is known.
+        let mut controls = Controls::default();
+        let count = self.speakers.len() as f32;
+        self.speakers.iter().for_each(|s| controls.voice.iter_mut().zip(&**s).for_each(|(y, x)| *y += x / count));
+
+        if p.networks == Networks::Approved {
+            let nets = self.approved.as_ref().ok_or_else(|| VoiceError::Model(format!("the folder {APPROVED} is missing")))?;
+            return nets.live(&p.size, meeting, o, controls);
+        }
+        let s = self.spec.size(&p.size)?;
+        let mut spec = self.spec.clone();
+        spec.glide = o.glide.unwrap_or(spec.glide);
+        let on_graphics = p.networks == Networks::Graphics;
+        let content = if on_graphics { None } else { Some(Content::new(self.graph(Role::Content, p)?, &s, &self.quiet)) };
+        let nets = Nets { front: self.graph(Role::Front, p)?, pitch: self.graph(Role::Pitch, p)?, content };
+        let body = if on_graphics { Body { first: self.graph(Role::Whole, p)?, decoder: None } } else { Body { first: self.graph(Role::Latent, p)?, decoder: Some(self.graph(Role::Decoder, p)?) } };
+        let silence = match o.gate {
+            Threshold::Fixed(db) => db,
+            Threshold::Automatic => gate::LOWEST,
         };
-        let mut listener = Listener::new(s, open(Role::Front)?, open(Role::Content)?, open(Role::Pitch)?, self.prior.clone(), self.runtime.on_thread)?;
-        let mut speaker = Speaker::new(s, open(Role::Latent)?, open(Role::Decoder)?, noise, gate);
-        let stages: Vec<(&str, stage::Work<Job>)> = vec![("voice-listen", Box::new(move |j| listener.run(j))), ("voice-speak", Box::new(move |j| speaker.run(j)))];
-        Ok(RvcLive {
-            chain: Chain::new(self.runtime.on_thread, stages)?,
-            controls: Controls::default(),
-            restart: true,
-            ready: (0..=s.pipeline as usize).map(|_| Job::new(&s)).collect(),
-            under_way: 0,
-            times: Times::default(),
-            threshold: 0.0,
-            devices,
-            s,
-        })
+        let mut listener = Listener::new(s, &spec, nets, &self.quiet, &self.prior, silence);
+        let mut speaker = Speaker::new(s, &spec, body, &self.quiet, o.noise, o.gate);
+        let failed = self.graphics_failed.clone();
+        let speak = move |j: &mut live::Job| speaker.run(j).inspect_err(|_| failed.store(on_graphics | failed.load(Relaxed), Relaxed));
+        let stages: Vec<(&str, stage::Work<live::Job>)> = vec![("voice-listen", Box::new(move |j| listener.run(j))), ("voice-speak", Box::new(speak))];
+        let said = if on_graphics { (spec::REACH + s.second + s.silent) * spec::FEATURE } else { (s.second + s.silent) * spec::CONTENT };
+        let format = Format { block: s.block, look: s.look, said, hz: s.remembered() };
+        let device = |on| if on { crate::runtime::Device::Gpu } else { crate::runtime::Device::Cpu };
+        let devices = vec![("pitch", device(false)), ("voice", device(on_graphics))];
+        // A recording can wait: at the priority of the live voice it would slow the whole computer down.
+        let on_thread: fn() = if meeting.patient { || {} } else { self.runtime.on_thread };
+        let mut engine = RvcLive::new(format, meeting, on_thread, stages, devices, controls, speech)?;
+        engine.device_failed = on_graphics.then(|| self.graphics_failed.clone());
+        Ok(engine)
     }
 
-    /// On the device the data asks for if that works and is compiled, otherwise on the processor.
-    fn graph(&self, r: Role, s: &Setting) -> Result<(Graph, Device)> {
-        let (g, shape) = (self.spec.graph(r), self.spec.shape(r, s));
-        if g.device != Device::Cpu && self.runtime.is_compiled(g, &shape) && let Ok(graph) = self.runtime.graph(FOLDER, g, &shape) {
-            return Ok((graph, g.device));
+    /// A plan that needs no measurement: right for processors with a matrix unit, careful for all others.
+    pub fn guess(&self, q: Quality) -> Plan {
+        let size = |i: usize| self.spec.sizes_for(q)[i.min(self.spec.sizes_for(q).len() - 1)].clone();
+        if crate::runtime::has_matrix_unit() {
+            return Plan { networks: Networks::Matrix, size: size(0), threads: 1, wait: 5 };
         }
-        let on_cpu = GraphSpec { device: Device::Cpu, ..g.clone() };
-        Ok((self.runtime.graph(FOLDER, &on_cpu, &shape)?, Device::Cpu))
+        let last = size(usize::MAX);
+        let wait = 2 * self.spec.sizes[&last].block;
+        Plan { networks: Networks::Eight, size: last, threads: tune::threads(), wait }
     }
 }
 
-pub struct RvcLive {
-    s: Setting,
-    chain: Chain<Job>,
-    controls: Controls,
-    /// The next block starts a new stream.
-    restart: bool,
-    /// Jobs that nobody works on.
-    ready: Vec<Job>,
-    under_way: usize,
-    times: Times,
-    threshold: f32,
-    devices: Vec<(Role, Device)>,
-}
-
-impl RvcLive {
-    pub fn setting(&self) -> &Setting {
-        &self.s
-    }
-    /// Where the networks really run.
-    pub fn devices(&self) -> &[(Role, Device)] {
-        &self.devices
-    }
-    /// Of the last finished block.
-    pub fn times(&self) -> Times {
-        self.times
-    }
-    /// Input level in dBFS below which the output is faded out.
-    pub fn gate_threshold(&self) -> f32 {
-        self.threshold
-    }
-
-    fn convert(&mut self, input: &[f32], output: &mut [f32]) -> Result<()> {
-        let mut job = self.ready.pop().ok_or_else(|| VoiceError::Internal("no free block".into()))?;
-        // One broken sample would stay in the networks' memory for good.
-        job.input.iter_mut().zip(input).for_each(|(y, x)| *y = if x.is_finite() { *x } else { 0.0 });
-        job.controls = self.controls;
-        job.restart = std::mem::take(&mut self.restart);
-        job.started = Instant::now();
-        self.chain.start(job)?;
-        self.under_way += 1;
-        if self.under_way > self.s.pipeline as usize {
-            let job = self.collect()?;
-            output.copy_from_slice(&job.output);
-            (self.times, self.threshold) = (job.times, job.threshold);
-            self.ready.push(job);
-        }
-        Ok(())
-    }
-
-    fn collect(&mut self) -> Result<Job> {
-        let job = self.chain.finish()?;
-        self.under_way -= 1;
-        Ok(job)
-    }
-}
-
-impl LiveEngine for RvcLive {
-    fn block(&self) -> usize {
-        self.s.samples()
-    }
-    fn latency(&self) -> usize {
-        self.s.latency()
-    }
-
-    /// Runs until three blocks in a row take about as long as the fastest one.
-    fn warm_up(&mut self) -> Result<()> {
-        let (mut output, mut steady, mut best) = (vec![0.0; self.block()], 0, f32::MAX);
-        // Pulses at 140 Hz: voiced, so nothing takes a shortcut.
-        let input: Vec<f32> = (0..self.block()).map(|i| if i % 343 == 0 { 0.5 } else { 0.0 }).collect();
-        for _ in 0..20 {
-            self.convert(&input, &mut output)?;
-            let t = self.times.whole;
-            steady = if t > 0.0 && t < 1.25 * best { steady + 1 } else { 0 };
-            best = if t > 0.0 { best.min(t) } else { best };
-            if steady == 3 {
-                break;
-            }
-        }
-        self.reset();
-        Ok(())
-    }
-
-    fn set_voice(&mut self, voice: &Arc<Voice>) -> Result<()> {
-        self.controls.voice.copy_from_slice(vector(voice)?);
-        Ok(())
-    }
-    fn set_params(&mut self, p: Params) {
-        self.controls.melody = Melody::of(p);
-    }
-
-    /// Panics if a thread of the engine has stopped, because then only a new engine helps.
-    fn process(&mut self, input: &[f32], output: &mut [f32]) {
-        if let Err(e) = self.convert(input, output) {
-            panic!("{e}");
-        }
-    }
-
-    fn reset(&mut self) {
-        // What is still under way belongs to the old stream.
-        while self.under_way > 0 {
-            match self.collect() {
-                Ok(job) => self.ready.push(job),
-                Err(_) => return,
-            }
-        }
-        self.restart = true;
-    }
+/// Reads `quiet.npz`.
+fn quiet(file: &[u8]) -> Option<Quiet> {
+    let all = npy::unpack(file)?;
+    let get = |k: &str| all.get(k)?.f32();
+    let states = (0..).map_while(|i| all.get(&format!("s{i}"))).map(|a| Some((a.shape.clone(), a.f32()?))).collect::<Option<_>>()?;
+    Some(Quiet { feats: get("feats")?, phone: get("phone")?, kv: get("kv")?, text: get("text")?, flow: get("ctx")?, states })
 }

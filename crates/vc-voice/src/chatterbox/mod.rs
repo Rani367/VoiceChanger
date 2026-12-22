@@ -16,7 +16,7 @@ mod tests;
 mod voice;
 
 pub use convert::{Ear, FileConverter};
-pub use dsp::{SHARP, levels, quiet, resample};
+pub use dsp::{Normal, SHARP, levels, quiet, resample};
 pub use spec::{Role, Spec};
 pub use voice::{FileVoice, Library, TIMBRE};
 
@@ -31,6 +31,8 @@ pub const FOLDER: &str = "files";
 
 /// Samples at 16 kHz per token of 40 ms. A token is also two mel frames and 960 samples at 24 kHz.
 pub const TOKEN: usize = 640;
+/// Largest sample that a recording may have. Files of 32-bit floats go above 1, but not by 20 dB.
+pub(crate) const LARGEST: f32 = 10.0;
 /// Mel bands.
 pub const MELS: usize = 80;
 /// Tokens of the voice's own speech: ten seconds.
@@ -90,13 +92,12 @@ impl Files {
         &self.spec
     }
 
-    /// Compiles the networks that are meant for the graphics processor, which can take minutes the first time.
-    /// Until it is done, [`Files::engine`] uses the processor instead.
+    /// Compiles the networks that are meant for the graphics processor, which can take a minute the first time, and
+    /// compares their answers with the processor's. Until that is done, or if one is wrong, [`Files::engine`] uses
+    /// the processor.
     pub fn compile(&self) -> Result<()> {
         for r in [Role::Tokenizer, Role::Encoder, Role::Flow, Role::Vocoder] {
-            if !self.runtime.is_compiled(self.spec.graph(r), &spec::shape(r)) {
-                self.runtime.graph(FOLDER, self.spec.graph(r), &spec::shape(r))?;
-            }
+            self.runtime.trust(FOLDER, self.spec.graph(r), &spec::shape(r))?;
         }
         Ok(())
     }
@@ -105,11 +106,11 @@ impl Files {
         FileConverter::new(self.clone())
     }
 
-    /// A network on its device, or on the processor if it is not compiled yet or the device refuses it.
+    /// A network on its device, or on the processor if it is not ready there yet or the device refuses it.
     /// The result is the same to about 1e-4, so this only costs time.
-    fn graph(&self, r: Role) -> Result<Graph> {
+    pub(crate) fn graph(&self, r: Role) -> Result<Graph> {
         let (g, shape) = (self.spec.graph(r), spec::shape(r));
-        if g.device != Device::Cpu && self.runtime.is_compiled(g, &shape) && let Ok(g) = self.runtime.graph(FOLDER, g, &shape) {
+        if g.device != Device::Cpu && self.runtime.is_trusted(FOLDER, g, &shape) && let Ok(g) = self.runtime.graph(FOLDER, g, &shape) {
             return Ok(g);
         }
         self.runtime.graph(FOLDER, &GraphSpec { device: Device::Cpu, ..g.clone() }, &shape)

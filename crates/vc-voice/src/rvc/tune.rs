@@ -1,0 +1,423 @@
+//! The start-up test: which networks and sizes this computer keeps up with.
+//!
+//! It runs the real engine on real speech. First as fast as it can, to compare the sound with a stored one; then at
+//! the pace of a microphone, because processors slow down between blocks. The answer is kept in the cache folder for
+//! this computer, this library and these models. Whatever a device does wrong (fail, hang, give wrong sound, be slow)
+//! only means that it is not chosen; if it takes the program down, it is not tried again.
+
+use super::{Networks, Noise, Options, Plan, Rvc, Spec, Threshold, npy, not_what_it_should_be, read};
+use crate::{LiveEngine, Params, Quality, Result, Voice, VoiceData, VoiceError, runtime::{has_matrix_unit, nearness}};
+use serde::{Deserialize, Serialize};
+use std::{
+    ops::ControlFlow,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+
+#[cfg(test)]
+#[path = "tune_tests.rs"]
+mod tests;
+
+/// The size that decides which networks to use.
+const TYPICAL: &str = "8_6";
+/// Speech of each test at the pace of a microphone.
+const SECONDS: f32 = 3.0;
+/// Time that is kept free between the end of the computation and the moment its result is due.
+const MARGIN: f32 = 5.0;
+/// Share of a block that the computation may take.
+const ENOUGH: f32 = 0.9;
+/// A computer that was busy during the test is tested again at later starts, up to this many times.
+const TRIES: u32 = 6;
+
+/// Milliseconds per block at the pace of a microphone, and how near the sound came to the stored one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Measured {
+    pub networks: Networks,
+    pub size: String,
+    pub threads: usize,
+    /// Length of a block.
+    pub block: f32,
+    /// One block in five takes less, half of them take less, and 19 of 20.
+    pub p20: f32,
+    pub p50: f32,
+    pub p95: f32,
+}
+
+impl Measured {
+    /// Other programs hardly got in the way.
+    fn steady(&self) -> bool {
+        self.p95 <= 1.4 * self.p20
+    }
+    /// What 19 of 20 blocks need. Other programs make blocks slower for a while, and the test asks what the computer
+    /// can do: if they were busy, the undisturbed blocks count. While somebody speaks, `live_larger` answers to load.
+    fn needs(&self) -> f32 {
+        self.p95.min(1.4 * self.p20)
+    }
+    /// Share of the block that is needed.
+    fn load(&self) -> f32 {
+        self.needs() / self.block
+    }
+    fn fits(&self) -> bool {
+        self.load() <= ENOUGH
+    }
+    fn plan(&self) -> Plan {
+        // Without room to spare, one block is computed while the next one is heard.
+        let block = (self.block / 10.0) as usize;
+        let wait = if self.fits() { ((self.needs() + MARGIN) / 10.0).ceil() as usize } else { 2 * block };
+        Plan { networks: self.networks, size: self.size.clone(), threads: self.threads, wait: wait.max(2) }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tuning {
+    /// For [`Quality`] in its order.
+    pub plans: [Plan; 3],
+    pub loads: [f32; 3],
+    /// Other programs hardly got in the way.
+    pub steady: bool,
+    /// For when the graphics processor fails later.
+    pub processor: Option<Plan>,
+    pub measured: Vec<Measured>,
+    /// What was not chosen because it did not work, in plain words.
+    pub refused: Vec<String>,
+}
+
+impl Tuning {
+    /// `None` where nothing was good enough while the computer was busy with other things: that is no answer.
+    pub fn plan(&self, q: Quality) -> Option<&Plan> {
+        (self.steady || self.loads[q as usize] <= ENOUGH).then_some(&self.plans[q as usize])
+    }
+}
+
+/// What is kept between starts.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Stored {
+    /// Computer, library and models it belongs to.
+    key: String,
+    tuning: Option<Tuning>,
+    tries: u32,
+    /// Set while a device is tried. If it is there at a start, the program did not survive, or the user quit it.
+    trying: Option<Networks>,
+    /// How often that happened.
+    falls: u32,
+    banned: Vec<Networks>,
+}
+
+impl Stored {
+    /// What the last start left behind. Compiling takes minutes, and somebody who quits meanwhile must not lose the
+    /// graphics processor for good. So only the second time counts as a crash.
+    fn look_back(&mut self) {
+        if let Some(n) = self.trying.take() {
+            self.falls += 1;
+            if self.falls >= 2 {
+                self.banned.push(n);
+            }
+        }
+    }
+}
+
+/// What the test needs from an engine. Tests put a broken computer here.
+pub(super) trait Bench {
+    /// Networks for the processor.
+    fn processor(&self) -> Vec<Networks>;
+    /// The load of the processor above which the graphics processor is worth a try. `None`: never.
+    fn graphics(&self) -> Option<f32>;
+    fn approved(&self) -> bool;
+    /// Distance between the sound and the stored one in dB, and milliseconds per block.
+    fn check(&mut self, p: &Plan) -> Result<(f32, f32)>;
+    /// Milliseconds of every block at the pace of a microphone.
+    fn pace(&mut self, p: &Plan) -> Result<Vec<f32>>;
+}
+
+/// How near the sound of these networks comes to the stored one at least, in dB: well below what working ones
+/// reach (see `docs/engines/README.md`), and far above the -3 dB of an unrelated sound.
+pub(super) fn limit(n: Networks) -> f32 {
+    match n {
+        Networks::Matrix | Networks::Plain => 25.0,
+        Networks::Eight | Networks::Graphics => 15.0,
+        // Another way to compute the same voice, so its waves differ.
+        Networks::Approved => f32::NEG_INFINITY,
+    }
+}
+
+/// Threads per network on a processor without a matrix unit: one for each real core, up to four.
+pub(super) fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4))
+}
+
+struct Test<'a> {
+    bench: &'a mut dyn Bench,
+    spec: &'a Spec,
+    measured: Vec<Measured>,
+    refused: Vec<String>,
+}
+
+impl Test<'_> {
+    fn plan(&self, n: Networks, size: &str) -> Plan {
+        Plan { networks: n, size: size.into(), threads: if matches!(n, Networks::Plain | Networks::Eight) { threads() } else { 1 }, wait: 0 }
+    }
+
+    /// Milliseconds per block if the sound is right.
+    fn check(&mut self, p: &Plan) -> Option<f32> {
+        let why = match self.bench.check(p) {
+            Ok((near, ms)) if near >= limit(p.networks) => return Some(ms),
+            Ok((near, _)) => format!("its sound is wrong ({near:.0} dB from the stored one)"),
+            Err(e) => e.to_string(),
+        };
+        self.refused.push(format!("{:?} {}: {why}", p.networks, p.size));
+        None
+    }
+
+    fn pace(&mut self, p: &Plan) -> Option<Measured> {
+        if let Some(m) = self.measured.iter().find(|m| (m.networks, &m.size) == (p.networks, &p.size)) {
+            return Some(m.clone());
+        }
+        match self.bench.pace(p) {
+            Ok(mut ms) if ms.len() >= 4 => {
+                ms.sort_by(f32::total_cmp);
+                let at = |part: f32| ms[((ms.len() - 1) as f32 * part).round() as usize];
+                let m = Measured { networks: p.networks, size: p.size.clone(), threads: p.threads, block: 10.0 * self.spec.sizes[&p.size].block as f32, p20: at(0.2), p50: at(0.5), p95: at(0.95) };
+                self.measured.push(m.clone());
+                Some(m)
+            }
+            Ok(_) => {
+                self.refused.push(format!("{:?} {}: too few blocks were finished", p.networks, p.size));
+                None
+            }
+            Err(e) => {
+                self.refused.push(format!("{:?} {}: {e}", p.networks, p.size));
+                None
+            }
+        }
+    }
+}
+
+/// The whole test. `trying` is told before a device is used that might take the program down.
+pub(super) fn find(bench: &mut dyn Bench, spec: &Spec, trying: &mut dyn FnMut(Option<Networks>), progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Tuning> {
+    let go_on = |share: f32, progress: &mut dyn FnMut(f32) -> ControlFlow<()>| if progress(share).is_break() { Err(VoiceError::Cancelled) } else { Ok(()) };
+    let mut t = Test { bench, spec, measured: Vec::new(), refused: Vec::new() };
+
+    // The processor: the fastest of the networks that sound right.
+    let mut best: Option<(f32, Plan)> = None;
+    for (i, n) in t.bench.processor().into_iter().enumerate() {
+        go_on(0.05 + 0.1 * i as f32, progress)?;
+        let p = t.plan(n, TYPICAL);
+        if let Some(ms) = t.check(&p)
+            && best.as_ref().is_none_or(|b| ms < b.0)
+        {
+            best = Some((ms, p));
+        }
+    }
+    go_on(0.3, progress)?;
+    let processor = best.and_then(|(_, p)| t.pace(&p));
+
+    // The graphics processor, if the processor would have too much to do.
+    let mut chosen = processor.clone();
+    if let Some(busy) = t.bench.graphics()
+        && processor.as_ref().is_none_or(|p| p.load() > busy)
+    {
+        go_on(0.4, progress)?;
+        let p = t.plan(Networks::Graphics, TYPICAL);
+        trying(Some(Networks::Graphics));
+        if t.check(&p).is_some()
+            && let Some(m) = t.pace(&p)
+            && processor.as_ref().is_none_or(|p| m.load() < 0.8 * p.load())
+        {
+            chosen = Some(m);
+        }
+        trying(None);
+    }
+    let Some(chosen) = chosen else {
+        return Err(VoiceError::Model(format!("no voice engine works on this computer: {}", t.refused.join("; "))));
+    };
+
+    // Every quality gets its best size that keeps up, or the lightest one.
+    let mut found: Vec<Measured> = Vec::new();
+    for (i, q) in [Quality::Fastest, Quality::Balanced, Quality::Best].into_iter().enumerate() {
+        go_on(0.5 + 0.15 * i as f32, progress)?;
+        let approved = (q == Quality::Best && t.bench.approved()).then_some((Networks::Approved, TYPICAL));
+        let mut lightest = chosen.clone();
+        for (n, size) in approved.into_iter().chain(spec.sizes_for(q).iter().map(|s| (chosen.networks, s.as_str()))) {
+            let Some(m) = t.pace(&t.plan(n, size)) else { continue };
+            if m.fits() {
+                lightest = m;
+                break;
+            }
+            // Nothing fits so far.
+            if n != Networks::Approved && m.load() < lightest.load() {
+                lightest = m;
+            }
+        }
+        found.push(lightest);
+    }
+    let [a, b, c] = &found[..] else { unreachable!("three qualities") };
+    let (processor, steady) = (processor.map(|p| p.plan()), t.measured.iter().all(Measured::steady));
+    Ok(Tuning { steady, plans: [a.plan(), b.plan(), c.plan()], loads: [a.load(), b.load(), c.load()], processor, measured: t.measured, refused: t.refused })
+}
+
+/// Runs `f` on a thread of its own. After a panic, or when it takes too long, there is an error instead of an answer;
+/// a thread that hangs in a driver is left behind.
+fn guarded<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    let (tell, hear) = mpsc::sync_channel(1);
+    std::thread::Builder::new().name("voice-test".into()).spawn(move || drop(tell.send(f()))).map_err(|e| VoiceError::Internal(e.to_string()))?;
+    hear.recv_timeout(limit).unwrap_or_else(|e| match e {
+        mpsc::RecvTimeoutError::Timeout => Err(VoiceError::Internal(format!("no answer within {} s", limit.as_secs()))),
+        mpsc::RecvTimeoutError::Disconnected => Err(VoiceError::Internal("it crashed".into())),
+    })
+}
+
+/// This computer.
+struct Real {
+    rvc: Arc<Rvc>,
+    speech: Arc<[f32]>,
+    file: Vec<u8>,
+    no_graphics: bool,
+}
+
+/// The voice and the pitch of the stored sound.
+const ROW: usize = 80;
+const SEMITONES: f32 = 7.0;
+
+/// The engine as it must run for the stored sound.
+fn engine(rvc: &Rvc, p: &Plan, patient: bool) -> Result<super::RvcLive> {
+    let mut e = rvc.live_with(p, Options { gate: Threshold::Fixed(-60.0), noise: Noise::new(1), patient, glide: None })?;
+    let vector = rvc.speaker(ROW).ok_or_else(|| VoiceError::Model("the table of speakers is too short".into()))?;
+    e.set_voice(&Arc::new(Voice { info: crate::mock::MockStudio::voice("test", 1.0, 100.0).info.clone(), data: VoiceData { engine: super::ENGINE.into(), vectors: vec![vector.clone()] } }))?;
+    e.set_params(Params { semitones: SEMITONES, expression: 0.0 });
+    Ok(e)
+}
+
+/// Speech of the test through an engine that waits for its results: the sound, and milliseconds per block.
+pub fn convert_check(rvc: &Rvc, p: &Plan, speech: &[f32]) -> Result<(Vec<f32>, f32)> {
+    let mut e = engine(rvc, &Plan { wait: 0, ..p.clone() }, true)?;
+    let (n, block, started) = (e.block(), e.format().block, Instant::now());
+    let mut y = vec![0.0; speech.len()];
+    let mut ms = Vec::new();
+    for (i, (x, y)) in speech.chunks_exact(n).zip(y.chunks_exact_mut(n)).enumerate() {
+        if started.elapsed() > Duration::from_secs(60) {
+            return Err(VoiceError::Internal("much too slow".into()));
+        }
+        e.process(x, y);
+        if (i + 1) % block == 0 {
+            ms.push(1000.0 * e.times().whole);
+        }
+    }
+    ms.sort_by(f32::total_cmp);
+    Ok((y, ms[ms.len() / 2]))
+}
+
+impl Bench for Real {
+    fn processor(&self) -> Vec<Networks> {
+        if has_matrix_unit() { vec![Networks::Matrix, Networks::Plain] } else { vec![Networks::Eight, Networks::Plain] }
+    }
+    fn graphics(&self) -> Option<f32> {
+        // With a matrix unit the processor is as fast, and nothing has to be compiled. But when other programs keep it
+        // busy, the graphics processor is the steadier one.
+        (!self.no_graphics).then_some(if has_matrix_unit() { ENOUGH } else { 0.5 })
+    }
+    fn approved(&self) -> bool {
+        self.rvc.has_approved()
+    }
+    fn check(&mut self, p: &Plan) -> Result<(f32, f32)> {
+        let right = npy::unpack(&self.file).and_then(|a| a.get(&p.size)?.sound()).ok_or_else(|| not_what_it_should_be(&self.rvc.spec().check))?;
+        let (rvc, speech, plan) = (self.rvc.clone(), self.speech.clone(), p.clone());
+        let limit = Duration::from_secs(if rvc.is_compiled(p) { 120 } else { 900 });
+        let (y, ms) = guarded(limit, move || convert_check(&rvc, &plan, &speech))?;
+        Ok((nearness(&right, &y), ms))
+    }
+    fn pace(&mut self, p: &Plan) -> Result<Vec<f32>> {
+        let (rvc, speech) = (self.rvc.clone(), self.speech.clone());
+        let limit = Duration::from_secs(if rvc.is_compiled(p) { 120 } else { 900 });
+        // Two blocks of time, so that a slow block does not disturb the count.
+        let plan = Plan { wait: 2 * rvc.spec().size(&p.size)?.block, ..p.clone() };
+        guarded(limit, move || {
+            let mut e = engine(&rvc, &plan, false)?;
+            e.warm_up()?;
+            let (n, block, start) = (e.block(), e.format().block, Instant::now());
+            let (mut y, mut ms) = (vec![0.0; n], Vec::new());
+            for i in 0..(100.0 * SECONDS) as usize {
+                std::thread::sleep((start + Duration::from_millis(10 * i as u64)).saturating_duration_since(Instant::now()));
+                e.process(&speech[i * n % (speech.len() / n * n)..][..n], &mut y);
+                // The first results are those of the warm-up. Waiting for an earlier block does not count.
+                if i >= 4 * block && (i + 1) % block == 0 {
+                    ms.push(1000.0 * e.times().work());
+                }
+            }
+            Ok(ms)
+        })
+    }
+}
+
+impl Rvc {
+    fn stored(&self) -> (std::path::PathBuf, Stored) {
+        let path = self.runtime().cache().join("tuning.json");
+        let key = format!("{}; models {}", self.runtime().computer(), self.spec().version());
+        let old = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Stored>(&b).ok()).filter(|s| s.key == key);
+        (path, old.unwrap_or(Stored { key, ..Stored::default() }))
+    }
+
+    /// The answer of an earlier test on this computer.
+    pub fn tuning(&self) -> Option<Tuning> {
+        self.stored().1.tuning
+    }
+
+    /// Tests this computer unless that has been done, or the last time was disturbed by other programs.
+    pub fn tune(self: &Arc<Self>, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Tuning> {
+        let (path, mut stored) = self.stored();
+        stored.look_back();
+        if let Some(t) = stored.tuning.clone().filter(|t| t.steady || stored.tries >= TRIES) {
+            return Ok(t);
+        }
+        // Without the file the test only runs again next time.
+        let save = |s: &Stored| {
+            let _ = std::fs::create_dir_all(self.runtime().cache()).and_then(|()| std::fs::write(&path, serde_json::to_vec_pretty(s)?));
+        };
+        let file = read(self.runtime(), super::FOLDER, &self.spec().check)?;
+        let speech = npy::unpack(&file).and_then(|a| a.get("input")?.sound()).ok_or_else(|| not_what_it_should_be(&self.spec().check))?;
+        let mut bench = Real { rvc: self.clone(), speech: speech.into(), file, no_graphics: stored.banned.contains(&Networks::Graphics) };
+        let mut trying = stored.clone();
+        let new = find(
+            &mut bench,
+            self.spec(),
+            &mut |n| {
+                trying.trying = n;
+                save(&trying);
+            },
+            progress,
+        )?;
+        // Nobody should wait for a compiler later, when the computer falls behind.
+        for p in new.plans.iter().filter(|p| p.networks == Networks::Graphics).flat_map(|p| self.larger(p)) {
+            if !self.is_compiled(&p) {
+                let _ = self.graph(super::Role::Whole, &p);
+            }
+        }
+        stored.tries += 1;
+        // Other programs only make it slower, so the lighter answer is the truer one.
+        let sum = |t: &Tuning| t.loads.iter().sum::<f32>();
+        let best = stored.tuning.take().filter(|old| !new.steady && sum(old) <= sum(&new)).unwrap_or(new);
+        stored.tuning = Some(best.clone());
+        save(&stored);
+        Ok(best)
+    }
+
+    /// Plans for a computer that falls behind, each with more delay than the one before.
+    pub fn larger(&self, from: &Plan) -> Vec<Plan> {
+        let block = |size: &str| self.spec().sizes[size].block;
+        let mut plans = vec![Plan { wait: from.wait + block(&from.size) / 2, ..from.clone() }];
+        // The approved networks have no larger block.
+        let networks = if from.networks == Networks::Approved { self.guess(Quality::Best).networks } else { from.networks };
+        let mut sizes: Vec<&String> = self.spec().sizes.keys().filter(|s| block(s) > block(&from.size)).collect();
+        sizes.sort_by_key(|s| block(s));
+        plans.extend(sizes.iter().map(|s| Plan { networks, size: (*s).clone(), threads: from.threads, wait: block(s) }));
+        if let Some(last) = plans.last().cloned() {
+            plans.push(Plan { wait: 2 * block(&last.size), ..last });
+        }
+        plans
+    }
+}
+
+/// For the tool that makes `check.npz`: a plan for the stored sound.
+pub fn reference_plan(size: &str) -> Plan {
+    Plan { networks: if has_matrix_unit() { Networks::Matrix } else { Networks::Plain }, size: size.into(), threads: 1, wait: 0 }
+}

@@ -52,6 +52,14 @@ pub const KEYBOARD: Icon = line(
     "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM6.5 9h.01M10 9h.01M14 9h.01M17.5 9h.01M8 12h.01M12 12h.01M16 12h.01M7.5 15.5h9",
 );
 pub const WAVES: Icon = line("M2 10v3M6 6v11M10 3v18M14 8v7M18 5v13M22 10v3");
+pub const TRASH: Icon = line("M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M10 11v6M14 11v6");
+pub const REPEAT: Icon = line("M17 2l4 4l-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4l4-4M21 13v1a4 4 0 0 1-4 4H3");
+pub const FOLDER: Icon = line("M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2z");
+pub const HISTORY: Icon = line("M3 12a9 9 0 1 0 9-9a9.75 9.75 0 0 0-6.74 2.74L3 8M3 3v5h5M12 7v5l4 2");
+pub const PENCIL: Icon = line("M21.17 6.81a1 1 0 0 0-3.99-3.99L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5zM15 5l4 4");
+pub const PERSON: Icon = line("M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2M16 7a4 4 0 1 1-8 0a4 4 0 0 1 8 0z");
+pub const SHIELD: Icon = line("M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z");
+pub const RECORD: Icon = solid("M19 12a7 7 0 1 1-14 0a7 7 0 0 1 14 0z");
 /// Windows caption glyphs, drawn on the same grid.
 pub const WIN_MINIMIZE: Icon = line("M5 12h14");
 pub const WIN_MAXIMIZE: Icon = line(

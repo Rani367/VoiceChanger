@@ -8,9 +8,18 @@ pub mod library;
 pub mod mock;
 pub mod runtime;
 pub mod rvc;
+mod studio;
+
+pub use studio::NeuralStudio;
 
 use serde::{Deserialize, Serialize};
 use std::{fmt, ops::ControlFlow, sync::Arc};
+
+/// A sample that no broken device or file can hurt the networks with: their memory would keep a number that is none, or
+/// a huge one, for good.
+fn sane(x: f32, most: f32) -> f32 {
+    if x.is_finite() { x.clamp(-most, most) } else { 0.0 }
+}
 
 /// Stable identity of a voice. Saved in settings, never shown.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -116,15 +125,32 @@ pub trait LiveEngine: Send {
     fn block(&self) -> usize;
     /// Samples at 48 kHz by which output content lags input content, not counting the block itself.
     fn latency(&self) -> usize;
-    /// Runs dummy audio until timing is steady. Slow, off the audio path.
+    /// Runs dummy audio until timing is steady. Slow, off the audio path, and at the priority of any other work: only
+    /// an engine that is asked for sound may take the computer from one that speaks.
     fn warm_up(&mut self) -> Result<()>;
     /// Takes effect smoothly within the next block. Must not allocate or stall noticeably.
     fn set_voice(&mut self, voice: &Arc<Voice>) -> Result<()>;
+    /// The same while sound flows, without a gap, an allocation or a lock. The answer is the number of samples from
+    /// the start of the next output of [`LiveEngine::process`] to the first one of the new voice, for changing what
+    /// belongs to the voice at the same moment. `None`: this engine cannot do it, or not with this voice, and
+    /// nothing has changed. Then the caller builds another engine.
+    fn change_voice(&mut self, _voice: &Arc<Voice>) -> Option<usize> {
+        None
+    }
     fn set_params(&mut self, params: Params);
     /// `output` arrives zeroed. On any internal fault leave it silent; never copy `input` to it. An engine that
     /// cannot go on panics: the caller drops it and builds a new one.
     fn process(&mut self, input: &[f32], output: &mut [f32]);
     fn reset(&mut self);
+    /// Computing time per block over the length of the block, smoothed: 1 is all there is. `None` if the engine
+    /// computes inside `process`, where the caller can measure it.
+    fn load(&self) -> Option<f32> {
+        None
+    }
+    /// Blocks so far that were not ready in time, so that silence was played instead.
+    fn misses(&self) -> u64 {
+        0
+    }
 }
 
 /// Converts a whole recording at the best quality, in bounded memory.
@@ -149,13 +175,30 @@ pub struct Converted {
 /// Builds engines and new voices. Shared, thread-safe, cheap to clone behind an `Arc`.
 pub trait Studio: Send + Sync {
     fn voices(&self) -> Arc<[Arc<Voice>]>;
+    /// Voices for the first listening, chosen to work for anyone and to differ. Empty: the caller chooses.
+    fn starters(&self) -> Vec<VoiceId> {
+        Vec::new()
+    }
     fn live(&self, quality: Quality) -> Result<Box<dyn LiveEngine>>;
     /// The same quality with a block `step` sizes larger (1, 2, ...): more delay, less load, for a
     /// machine that cannot keep up. `None` when there is no such size.
     fn live_larger(&self, _quality: Quality, _step: usize) -> Result<Option<Box<dyn LiveEngine>>> {
         Ok(None)
     }
+    /// Finds out what this computer can do and remembers it, so that `live` gives engines that keep up. Takes half a
+    /// minute or more the first time and nothing after that; run it in the background while nobody speaks. The
+    /// result is the load of [`Quality`] in its order, as in [`LiveEngine::load`]. `None`: the caller measures.
+    fn tune(&self, _progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Option<[f32; 3]>> {
+        Ok(None)
+    }
+    /// 3 to 5 s of the user's own clean speech at 48 kHz. Engines made afterwards start better.
+    fn know_speaker(&self, _speech: &[f32]) {}
     fn file(&self) -> Result<Box<dyn FileEngine>>;
+    /// Converts a recording with the engine of the live voice: it sounds like the user does live, and it follows
+    /// [`Params`]. [`Studio::file`] sounds more natural but moves to the voice's own pitch.
+    fn file_as_live(&self) -> Result<Box<dyn FileEngine>> {
+        self.file()
+    }
     /// Conditioning for a new voice from 5 to 30 s of clean speech.
     fn clone_voice(&self, audio: &[f32], rate: u32, info: VoiceInfo) -> Result<Voice>;
     /// A voice between others. Weights are normalised.

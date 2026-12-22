@@ -5,7 +5,7 @@ use crate::{
     codec::Format,
     keys::{Binding, HotAction},
     library::Query,
-    state::{Choice, Export, Side, Sound, TakeId, Volumes, Whose},
+    state::{Choice, Export, Side, Size, Sound, TakeId, Volumes, Whose},
 };
 use std::path::PathBuf;
 use vc_voice::{Quality, VoiceId};
@@ -124,6 +124,9 @@ pub enum Command {
     UseCable(Option<String>),
     /// What only the operating system layer of the app knows.
     Tell(Fact),
+
+    // ---- interface ----
+    SetSize(Size),
 
     // ---- shortcuts ----
     EnableHotkeys(bool),

@@ -1,6 +1,6 @@
 // Wrapped around a custom shader, which provides `fn shade(s: Shade) -> vec4f` and returns
 // premultiplied, gamma-encoded Display P3.
-@group(1) @binding(0) var<uniform> u: array<vec4f, 16>;
+@group(1) @binding(0) var<uniform> u: array<vec4f, 96>;
 
 struct Shade {
     // 0..1 across the rectangle.

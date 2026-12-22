@@ -4,10 +4,16 @@ use crate::{
     color::{Lch, hue_of_pitch, pitch_of_hz},
     geom::{Rect, Vec2, rect, vec2},
     render::{Draws, Gpu, Renderer},
-    scene::{ImageId, Painter, Params, Radii, ShaderId},
+    scene::{ImageId, PARAMS, Painter, Params, Radii, ShaderId},
 };
 
 const FORM: &str = include_str!("voice.wgsl");
+/// Several bodies in one picture. In it `u[` of [`FORM`] is about the body at hand.
+const FLOW: &str = include_str!("flow.wgsl");
+/// Vectors that describe one body.
+const EACH: usize = 12;
+/// Bodies that can flow into each other.
+pub const FLOWING: usize = PARAMS / EACH;
 const BODY: &str = "fn shade(s: Shade) -> vec4f { return shade_body(s.px); }";
 const ROOM: &str = "fn shade(s: Shade) -> vec4f {
     return vec4f(encode(shoulder(shade_room(s.px, s.size))) + dither(s.px) / 255.0 * 1.6, 1.0);
@@ -25,8 +31,10 @@ const CARD: &str = "fn shade(s: Shade) -> vec4f {
 }";
 
 /// The WGSL of the voice shaders, for checks on other systems.
-pub fn sources() -> [(&'static str, String); 3] {
-    [("body", BODY), ("room", ROOM), ("card", CARD)].map(|(n, s)| (n, format!("{FORM}{s}")))
+pub fn sources() -> [(&'static str, String); 4] {
+    let each = FORM.replace("u[", "u[o + ");
+    let alone = |s| format!("{FORM}{s}");
+    [("body", alone(BODY)), ("room", alone(ROOM)), ("card", alone(CARD)), ("flow", format!("var<private> o: u32;\n{each}{FLOW}"))]
 }
 
 /// What is measured from a voice's reference recording. All but the pitch run from 0 to 1.
@@ -189,17 +197,27 @@ impl Pose {
     }
 }
 
-/// The three voice shaders.
+/// The voice shaders.
 #[derive(Clone, Copy, Debug)]
 pub struct VoiceArt {
     pub body: ShaderId,
     pub room: ShaderId,
     pub card: ShaderId,
+    pub flow: ShaderId,
+}
+
+/// One of several bodies in [`VoiceArt::paint_flow`].
+#[derive(Clone, Copy, Debug)]
+pub struct Blob {
+    pub look: Look,
+    pub pose: Pose,
+    pub center: Vec2,
+    pub radius: f32,
 }
 
 /// Where the body sits, in device pixels of the rectangle being shaded.
 fn params(l: &Look, p: &Pose, center: Vec2, radius: f32, foot: f32) -> Params {
-    let mut u: Params = [[0.0; 4]; 16];
+    let mut u: Params = [[0.0; 4]; PARAMS];
     u[0] = [center.x, center.y, radius, p.presence];
     u[1] = [p.level, l.pitch, l.grit, l.breath];
     u[2] = [p.slow, p.wave, p.live, l.seed];
@@ -214,9 +232,9 @@ fn params(l: &Look, p: &Pose, center: Vec2, radius: f32, foot: f32) -> Params {
 
 impl VoiceArt {
     pub fn new(gpu: &mut Gpu) -> Self {
-        let [body, room, card] = sources()
+        let [body, room, card, flow] = sources()
             .map(|(name, s)| gpu.add_shader(name, &s, if name == "card" { Draws::Direct } else { Draws::Cached }));
-        Self { body, room, card }
+        Self { body, room, card, flow }
     }
 
     /// The window's background, lit by a body at `center`.
@@ -238,6 +256,49 @@ impl VoiceArt {
         let s = p.cached_scale(if p.scale() > 1.3 { (1.4 / p.scale()).max(0.7) } else { 1.0 });
         let u = params(l, pose, vec2(reach, reach) * s, radius * s, 0.0);
         p.shader_cached(self.body, r, Radii::default(), &u, s, false);
+    }
+
+    /// Bodies that flow into each other where they come closer than about `pull` pixels. Those that stand alone
+    /// are pictures of their own, so whatever holds still costs nothing. At most [`FLOWING`] of them.
+    pub fn paint_flow(&self, p: &mut Painter, blobs: &[Blob], pull: f32) {
+        let mut rest: Vec<Blob> = blobs.iter().filter(|b| b.pose.presence > 0.001 && b.radius > 0.5).take(FLOWING).copied().collect();
+        while !rest.is_empty() {
+            // Everything that touches the first one, directly or through others.
+            let mut group = vec![rest.remove(0)];
+            let mut i = 0;
+            while i < group.len() {
+                let a = group[i];
+                let near = |b: &mut Blob| (a.center - b.center).length() < 1.25 * (a.radius + b.radius) + pull;
+                group.extend(rest.extract_if(.., near));
+                i += 1;
+            }
+            if let [b] = group[..] {
+                self.paint_alone(p, &b)
+            } else {
+                self.paint_group(p, &group, pull)
+            }
+        }
+    }
+
+    /// Drawn at one of a few fixed sizes, so that its picture is kept while it only grows or travels.
+    fn paint_alone(&self, p: &mut Painter, b: &Blob) {
+        const STEP: f32 = 1.3;
+        let full = STEP.powf((b.radius.log(STEP) - 0.02).ceil());
+        let m = crate::geom::Affine::translate(b.center) * crate::geom::Affine::scale(b.radius / full, b.radius / full);
+        p.with_transform(m, |p| self.paint_body(p, &b.look, &b.pose, Vec2::ZERO, full));
+    }
+
+    fn paint_group(&self, p: &mut Painter, group: &[Blob], pull: f32) {
+        let around = |b: &Blob| rect(b.center.x - b.radius, b.center.y - b.radius, 2.0 * b.radius, 2.0 * b.radius).inset(-0.42 * b.radius - 0.25 * pull);
+        let r = group[1..].iter().fold(around(&group[0]), |r, b| r.union(around(b)));
+        let s = p.cached_scale(if p.scale() > 1.3 { (1.4 / p.scale()).max(0.7) } else { 1.0 });
+        let mut u: Params = [[0.0; 4]; PARAMS];
+        for (b, u) in group.iter().zip(u.as_chunks_mut::<EACH>().0) {
+            u.copy_from_slice(&params(&b.look, &b.pose, (b.center - r.origin()) * s, b.radius * s, 0.0)[..EACH]);
+        }
+        let largest = group.iter().fold(0.0, |m: f32, b| m.max(b.radius));
+        u[7] = [group.len() as f32, pull / largest, 0.0, largest * s];
+        p.shader_cached(self.flow, r, Radii::default(), &u, s, false);
     }
 
     /// Where the body sits in a portrait of `w` by `h`, and how large it is.

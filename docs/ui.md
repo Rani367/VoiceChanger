@@ -104,6 +104,10 @@ art.paint_body(painter, &now, &pose, center, radius);
 A `Look` is 34 plain numbers, so springing them sweeps the colour along the spectrum and kneads one
 form into the next, and can be interrupted at any point. `Pose` carries the live level.
 
+`art.paint_flow(painter, &blobs, pull)` draws up to eight bodies that flow into each other: closer than about
+`pull` pixels they grow a neck, their colours run together, and one that has dived below the skin of another
+shines through. Bodies that stand alone are the same pictures `paint_body` makes, and as cheap.
+
 ## How a frame is made
 
 1. On macOS a `CADisplayLink` ticks at the display's full rate, only while something moves. On Windows
@@ -130,6 +134,7 @@ See the tables at the end of this file. To repeat them:
 ```sh
 cargo run --release -p vc-ui --example bench -- "scale 2" 5   # a real window on the Retina display
 cargo run --release -p vc-ui --example gpu_cost               # GPU time, no window
+cargo run --release -p voice-changer --example window         # the window of the app itself
 cargo run -p vc-ui --example shots -- /tmp/shots              # pictures of every state; a few are in crates/vc-ui/shots
 ```
 
@@ -148,6 +153,24 @@ None of this has been run there.
 
 ## Rules for people who build on this
 
+- **Controls are flat.** Buttons, sliders, switches, chips and progress bars have one solid colour: no gradient,
+  no bevel, no coloured glow. Hover changes the colour, a press changes the size. The user asked for this. Gloss
+  belongs to the voices, and to nothing else.
+
+- **A sheet owns the keyboard.** `Sheet` takes the focus away from what lies behind it and gives it back when it
+  closes. Menus do not: the pill that opened them keeps the arrow keys.
+- While a sheet or a menu is open, `Ui::covered()` is true: single keys of the page must do nothing then. A screen
+  reader gets only what lies in front, too (`Ui::access_tree`).
+- **What lasts as long as something is held must also end without its button.** The button can leave the screen, the
+  window the keyboard, and the core can be late. `Hold` and `View::let_go` in the app take care of the real voice.
+- **One thing at a time.** Two layers of words must never be read through each other. What leaves is gone before
+  what comes can be seen; what both have in common (a name, a form) travels.
+- **Text needs 4.5:1**, measured on the real picture: `CONTRAST=1` with any of the `shots` examples of the app
+  lists the words that miss it. Edges that fade out and text below a sheet show up there too.
+- Colour is never the only sign. The lights are a small dot (off), a ring (getting ready), a full dot (works),
+  a triangle (not as it should) and a disc with a cross (does not work).
+- A button without a box at the end of a column is `flush_start()` or `flush_end()`, so that its words line up.
+- `WindowCommand::Zoom` draws everything larger, and `Ui::zoom` says by how much. The smallest window grows with it.
 - Give an element a `key` if its siblings come and go, or if its label changes. State follows the key.
 - A cached shader must not read the time. Pass phases as numbers.
 - Painting closures are `'static`: copy what they need out of the app first.
@@ -186,6 +209,19 @@ second is the final code.
 | Gallery binary | 10.1 MB, 8.5 MB stripped |
 | Memory at rest | 55 to 95 MB |
 | Recovery from a lost graphics device | works, one gap of 142 ms |
+
+The window of the app, `--example window -- - 3`: 1180 by 760 points at scale 1 on the external 180 Hz display,
+optimised development build, 22 December 2026, **load 27**, so this is a lower bound for how smooth it is. That
+display does not report when pictures were shown; "steps" are those of the animation clock.
+
+| Part of the script | Steps: p50 / p99 / max | CPU per frame: p50 / p99 | GPU per frame: p50 / p99 |
+|---|---|---|---|
+| Idle | 1 picture in 3 s, 0.1 to 0.3% of one core | | |
+| Choosing a voice every 0.8 s | 7.7 / 25.2 / 38.9 ms | 1.7 / 20.6 ms | 2.0 / 11.9 ms |
+| Going from place to place | 7.7 / 15.3 / 15.4 ms | 1.0 / 2.4 ms | 1.1 / 3.4 ms |
+| Scrolling through the cards | 7.7 / 15.7 / 16.1 ms | 1.7 / 3.0 ms | 0.8 / 3.2 ms |
+| Sound panel in and out | 7.7 / 15.8 / 16.0 ms | 1.7 / 3.9 ms | 1.9 / 3.9 ms |
+| Speaking | 7.7 / 16.0 / 16.6 ms | 1.8 / 4.4 ms | 2.0 / 5.8 ms |
 
 On the external 180 Hz display macOS handed out only 120 pictures a second to any window, an empty one
 included, and with display sync off too. The window notices this and settles on an even 120. That last

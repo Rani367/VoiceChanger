@@ -7,7 +7,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering::*},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*},
     },
     time::Instant,
 };
@@ -26,11 +26,16 @@ pub struct Spec {
 pub struct EngineHealth {
     /// Computing time per block over the length of the block: smoothed, as `f32` bits.
     load: AtomicU32,
+    /// Blocks that no engine had ready in time, since the start.
+    misses: AtomicU64,
 }
 
 impl EngineHealth {
     pub fn load(&self) -> f32 {
         f32::from_bits(self.load.load(Relaxed))
+    }
+    pub fn misses(&self) -> u64 {
+        self.misses.load(Relaxed)
     }
     fn measured(&self, load: f32) {
         self.load.store((self.load() + 0.1 * (load - self.load())).to_bits(), Relaxed);
@@ -53,6 +58,8 @@ pub struct Path {
     /// Zeros put in front, so that `out` never runs dry whatever the sizes.
     head: usize,
     last: f32,
+    /// Misses of this engine that are already counted.
+    missed: u64,
     /// The engine panicked or made invalid numbers. It is never called again: silence until there is
     /// another. Every engine has its own flag, because one that is just leaving may fail as well.
     pub failed: Arc<AtomicBool>,
@@ -67,9 +74,10 @@ impl Path {
     pub fn new(engine: Box<dyn LiveEngine>, spec: Spec, voice: VoiceId, hop: usize, health: Arc<EngineHealth>) -> Self {
         let n = engine.block();
         let head = n - gcd(n, hop);
+        let missed = engine.misses();
         let mut p = Self {
             engine, spec, voice, health, x: Vec::with_capacity(n), y: vec![0.0; n], out: VecDeque::with_capacity(2 * n + 2 * hop), head,
-            last: 0.0, failed: Arc::default(),
+            last: 0.0, missed, failed: Arc::default(),
         };
         p.restart();
         p
@@ -95,7 +103,15 @@ impl Path {
         self.y.fill(0.0);
         let started = Instant::now();
         let fine = !self.failed.load(Relaxed) && catch_unwind(AssertUnwindSafe(|| self.engine.process(&self.x, &mut self.y))).is_ok() && self.y.iter().all(|v| v.is_finite());
-        self.health.measured(started.elapsed().as_secs_f32() * 48_000.0 / self.x.len() as f32);
+        // An engine with threads of its own hands over at once: only it knows how busy it is.
+        match self.engine.load() {
+            Some(load) => self.health.load.store(load.to_bits(), Relaxed),
+            None => self.health.measured(started.elapsed().as_secs_f32() * 48_000.0 / self.x.len() as f32),
+        }
+        let missed = self.engine.misses();
+        self.health.misses.fetch_add(missed.saturating_sub(self.missed), Relaxed);
+        MISSES.fetch_add(missed.saturating_sub(self.missed), Relaxed);
+        self.missed = missed;
         if !fine {
             self.failed.store(true, Relaxed);
             // Let the last sample die away instead of cutting the wave, then silence.
@@ -132,3 +148,5 @@ impl Stage for Path {
         self.restart();
     }
 }
+
+pub static MISSES: AtomicU64 = AtomicU64::new(0);

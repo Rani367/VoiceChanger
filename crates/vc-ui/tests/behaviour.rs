@@ -181,11 +181,18 @@ fn a_sheet_keeps_the_pointer_and_the_keyboard() {
         let at = h.ui.rect(h.ui.focused().expect("focus")).center();
         assert!(h.rect("Sure?").contains(at));
     }
+    // A screen reader gets the sheet and nothing else, and its tree has no loose ends.
+    let nodes = h.ui.access_tree("Window").nodes;
+    let has = |name: &str| nodes.iter().any(|n| n.1.label() == Some(name));
+    assert!(has("Sure?") && has("Yes") && has("Window") && !has("Behind") && h.ui.covered());
+    let known = |id: &accesskit::NodeId| nodes.iter().any(|n| n.0 == *id);
+    assert!(nodes.iter().all(|n| n.1.children().iter().all(known)));
     h.click_at(&mut c, behind);
     assert_eq!((c.behind, c.sheet), (0, false), "a click outside closes it and does nothing else");
     h.run(&mut c, 0.8);
     h.click_at(&mut c, behind);
     assert_eq!(c.behind, 1);
+    assert!(h.ui.access_tree("Window").nodes.iter().any(|n| n.1.label() == Some("Behind")) && !h.ui.covered());
 }
 
 #[test]

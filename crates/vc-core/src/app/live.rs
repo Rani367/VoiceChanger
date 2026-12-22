@@ -18,6 +18,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, VecDeque},
+    ops::ControlFlow,
     sync::{Arc, atomic::{AtomicBool, Ordering::*}},
     time::Instant,
 };
@@ -189,6 +190,9 @@ fn prepare(studio: &dyn Studio, spare: Option<Box<Path>>, cast: &Cast, voice: &A
                     None => return Ok(None),
                 },
             };
+            // The voice first: warming up, an engine may already learn how this voice follows the user.
+            e.set_voice(voice)?;
+            e.set_params(params);
             e.warm_up()?;
             e
         }
@@ -201,6 +205,10 @@ fn prepare(studio: &dyn Studio, spare: Option<Box<Path>>, cast: &Cast, voice: &A
 
 /// Percent of real time that each quality needs on this computer.
 fn measure(studio: &dyn Studio, voice: &Arc<Voice>, job: &Job) -> Result<[u32; 3], JobError> {
+    let mut go_on = |share| if job.go_on(share) { ControlFlow::Continue(()) } else { ControlFlow::Break(()) };
+    if let Some(loads) = studio.tune(&mut go_on)? {
+        return Ok(loads.map(|l| (100.0 * l).ceil() as u32));
+    }
     let mut loads = [0; 3];
     for (i, q) in QUALITIES.into_iter().enumerate() {
         if !job.go_on(i as f32 / 3.0) {
@@ -318,7 +326,9 @@ impl App {
         let Some(l) = loads else {
             let Some(voice) = self.state.library.voices.first().cloned() else { return };
             let studio = self.cfg.studio.clone();
+            self.state.quality.measuring = true;
             self.spawn("measure", move |job| measure(&*studio, &voice, job), |app, r| {
+                app.state.quality.measuring = false;
                 // A failure shows up again when a voice is loaded, with a name.
                 if let Ok(l) = r {
                     app.set_loads(Some(l));
@@ -804,7 +814,7 @@ impl App {
         self.state.devices.microphone_now.clone_from(&name);
 
         // Dropouts and dropped input.
-        let count = s.engine().skips.load(Relaxed) + [Slot::VirtualMic, Slot::Monitor].map(|x| s.playout(x).underruns).iter().sum::<u64>();
+        let count = s.engine().skips.load(Relaxed) + e.health.misses() + [Slot::VirtualMic, Slot::Monitor].map(|x| s.playout(x).underruns).iter().sum::<u64>();
         let new = count.saturating_sub(e.counted) as usize;
         e.counted = count;
         if self.now - e.settled > SETTLE {

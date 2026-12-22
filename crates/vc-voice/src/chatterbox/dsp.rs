@@ -89,8 +89,11 @@ impl Resampler {
     }
 }
 
-/// A whole signal.
+/// A whole signal. Nothing for a rate of 0.
 pub fn resample(x: &[f32], from: u32, to: u32, s: Sharpness) -> Vec<f32> {
+    if from == 0 || to == 0 {
+        return Vec::new();
+    }
     if from == to {
         return x.to_vec();
     }
@@ -184,6 +187,22 @@ pub fn levels(x: &[f32]) -> Vec<f64> {
     x.chunks(TOKEN).map(|c| 10.0 * (c.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / TOKEN as f64 + 1e-18).log10()).collect()
 }
 
+/// Removes hum and rumble below 150 Hz from a signal at 16 kHz (12 dB per octave), so that the gate hears speech and
+/// not the desk. Only for measuring.
+pub fn without_rumble(x: &[f32]) -> Vec<f32> {
+    let w = 2.0 * PI * 150.0 / 16000.0;
+    let (cos, alpha) = (w.cos(), w.sin() / std::f64::consts::SQRT_2);
+    let (gain, a1, a2) = ((1.0 + cos) / 2.0 / (1.0 + alpha), -2.0 * cos / (1.0 + alpha), (1.0 - alpha) / (1.0 + alpha));
+    let (mut s1, mut s2) = (0.0, 0.0);
+    x.iter()
+        .map(|v| {
+            let (v, y) = (*v as f64, gain * *v as f64 + s1);
+            (s1, s2) = (s2 - 2.0 * gain * v - a1 * y, gain * v - a2 * y);
+            y as f32
+        })
+        .collect()
+}
+
 /// True for tokens without speech: two tokens away from everything that stands out of the noise floor. `history` holds
 /// the levels to learn from. The tokens do not say how loud a frame is, so without this the networks turn the
 /// noise in a pause into loud noise.
@@ -197,21 +216,40 @@ pub fn quiet(level: &[f64], history: &[f64]) -> Vec<bool> {
 
 // ---- noise ----------------------------------------------------------------------------------------
 
-/// Normally distributed numbers for one mel frame. They depend only on the frame, so two passes that compute
-/// the same moment start from the same noise.
-pub fn noise(frame: u64) -> [f32; MELS] {
-    let mut state = frame.wrapping_mul(0xA076_1D64_78BD_642F);
-    // SplitMix64, then Box and Muller.
-    let mut uniform = || {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let z = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+/// Normally distributed numbers without end, always the same for one seed.
+pub struct Normal {
+    state: u64,
+    spare: Option<f32>,
+}
+
+impl Normal {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed.wrapping_mul(0xA076_1D64_78BD_642F), spare: None }
+    }
+    /// SplitMix64, 0..1.
+    pub fn uniform(&mut self) -> f64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (self.state ^ (self.state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
-    };
-    let mut out = [0.0; MELS];
-    for pair in out.as_chunks_mut::<2>().0 {
-        let (radius, angle) = ((-2.0 * (1.0 - uniform()).ln()).sqrt(), 2.0 * PI * uniform());
-        *pair = [(radius * angle.cos()) as f32, (radius * angle.sin()) as f32];
     }
-    out
+}
+
+impl Iterator for Normal {
+    type Item = f32;
+    /// Box and Muller, two at a time.
+    fn next(&mut self) -> Option<f32> {
+        self.spare.take().or_else(|| {
+            let (radius, angle) = ((-2.0 * (1.0 - self.uniform()).ln()).sqrt(), 2.0 * PI * self.uniform());
+            self.spare = Some((radius * angle.sin()) as f32);
+            Some((radius * angle.cos()) as f32)
+        })
+    }
+}
+
+/// Noise for one mel frame. It depends only on the frame, so two passes that compute the same moment start from
+/// the same noise.
+pub fn noise(frame: u64) -> [f32; MELS] {
+    let mut normal = Normal::new(frame);
+    std::array::from_fn(|_| normal.next().unwrap_or_default())
 }

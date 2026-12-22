@@ -1,10 +1,10 @@
 use super::{
-    AHEAD, BACK, CLIP, ENCODED, FRAMES, Files, FileVoice, MARGIN, MELS, PROMPT, Role, SECOND_24K, SEEN, SILENCE, STEPS, TOKEN, VOCODED,
-    dsp::{PLAIN, Resampler, SHARP, levels, loudest, noise, quiet, resample, voice_mel},
+    AHEAD, BACK, CLIP, ENCODED, FRAMES, Files, FileVoice, LARGEST, MARGIN, MELS, PROMPT, Role, SECOND_24K, SEEN, SILENCE, STEPS, TOKEN, VOCODED,
+    dsp::{PLAIN, Resampler, SHARP, levels, loudest, noise, quiet, resample, voice_mel, without_rumble},
     spec::shape,
     voice::ten_seconds,
 };
-use crate::{Converted, FileEngine, Params, Result, Voice, VoiceError, runtime::Graph};
+use crate::{Converted, FileEngine, Params, Result, Voice, VoiceError, runtime::Graph, sane};
 use std::{ops::ControlFlow, sync::Arc};
 
 /// The result's sample rate, the one of the rest of the app.
@@ -84,7 +84,7 @@ impl Files {
     fn remember(&self, voice: &FileVoice) -> Result<Vec<Memory>> {
         let clip = shape(Role::Prompt).free[0];
         let (mu, spk) = {
-            // The clip is twice as long as a pass, so the encoder is opened a second time.
+            // The clip is twice as long as a pass.
             let mut size = shape(Role::Encoder);
             (size.inputs[0], size.outputs[0], size.free) = (vec![1, PROMPT], vec![1, MELS, clip], vec![PROMPT]);
             let mut encoder = self.runtime.graph(super::FOLDER, &crate::runtime::GraphSpec { device: Default::default(), ..self.spec.encoder.clone() }, &size)?;
@@ -188,11 +188,14 @@ impl FileConverter {
 
 impl FileEngine for FileConverter {
     /// The result has 48 kHz, but nothing above 12 kHz. `params` has no effect: the networks move the pitch to the
-    /// voice's own by themselves, and shifting it before or after only made the scores worse.
+    /// voice's own by themselves, and shifting it before the conversion made the scores worse.
     fn convert(&mut self, audio: &[f32], rate: u32, voice: &Voice, _: Params, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Converted> {
         let mut go_on = |p: f32| if progress(p).is_break() { Err(VoiceError::Cancelled) } else { Ok(()) };
         let voice = FileVoice::of(voice)?;
-        let length = (audio.len() as u64 * RATE as u64).div_ceil(rate.max(1) as u64) as usize;
+        if rate == 0 {
+            return Err(VoiceError::Recording("The recording has no sample rate.".into()));
+        }
+        let length = (audio.len() as u64 * RATE as u64).div_ceil(rate as u64) as usize;
         if audio.is_empty() {
             return Ok(Converted { audio: Vec::new(), rate: RATE });
         }
@@ -206,12 +209,12 @@ impl FileEngine for FileConverter {
         let memory = &self.voice.as_ref().ok_or_else(|| VoiceError::Internal("no voice".into()))?.1;
 
         // One broken sample would spread over its whole window.
-        let broken = audio.iter().any(|v| !v.is_finite()).then(|| audio.iter().map(|v| if v.is_finite() { *v } else { 0.0 }).collect::<Vec<_>>());
+        let broken = (!audio.iter().all(|v| v.abs() <= LARGEST)).then(|| audio.iter().map(|v| sane(*v, LARGEST)).collect::<Vec<_>>());
         let x = resample(broken.as_deref().unwrap_or(audio), rate, 16000, PLAIN);
         drop(broken);
         let mut tokens = vec![SILENCE; LEAD];
         tokens.extend(self.ear.tokens(&x, |p| go_on(LISTENING * p))?);
-        let level = levels(&x);
+        let level = levels(&without_rumble(&x));
         drop(x);
         tokens[LEAD..].iter_mut().zip(quiet(&level, &level)).filter(|(_, quiet)| *quiet).for_each(|(t, _)| *t = SILENCE);
 

@@ -1,44 +1,41 @@
-//! Every step against the vectors that `tools/ml/rvc/golden.py` recorded, and the whole engine against its
-//! recorded stream. Each test prints the largest error and fails above a limit. Reached on an Apple M5 with the
-//! library that made the recordings: networks 0, decimator 1.5e-8, log mel 5.3e-5, gate 5.6e-9, stream 7.9e-6.
+//! Every step against vectors that the Python references recorded, and whole engines against their recorded streams:
+//! the approved engine (`tools/ml/rvc/golden.py`) and the fast one (`tools/ml/fast/golden_fast.py`). Each test prints
+//! the largest error and fails above a limit.
 //!
-//! Tests that need the networks pass without testing anything where the model folder is missing, and say so.
+//! Tests that need the networks pass without testing anything where the model folders are missing, and say so.
 
 use super::{
+    approved::spec::{Role as OldRole, Setting},
+    controls::{Glide, Melody},
     dsp::*,
     gate::*,
     spec::{BINS, HOP48, MELS},
+    stage::Chain,
     *,
 };
-use crate::runtime::{Places, Shape};
-use std::{collections::HashMap, path::PathBuf, sync::LazyLock};
+use crate::{LiveEngine, Params, Studio, mock::MockStudio, runtime::Places};
+use std::{path::{Path, PathBuf}, sync::LazyLock};
 
-/// Arrays of one `.npz` file (a zip without compression).
-struct Golden(HashMap<String, (Vec<usize>, Vec<f64>)>);
+/// Arrays of one `.npz` file, as `f64`.
+struct Golden(std::collections::HashMap<String, (Vec<usize>, Vec<f64>)>);
 
+fn golden_file(path: &Path) -> Golden {
+    let file = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let values = |a: &npy::Array| match a.kind {
+        "<f4" => a.f32().unwrap().into_iter().map(f64::from).collect(),
+        "<f8" => a.data.as_chunks::<8>().0.iter().map(|b| f64::from_le_bytes(*b)).collect(),
+        "<i8" => a.data.as_chunks::<8>().0.iter().map(|b| i64::from_le_bytes(*b) as f64).collect(),
+        "|b1" => a.data.iter().map(|b| f64::from(*b)).collect(),
+        other => panic!("{other}"),
+    };
+    Golden(npy::unpack(&file).unwrap().into_iter().map(|(k, a)| (k, (a.shape.clone(), values(&a)))).collect())
+}
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
 fn golden(name: &str) -> Golden {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/golden/rvc").join(name).with_extension("npz");
-    let file = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let int = |at: usize, n: usize| file[at..at + n].iter().rev().fold(0, |v, b| v << 8 | *b as usize);
-    let end = (0..=file.len() - 22).rev().find(|i| file[*i..].starts_with(b"PK\x05\x06")).unwrap();
-    let (count, mut at) = (int(end + 10, 2), int(end + 16, 4));
-    let mut arrays = HashMap::new();
-    for _ in 0..count {
-        let (method, size, name, extra, comment, local) = (int(at + 10, 2), int(at + 24, 4), int(at + 28, 2), int(at + 30, 2), int(at + 32, 2), int(at + 42, 4));
-        assert_eq!(method, 0, "stored without compression");
-        let key = std::str::from_utf8(&file[at + 46..at + 46 + name]).unwrap().trim_end_matches(".npy").to_owned();
-        let from = local + 30 + int(local + 26, 2) + int(local + 28, 2);
-        let a = npy::parse(&file[from..from + size]).unwrap();
-        let data = match a.kind {
-            "<f4" => a.f32().unwrap().into_iter().map(f64::from).collect(),
-            "<f8" => a.data.as_chunks::<8>().0.iter().map(|b| f64::from_le_bytes(*b)).collect(),
-            "<i8" => a.data.as_chunks::<8>().0.iter().map(|b| i64::from_le_bytes(*b) as f64).collect(),
-            other => panic!("{other}"),
-        };
-        arrays.insert(key, (a.shape, data));
-        at += 46 + name + extra + comment;
-    }
-    Golden(arrays)
+    golden_file(&root().join("testdata/golden/rvc").join(name).with_extension("npz"))
 }
 
 impl Golden {
@@ -81,12 +78,12 @@ fn decimator() {
 fn mel() {
     let g = golden("mel");
     let mut dense = vec![0.0; MELS * 513];
-    for (band, (first, weights)) in mel_filters().into_iter().enumerate() {
+    for (band, (first, weights)) in Scale::Htk.filters().into_iter().enumerate() {
         dense[band * 513 + first..][..weights.len()].copy_from_slice(&weights);
     }
     close("mel filters", &dense, &g.f32("filters"), 1e-8);
     let mut mel = vec![0.0; g.f64("log_mel").len()];
-    LogMel::new().run(&g.f32("audio"), &mut mel);
+    LogMel::new(Scale::Htk).run(&g.f32("audio"), 0.0, &mut mel);
     close("log mel", &mel, &g.f32("log_mel"), 1e-3);
 }
 
@@ -94,16 +91,16 @@ fn mel() {
 fn pitch_from_salience() {
     let g = golden("rmvpe");
     let mut hz = vec![0.0; g.f64("f0").len()];
-    decode_pitch(&g.f32("salience"), &mut hz);
+    decode_rmvpe(&g.f32("salience"), &mut hz);
     assert!(hz.iter().any(|v| *v > 0.0));
     close("decoded pitch, Hz", &hz, &g.f32("f0"), 1e-4);
     // A peak at either end of the range uses the classes that exist.
     let mut edge = vec![0.0; BINS];
     edge[0] = 1.0;
-    decode_pitch(&edge, &mut hz[..1]);
+    decode_rmvpe(&edge, &mut hz[..1]);
     assert!((hz[0] - 31.7).abs() < 0.1, "{}", hz[0]);
     edge.reverse();
-    decode_pitch(&edge, &mut hz[..1]);
+    decode_rmvpe(&edge, &mut hz[..1]);
     assert!((hz[0] - 2005.5).abs() < 1.0, "{}", hz[0]);
 }
 
@@ -160,17 +157,20 @@ fn noise_is_normal() {
 #[test]
 fn built_in_data_is_valid() {
     let spec = Spec::built_in();
-    for (q, ms) in [(Quality::Fastest, 76), (Quality::Balanced, 106), (Quality::Best, 146)] {
-        let s = Setting { pipeline: false, ..spec.setting(q) };
-        s.check().unwrap();
-        assert_eq!((s.latency() + s.samples()) / 48, ms);
-        for step in 1..4 {
-            let Some(larger) = spec.larger(q, step) else { continue };
-            larger.check().unwrap();
-            assert!(larger.block > spec.larger(q, step - 1).unwrap().block);
-        }
-        assert_eq!(spec.larger(q, 9), None);
+    for q in [Quality::Fastest, Quality::Balanced, Quality::Best] {
+        let ms: Vec<usize> = spec.sizes_for(q).iter().map(|s| spec.size(s).map(|s| 10 * (s.block + s.look) + 6).unwrap()).collect();
+        assert!(ms.is_sorted(), "{q:?}: {ms:?}");
+        assert_eq!(ms[0], [76, 106, 146][q as usize]);
     }
+    for size in spec.sizes.keys() {
+        for n in [Networks::Matrix, Networks::Plain, Networks::Eight] {
+            for r in [Role::Front, Role::Pitch, Role::Content, Role::Latent, Role::Decoder] {
+                spec.graph(r, size, n, 1).unwrap();
+            }
+        }
+        spec.graph(Role::Whole, size, Networks::Graphics, 1).unwrap();
+    }
+    assert!(spec.graph(Role::Front, "9_9", Networks::Plain, 1).is_err());
 }
 
 #[test]
@@ -191,31 +191,128 @@ fn a_chain_keeps_the_order_and_reports_why_it_stopped() {
     assert!(chain.finish().is_err() && chain.start(1).is_err());
 }
 
+/// An engine that gets ready must not take the computer from one that speaks: its threads are raised when somebody
+/// asks for sound, and only once.
+#[test]
+fn the_priority_is_raised_when_sound_is_wanted() {
+    static RAISED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn raise() {
+        RAISED.fetch_add(1, Relaxed);
+    }
+    let idle = || -> stage::Work<live::Job> { Box::new(|_| Ok(())) };
+    let format = Format { block: 8, look: 6, said: 1, hz: 1 };
+    let mut e = RvcLive::new(format, Meeting { wait: 0, patient: true }, raise, vec![("one", idle()), ("two", idle())], vec![], Controls::default(), Some(vec![0.1; 48_000].into())).unwrap();
+    e.warm_up().unwrap();
+    assert_eq!(RAISED.load(Relaxed), 0, "while it warms up");
+    (0..80).for_each(|_| e.process(&[0.1; HOP48], &mut [0.0; HOP48]));
+    assert_eq!(RAISED.load(Relaxed), 2, "once for each of its threads");
+}
+
+/// Whether `f` ends within `seconds`, on a thread of its own.
+fn ends_within(seconds: u64, f: impl FnOnce() + Send + 'static) -> bool {
+    let (tell, hear) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = tell.send(());
+    });
+    hear.recv_timeout(std::time::Duration::from_secs(seconds)).is_ok()
+}
+
+#[test]
+fn a_device_that_hangs_is_noticed_and_left_behind() {
+    let format = Format { block: 8, look: 6, said: 1, hz: 1 };
+    let meeting = Meeting { wait: 5, patient: false };
+    let hangs: stage::Work<live::Job> = Box::new(|_| {
+        std::thread::sleep(std::time::Duration::from_secs(600));
+        Ok(())
+    });
+    let mut e = RvcLive::new(format, meeting, || {}, vec![("hangs", hangs)], vec![], Controls::default(), None).unwrap();
+    let failed = Arc::new(AtomicBool::new(false));
+    e.device_failed = Some(failed.clone());
+    let started = std::time::Instant::now();
+    let mut y = [0.0; HOP48];
+    for _ in 0..200 {
+        y.fill(1.0);
+        e.process(&[0.1; HOP48], &mut y);
+    }
+    println!("{} misses, load {:?}, {:.1} ms for 200 calls", e.misses(), e.load(), 1000.0 * started.elapsed().as_secs_f32());
+    assert!(started.elapsed().as_secs_f32() < 0.5 && e.misses() >= 20);
+    // Nobody can keep up with less than nothing, and the caller must hear of it.
+    assert!(e.load().unwrap() >= 1.0);
+    assert!(ends_within(15, move || drop(e)), "dropping the engine waits for ever");
+    assert!(failed.load(Relaxed), "the next engine would use the same device");
+}
+
+#[test]
+fn a_pause_does_not_look_like_a_fast_computer() {
+    let slow: stage::Work<live::Job> = Box::new(|j| {
+        j.times = Times { pitch: if j.input[0] == 0.0 { 0.0 } else { 0.06 }, ..Times::default() };
+        Ok(())
+    });
+    let format = Format { block: 8, look: 6, said: 1, hz: 1 };
+    let mut e = RvcLive::new(format, Meeting { wait: 0, patient: true }, || {}, vec![("slow", slow)], vec![], Controls::default(), None).unwrap();
+    let mut feed = |x: f32| {
+        (0..800).for_each(|_| e.process(&[x; HOP48], &mut [0.0; HOP48]));
+        e.load().unwrap()
+    };
+    let (speech, pause) = (feed(0.1), feed(0.0));
+    println!("load {speech:.2} in speech, {pause:.2} after 8 s of silence");
+    assert!((speech - 0.75).abs() < 0.01 && (pause - speech).abs() < 0.01);
+}
+
+#[test]
+fn broken_sound_is_told_from_loud_sound() {
+    let mut job = live::Job::new(&Format { block: 8, look: 6, said: 1, hz: 1 });
+    let mut with = |f: &dyn Fn(usize) -> f32| {
+        job.output.iter_mut().enumerate().for_each(|(i, y)| *y = f(i));
+        job.check_sound()
+    };
+    assert!(with(&|_| 0.0).is_ok());
+    // The loudest sine there is, and one with its peaks cut off.
+    assert!(with(&|i| (i as f32 * 0.02).sin()).is_ok() && with(&|i| (1.5 * (i as f32 * 0.02).sin()).clamp(-1.0, 1.0)).is_ok());
+    assert!(with(&|i| if i == 77 { f32::NAN } else { 0.0 }).is_err());
+    // What the decoder makes of a broken number in its memory: full volume.
+    assert!(with(&|i| if i / 7 % 2 == 0 { 0.97 } else { -0.97 }).is_err());
+}
+
 // ---- with the networks ----------------------------------------------------------------------------
 
-/// `None` where the models are not installed.
-fn rvc() -> Option<&'static Rvc> {
-    static RVC: LazyLock<Option<Rvc>> = LazyLock::new(|| {
-        let places = Places::of_project().ok()?;
-        if !places.models.join(FOLDER).join("content.onnx").exists() {
-            println!("SKIPPED: no models in {}", places.models.display());
+/// `models/onnx`, where the references keep their files, or `None`.
+fn references() -> Option<Arc<Runtime>> {
+    static RUNTIME: LazyLock<Option<Arc<Runtime>>> = LazyLock::new(|| {
+        let places = Places { models: root().join("models/onnx"), ..Places::of_project().ok()? };
+        if !places.models.join("rvc/content.onnx").exists() || !places.models.join("rvc-fast/weights.bin").exists() {
             return None;
         }
-        Some(Rvc::open(Runtime::open(places, || {}).unwrap()).unwrap())
+        Some(Runtime::open(places, || {}).unwrap())
     });
-    RVC.as_ref()
+    RUNTIME.clone().or_else(skipped)
+}
+/// Every test that cannot run says so.
+fn skipped<T>() -> Option<T> {
+    println!("SKIPPED: no models");
+    None
+}
+fn approved() -> Option<Approved> {
+    Some(Approved::open(references()?, "rvc").unwrap())
+}
+/// The engine with the files that its golden vectors were made with, before `tools/ml/app/shrink.py` rounded them.
+fn exact() -> Option<Arc<Rvc>> {
+    static RVC: LazyLock<Option<Arc<Rvc>>> = LazyLock::new(|| {
+        let spec = serde_json::from_str(include_str!("golden.json")).unwrap();
+        Some(Arc::new(Rvc::with(references()?, "rvc-fast", spec, None).unwrap()))
+    });
+    RVC.clone().or_else(skipped)
 }
 
 /// Runs one network on recorded inputs and compares its outputs, each with its own limit.
-fn network(role: Role, file: &str, limits: &[f32]) {
-    let Some(rvc) = rvc() else { return };
-    let (g, spec) = (golden(file), rvc.spec.graph(role));
-    // NumPy stored the single numbers as arrays of one.
-    let size = |n: &String| if matches!(n.as_str(), "count" | "flow_head" | "advance") { vec![] } else { g.shape(n) };
+fn network(runtime: &Runtime, folder: &str, spec: &GraphSpec, name: &str, g: &Golden, limits: &[f32]) {
+    // NumPy stored some single numbers as arrays of one.
+    let size = |n: &String| if matches!(n.as_str(), "count" | "flow_head" | "advance" | "seen") { vec![] } else { g.shape(n) };
     let sizes = |names: &[String]| names.iter().map(size).collect::<Vec<_>>();
     // Sizes of the recording, not of a setting; the names of free dimensions are only for those.
     let shape = Shape { inputs: sizes(&spec.inputs), outputs: sizes(&spec.outputs), free: vec![] };
-    let mut graph = rvc.runtime.graph(FOLDER, spec, &shape).unwrap();
+    let mut graph = runtime.graph(folder, spec, &shape).unwrap();
     for (i, name) in spec.inputs.iter().enumerate() {
         match name.as_str() {
             "pitch" | "flow_head" | "advance" => graph.input_i64(i).iter_mut().zip(g.f64(name)).for_each(|(a, b)| *a = *b as i64),
@@ -225,35 +322,60 @@ fn network(role: Role, file: &str, limits: &[f32]) {
     // Twice, because a run must not depend on the one before.
     for _ in 0..2 {
         graph.run().unwrap();
-        for ((i, name), limit) in spec.outputs.iter().enumerate().zip(limits) {
-            close(&format!("{file}: {name}"), graph.output(i), &g.f32(name), *limit);
+        for ((i, end), limit) in spec.outputs.iter().enumerate().zip(limits) {
+            close(&format!("{name}: {end}"), graph.output(i), &g.f32(end), *limit);
         }
     }
 }
 
 #[test]
-fn front_network() {
-    network(Role::Front, "front", &[2e-5, 2e-1]);
+fn approved_networks() {
+    let Some(a) = approved() else { return };
+    let cases: [(OldRole, &str, &[f32]); 5] = [(OldRole::Front, "front", &[2e-5, 2e-1]), (OldRole::Content, "content", &[1e-3]), (OldRole::Pitch, "rmvpe", &[1e-4]), (OldRole::Latent, "latent", &[1e-3]), (OldRole::Decoder, "decoder", &[1e-4, 1e-3])];
+    for (role, file, limits) in cases {
+        network(&a.runtime, a.folder, a.spec.graph(role), file, &golden(file), limits);
+    }
 }
-#[test]
-fn content_network() {
-    network(Role::Content, "content", &[1e-3]);
+
+fn fast(name: &str) -> Golden {
+    golden_file(&root().join("models/onnx/rvc-fast/golden").join(name).with_extension("npz"))
 }
+
 #[test]
-fn pitch_network() {
-    network(Role::Pitch, "rmvpe", &[1e-4]);
+fn fast_networks() {
+    let Some(rvc) = exact() else { return };
+    let cases: [(Role, &str, &[f32]); 3] = [(Role::Content, "content", &[1e-3, 1e-3]), (Role::Latent, "latent", &[1e-3, 1e-3, 1e-3]), (Role::Decoder, "decoder", &[1e-4, 1e-3])];
+    for (role, file, limits) in cases {
+        let (spec, _) = rvc.spec.graph(role, "8_6", Networks::Plain, 1).unwrap();
+        network(&rvc.runtime, rvc.folder, &spec, file, &fast(file), limits);
+    }
 }
+
 #[test]
-fn latent_network() {
-    network(Role::Latent, "latent", &[1e-3]);
-}
-#[test]
-fn decoder_network() {
-    network(Role::Decoder, "decoder", &[1e-4, 1e-3]);
+fn pitch_of_the_fast_engine() {
+    let Some(rvc) = exact() else { return };
+    let g = fast("fcpe");
+    let mut dense = vec![0.0; MELS * 513];
+    for (band, (first, weights)) in Scale::Slaney.filters().into_iter().enumerate() {
+        dense[band * 513 + first..][..weights.len()].copy_from_slice(&weights);
+    }
+    close("mel filters", &dense, &g.f32("filters"), 1e-8);
+    let mut spectrum = LogMel::new(Scale::Slaney);
+    close("pink noise", &spectrum.pink, &g.f32("pink"), 1e-5);
+    let mut mel = vec![0.0; g.f64("log_mel").len()];
+    spectrum.run(&g.f32("audio"), (g.f64("level")[0] * 10f64.powf(g.f64("floor_db")[0] / 20.0)) as f32, &mut mel);
+    close("log mel", &mel, &g.f32("log_mel"), 1e-3);
+    let p = Plan { networks: Networks::Plain, size: "8_6".into(), threads: 1, wait: 0 };
+    let mut net = rvc.graph(Role::Pitch, &p).unwrap();
+    net.input(0).copy_from_slice(&g.f32("log_mel"));
+    net.run().unwrap();
+    close("salience", net.output(0), &g.f32("salience"), 1e-4);
+    let mut hz = vec![0.0; g.f64("f0").len()];
+    decode_fcpe(net.output(0), &mut hz);
+    close("pitch, Hz", &hz, &g.f32("f0"), 1e-2);
 }
 
 fn voice(vector: Vec<f32>) -> Arc<Voice> {
-    use crate::{Studio, mock::MockStudio};
     let info = MockStudio::default().voices()[0].info.clone();
     Arc::new(Voice { info, data: VoiceData { engine: ENGINE.into(), vectors: vec![vector.into()] } })
 }
@@ -273,47 +395,91 @@ fn blends_lie_between_their_parts() {
     assert!(blend(&[], info.clone()).is_err() && blend(&[(a, 1.0), (b, -1.0)], info).is_err());
 }
 
-/// The whole recorded stream: 1.2 s in 30 blocks, another voice and pitch factor from block 20.
-fn stream(pipeline: bool) {
-    let Some(rvc) = rvc() else { return };
-    let g = golden("stream");
-    let settings: Vec<usize> = g.f64("settings").iter().map(|v| *v as usize).collect();
-    let [block, look, fade, window, fresh, text, pitch_frames] = settings[..] else { panic!("{settings:?}") };
-    let s = Setting { block, look, window, fresh, text, pitch_frames, fade, glide: 0, noise: g.f64("noise_scale")[0] as f32, memory: g.f64("norm_seconds")[0], pipeline };
-    // The reference draws the latent noise of a block, row by row, then its breath noise.
+/// Recorded noise in the order an engine draws it: the latent noise of a block, row by row, then its breath noise.
+fn noise_of(g: &Golden, block: usize) -> Noise {
     let (z, w) = (g.f32("znoise"), g.f32("wnoise"));
-    let (blocks, columns) = (g.shape("output")[0], g.shape("znoise")[1]);
-    let mut noise = Vec::new();
-    for b in 0..blocks {
-        z.chunks_exact(columns).for_each(|row| noise.extend(&row[b * block..(b + 1) * block]));
-        noise.extend(&w[b * s.samples()..(b + 1) * s.samples()]);
+    let columns = g.shape("znoise")[1];
+    let mut values = Vec::new();
+    for b in 0..columns / block {
+        z.chunks_exact(columns).for_each(|row| values.extend(&row[b * block..(b + 1) * block]));
+        values.extend(&w[b * block * HOP48..(b + 1) * block * HOP48]);
     }
-    let mut engine = rvc.live_for_test(s, Threshold::Fixed(g.f64("gate_db")[0] as f32), Some(noise)).unwrap();
+    Noise::Recorded { values, at: 0 }
+}
+
+/// Runs the recorded input, with another voice and pitch factor from the recorded block on, and compares.
+fn stream(name: &str, g: &Golden, mut engine: RvcLive, limit: f32) {
     let params = |ratio: f64| Params { semitones: 12.0 * ratio.log2() as f32, expression: 0.0 };
     engine.set_voice(&voice(g.f32("g0"))).unwrap();
     engine.set_params(params(g.f64("ratio")[0]));
-    let (x, mut out) = (g.f32("input"), Vec::new());
-    for (b, x) in x.chunks_exact(engine.block()).chain(pipeline.then_some(&vec![0.0; s.samples()][..])).enumerate() {
-        if b == g.f64("switch_block")[0] as usize {
+    if g.0.contains_key("prime") {
+        engine.prime(&g.f32("prime")).unwrap();
+    }
+    let format = *engine.format();
+    // The first output belongs to the call that brings the last frame of the first block, or a few later.
+    let late = (format.block - 1 + engine.meeting().wait) * HOP48;
+    let x = [g.f32("input"), vec![0.0; late]].concat();
+    let mut out = vec![0.0; x.len()];
+    for (i, (x, y)) in x.as_chunks::<HOP48>().0.iter().zip(out.as_chunks_mut::<HOP48>().0).enumerate() {
+        if i as f64 == g.f64("switch_block")[0] * format.block as f64 {
             engine.set_voice(&voice(g.f32("g1"))).unwrap();
             engine.set_params(params(g.f64("ratio")[1]));
         }
-        let mut y = vec![0.0; x.len()];
-        engine.process(x, &mut y);
-        out.extend(y);
+        engine.process(x, y);
     }
-    let late = if pipeline { s.samples() } else { 0 };
     assert!(out[..late].iter().all(|v| *v == 0.0));
-    close(if pipeline { "stream, pipeline" } else { "stream" }, &out[late..], &g.f32("output"), 1e-3);
+    close(name, &out[late..], &g.f32("output"), limit);
+    assert_eq!(engine.misses(), 0);
+    let ms = (engine.latency() + engine.block()) / 48;
+    assert_eq!(ms, 10 * (format.block + format.look + engine.meeting().wait) + 6, "the delay it tells");
+}
+
+fn as_recorded(g: &Golden, block: usize) -> Options {
+    Options { gate: Threshold::Fixed(g.f64("gate_db")[0] as f32), noise: noise_of(g, block), patient: true, glide: Some(0) }
+}
+
+/// 1.2 s in 30 blocks.
+fn approved_stream(wait: usize) {
+    let Some(a) = approved() else { return };
+    let g = golden("stream");
+    let settings: Vec<usize> = g.f64("settings").iter().map(|v| *v as usize).collect();
+    let [block, look, fade, window, fresh, text, pitch_frames] = settings[..] else { panic!("{settings:?}") };
+    let s = Setting { block, look, window, fresh, text, pitch_frames, fade, glide: 0, noise: g.f64("noise_scale")[0] as f32, memory: g.f64("norm_seconds")[0] };
+    let engine = a.live_with(s, Meeting { wait, patient: true }, as_recorded(&g, block), Controls::default()).unwrap();
+    stream(&format!("approved, wait {wait}"), &g, engine, 1e-3);
+}
+
+fn fast_stream(name: &str, size: &str, networks: Networks, wait: usize, limit: f32) {
+    let Some(rvc) = exact() else { return };
+    let g = fast(name);
+    let block = rvc.spec.sizes[size].block;
+    let engine = rvc.live_with(&Plan { networks, size: size.into(), threads: 1, wait }, as_recorded(&g, block)).unwrap();
+    stream(&format!("{name}, {networks:?}, wait {wait}"), &g, engine, limit);
 }
 
 #[test]
-fn stream_as_recorded() {
-    stream(false);
+fn approved_stream_as_recorded() {
+    approved_stream(0);
 }
 #[test]
-fn stream_with_a_pipeline_is_the_same_one_block_later() {
-    stream(true);
+fn approved_stream_with_two_blocks_under_way() {
+    approved_stream(7);
+}
+#[test]
+fn fast_stream_as_recorded() {
+    fast_stream("stream_8_6", "8_6", Networks::Matrix, 0, 1e-3);
+}
+#[test]
+fn fast_stream_with_the_other_decoder_and_two_blocks_under_way() {
+    fast_stream("stream_8_6", "8_6", Networks::Plain, 13, 1e-3);
+}
+#[test]
+fn primed_stream_as_recorded() {
+    fast_stream("stream_primed_8_6", "8_6", Networks::Matrix, 0, 1e-3);
+}
+#[test]
+fn fastest_stream_as_recorded() {
+    fast_stream("stream_4_3", "4_3", Networks::Matrix, 3, 1e-3);
 }
 
 /// What the gate does to steady noise after some seconds of speech with pauses, in dB.
@@ -361,13 +527,13 @@ fn gate_does_not_take_soft_steady_speech_for_noise() {
 #[test]
 fn changes_glide_and_arrive() {
     let to = |x: f32| Controls { voice: [x; VOICE], melody: Melody { shift: x, range: 1.0 } };
-    let state = |g: &speak::Glide, frames| {
+    let state = |g: &Glide, frames| {
         let mut voice = [0.0; VOICE];
         g.write_voice(frames, &mut voice);
         assert_eq!(voice[0], g.melody(frames).shift);
         voice[0]
     };
-    let mut g = speak::Glide::new(6);
+    let mut g = Glide::new(6);
     // The first block of a stream has nothing to glide from.
     g.aim(&to(6.0), true);
     assert_eq!(state(&g, 0), 6.0);
@@ -380,7 +546,7 @@ fn changes_glide_and_arrive() {
     // Another change on the way starts from where it is.
     g.aim(&to(8.0), false);
     assert_eq!([0, 3, 6].map(|f| state(&g, f)), [2.0, 5.0, 8.0]);
-    let mut at_once = speak::Glide::new(0);
+    let mut at_once = Glide::new(0);
     at_once.aim(&to(3.0), false);
     assert_eq!(state(&at_once, 1), 3.0);
 }
@@ -402,16 +568,16 @@ fn melody_can_be_flat_plain_or_wide() {
 #[test]
 fn the_library_is_told_to_report_nothing() {
     // Checked by hand on macOS: without this the process opens a connection to Microsoft, with it none.
-    if rvc().is_some() {
+    if references().is_some() {
         assert_eq!(std::env::var("ORT_DISABLE_TELEMETRY").as_deref(), Ok("1"));
     }
 }
 
 #[test]
 fn broken_files_are_named() {
-    let Some(rvc) = rvc() else { return };
-    let error = |g: &crate::runtime::GraphSpec, s: &Shape| rvc.runtime.graph(FOLDER, g, s).err().expect("an error").to_string();
-    let (good, shape) = (rvc.spec.graph(Role::Front).clone(), rvc.spec.shape(Role::Front, &rvc.spec.best));
+    let Some(a) = approved() else { return };
+    let error = |g: &crate::runtime::GraphSpec, s: &Shape| a.runtime.graph(a.folder, g, s).err().expect("an error").to_string();
+    let (good, shape) = (a.spec.graph(OldRole::Front).clone(), a.spec.shape(OldRole::Front, &a.spec.best));
     let with = |f: fn(&mut crate::runtime::GraphSpec)| {
         let mut g = good.clone();
         f(&mut g);
@@ -425,11 +591,60 @@ fn broken_files_are_named() {
     assert!(error(&good, &wide).contains("`acc` has the size [1, 2, 512], the engine uses [1, 3, 512]"));
 }
 
+/// The engine as it ships.
+fn shipped() -> Option<Rvc> {
+    let places = Places::of_project().ok()?;
+    if !places.models.join("rvc/weights.bin").exists() {
+        println!("SKIPPED: no models in {}", places.models.display());
+        return None;
+    }
+    Some(Rvc::open(Runtime::open(places, || {}).unwrap()).unwrap())
+}
+
+fn near(rvc: &Rvc, networks: Networks, size: &str) {
+    let file = read(&rvc.runtime, FOLDER, &rvc.spec.check).unwrap();
+    let all = npy::unpack(&file).unwrap();
+    let plan = Plan { networks, size: size.into(), threads: 1, wait: 0 };
+    let (y, _) = tune::convert_check(rvc, &plan, &all["input"].sound().unwrap()).unwrap();
+    let near = crate::runtime::nearness(&all[size].sound().unwrap(), &y);
+    println!("{networks:?} {size}: {near:.0} dB from the stored sound, at least {} wanted", tune::limit(networks));
+    assert!(near > tune::limit(networks) + 3.0);
+}
+
+#[test]
+fn shipped_networks_make_the_stored_sound() {
+    let Some(rvc) = shipped() else { return };
+    for size in ["4_3", "4_6", "8_6", "12_6"] {
+        near(&rvc, Networks::Matrix, size);
+        near(&rvc, Networks::Eight, size);
+    }
+    near(&rvc, Networks::Plain, "8_6");
+}
+
+/// Compiles for up to a minute the first time.
+#[test]
+#[ignore = "needs a graphics processor"]
+fn graphics_processor_makes_the_stored_sound() {
+    let Some(rvc) = shipped() else { return };
+    near(&rvc, Networks::Graphics, "8_6");
+}
+
+#[test]
+fn pitch_of_a_recording() {
+    let Some(rvc) = shipped() else { return };
+    // A sawtooth-like tone of 130 Hz, and nothing.
+    let x: Vec<f32> = (0..96_000).map(|i| (1..12).map(|h| (std::f32::consts::TAU * 130.0 * (h * i) as f32 / 48_000.0 % std::f32::consts::TAU).sin() / h as f32).sum::<f32>() * 0.1).collect();
+    let hz = rvc.median_pitch(&x).unwrap().unwrap();
+    println!("130 Hz heard as {hz:.1} Hz");
+    assert!((hz - 130.0).abs() < 2.0);
+    assert_eq!(rvc.median_pitch(&[0.0; 96_000]).unwrap(), None);
+}
+
 #[test]
 fn engines_share_networks_and_do_not_disturb_each_other() {
     // Both run at the same time and must still give the recorded stream.
     std::thread::scope(|s| {
-        s.spawn(|| stream(false));
-        s.spawn(|| stream(true));
+        s.spawn(|| fast_stream("stream_8_6", "8_6", Networks::Matrix, 0, 1e-3));
+        s.spawn(|| fast_stream("stream_8_6", "8_6", Networks::Matrix, 4, 1e-3));
     });
 }

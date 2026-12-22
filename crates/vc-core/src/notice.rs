@@ -41,6 +41,8 @@ pub enum AppAction {
     Reveal(PathBuf),
     ChooseSoundFile,
     Reinstall,
+    /// End the app, whatever is on.
+    Quit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +108,8 @@ pub enum Problem {
     Unusable { name: String, why: String },
     ShortcutTaken { with: String },
     CannotDo(String),
+    /// The control thread is gone: nothing works any more until the app starts again.
+    Crashed,
 }
 
 impl Problem {
@@ -117,7 +121,7 @@ impl Problem {
             NoVirtualMic | InstallFailed(_) | NotLoaded | NeedsRestart | OtherCable { .. } | Outdated | NobodyListens { .. } | CableIsDefaultOutput(_)
             | OutputFailed(_) | HeadphonesLost(_) | HearNeedsHeadphones { .. } | HearTooLate { .. } | Howl => Part::Output,
             SettingsRepaired(_) | CannotSave { .. } | TakeUnreadable(_) | RecordingFailed(_) | FileFailed { .. } | Saved { .. } | TakeDeleted(_) | Unusable { .. }
-            | ShortcutTaken { .. } | CannotDo(_) => Part::Other,
+            | ShortcutTaken { .. } | CannotDo(_) | Crashed => Part::Other,
         }
     }
 
@@ -126,7 +130,7 @@ impl Problem {
         use Problem::*;
         match self {
             MicNotAsked | MicDenied | MicDead(_) | NoMicrophone | MicBusy(_) | NoVoice | ModelDamaged(_) | EngineCrashed | NoVirtualMic | InstallFailed(_)
-            | NotLoaded | NeedsRestart | OtherCable { .. } | CableIsDefaultOutput(_) | OutputFailed(_) | CannotSave { .. } | RecordingFailed(_) => Light::Red,
+            | NotLoaded | NeedsRestart | OtherCable { .. } | CableIsDefaultOutput(_) | OutputFailed(_) | CannotSave { .. } | RecordingFailed(_) | Crashed => Light::Red,
             Saved { .. } | TakeDeleted(_) => Light::Green,
             _ => Light::Amber,
         }
@@ -161,7 +165,7 @@ impl Problem {
             MicDead(m) => format!("We are getting silence from {m}"),
             NoMicrophone => "No microphone found".into(),
             MicBusy(m) => format!("Another program keeps {m} to itself"),
-            MicIsOurs => "That is our own virtual microphone".into(),
+            MicIsOurs => "That is the microphone for other apps".into(),
             BluetoothMic { name, .. } => format!("{name} sounds better as headphones only"),
             MicLost { name, .. } => format!("{name} was unplugged"),
             TooQuiet => "You are very quiet".into(),
@@ -175,11 +179,11 @@ impl Problem {
             EngineCrashed => "The voice stopped working".into(),
             FarPitch { semitones } => format!("This voice is {} than yours", if *semitones > 0.0 { "much higher" } else { "much deeper" }),
             NoVirtualMic => "Other apps cannot hear you yet".into(),
-            InstallFailed(_) => "The virtual microphone was not installed".into(),
-            NotLoaded => "The virtual microphone is installed but not running".into(),
-            NeedsRestart => "Restart to finish the installation".into(),
+            InstallFailed(_) => "The microphone for other apps was not added".into(),
+            NotLoaded => "The microphone for other apps is not running".into(),
+            NeedsRestart => "Restart the computer to finish".into(),
             OtherCable { name, .. } => format!("{name} can carry your voice"),
-            Outdated => "The virtual microphone needs an update".into(),
+            Outdated => "The microphone for other apps needs an update".into(),
             NobodyListens { name } => format!("No app is using {name} yet"),
             CableIsDefaultOutput(name) => format!("Everything your computer plays goes into {name}"),
             OutputFailed(_) => "Sound cannot be played".into(),
@@ -197,6 +201,7 @@ impl Problem {
             Unusable { name, .. } => format!("{name} cannot be used"),
             ShortcutTaken { with } => format!("That shortcut is taken: {with}"),
             CannotDo(what) => what.clone(),
+            Crashed => "The app has to start again".into(),
         }
     }
 
@@ -223,10 +228,10 @@ impl Problem {
             TooSlow { .. } => "Close heavy programs or use a lighter quality.".into(),
             EngineCrashed => "Others hear silence. Your real voice was not sent.".into(),
             FarPitch { .. } => "Such a big change may sound less natural.".into(),
-            NoVirtualMic => "Install the virtual microphone to use your voice in calls and games.".into(),
+            NoVirtualMic => "Add a microphone that carries your new voice into calls and games.".into(),
             InstallFailed(why) => why.clone(),
-            NotLoaded => "Restarting the system's audio brings it back. Sound pauses for a second.".into(),
-            NeedsRestart => "The virtual microphone appears after a restart.".into(),
+            NotLoaded => "Restarting the sound of your computer usually helps. Everything goes silent for a second.".into(),
+            NeedsRestart => "The microphone for other apps appears after that.".into(),
             OtherCable { .. } => "It is already installed, so you can start without our own.".into(),
             Outdated => "The installed one still works, but this version brings a newer one.".into(),
             NobodyListens { name } => format!("Choose {name} as the microphone in your call or game."),
@@ -241,9 +246,10 @@ impl Problem {
             TakeUnreadable(p) => format!("{} was left as it is.", p.display()),
             RecordingFailed(why) | FileFailed { why, .. } | Unusable { why, .. } => why.clone(),
             Saved { path, .. } => path.display().to_string(),
-            TakeDeleted(_) => "It is removed for good when the app starts next.".into(),
+            TakeDeleted(_) => String::new(),
             ShortcutTaken { .. } => "Choose another one.".into(),
             CannotDo(_) => String::new(),
+            Crashed => "Something went wrong inside it, and all sound is off. Close it and open it again.".into(),
         }
     }
 
@@ -270,8 +276,8 @@ impl Problem {
             TooSlow { lighter } => run("Use a lighter quality", Command::SetQuality(Some(lighter.unwrap_or(Quality::Fastest)))),
             EngineCrashed => run("Start again", Command::TryAgain),
             FarPitch { .. } => app("Closer voices", ShowVoices),
-            NoVirtualMic | InstallFailed(_) => app("Install", InstallVirtualMic),
-            NotLoaded => app("Restart audio", RestartAudio),
+            NoVirtualMic | InstallFailed(_) => app("Add microphone", InstallVirtualMic),
+            NotLoaded => app("Restart sound", RestartAudio),
             NeedsRestart => app("Restart", RestartComputer),
             OtherCable { uid, .. } => run("Use it", Command::UseCable(Some(uid.clone()))),
             Outdated => app("Update", InstallVirtualMic),
@@ -291,11 +297,12 @@ impl Problem {
             Unusable { .. } => app("Choose another file", ChooseSoundFile),
             ShortcutTaken { .. } => app("Shortcuts", ShowHotkeys),
             CannotDo(_) => ("OK", Fix::Close),
+            Crashed => app("Close the app", Quit),
         }
     }
 }
 
-/// The list in [`crate::State::notices`], kept short: one notice of each kind.
+/// The list in [`crate::State::notices`], kept short: one notice of each kind, except for deleted takes.
 #[derive(Default)]
 pub(crate) struct Notices {
     entries: Vec<(Notice, f64)>,
@@ -311,7 +318,8 @@ impl Notices {
         if self.dismissed.contains(&problem) {
             return;
         }
-        let same = |p: &Problem| std::mem::discriminant(p) == std::mem::discriminant(&problem);
+        // One of each kind, but every deleted take can be brought back.
+        let same = |p: &Problem| std::mem::discriminant(p) == std::mem::discriminant(&problem) && (*p == problem || !matches!(p, Problem::TakeDeleted(_)));
         match self.entries.iter_mut().find(|(n, _)| same(&n.problem)) {
             Some((n, end)) if n.problem == problem => *end = until,
             Some(entry) => {

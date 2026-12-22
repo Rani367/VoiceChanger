@@ -5,7 +5,7 @@ use std::{borrow::Cow, path::PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// Filled with the accent. One per screen.
+    /// Filled with the accent, flat: no gradient, bevel or glow. One per screen.
     Primary,
     Soft,
     /// No background until the pointer is over it.
@@ -21,6 +21,7 @@ pub struct Button {
     height: f32,
     key: Option<u64>,
     wide: bool,
+    flush: [bool; 2],
 }
 
 impl Button {
@@ -35,6 +36,7 @@ impl Button {
             height: 38.0,
             key: None,
             wide: false,
+            flush: [false; 2],
         }
     }
     pub fn icon(mut self, icon: Icon) -> Self {
@@ -70,6 +72,16 @@ impl Button {
         self.wide = true;
         self
     }
+    /// For a button without a box at the left end of a column: its words line up with the edge, not its box.
+    pub fn flush_start(mut self) -> Self {
+        self.flush[0] = true;
+        self
+    }
+    /// The same at the right end.
+    pub fn flush_end(mut self) -> Self {
+        self.flush[1] = true;
+        self
+    }
 
     pub fn show(self, ui: &mut Ui) -> Response {
         let key = self.key.map_or_else(|| Id::ROOT.with(&*self.label).0 as usize, |k| k as usize);
@@ -82,7 +94,8 @@ impl Button {
         let t = ui.theme;
         let paper = Color::lch(0.95, 0.018, t.hue);
         let (bg, ink) = match self.kind {
-            Kind::Primary => (t.accent.lerp(WHITE, 0.22 * hover), t.on_accent),
+            // Out of use it is a quiet button that can still be read.
+            Kind::Primary => (t.accent.lerp(WHITE, 0.25 * hover).lerp(t.surface, dim), t.on_accent.lerp(t.soft, dim)),
             Kind::Soft => (ui.lift(hover).lerp(paper, on), t.text.lerp(t.on_accent, on)),
             Kind::Plain => {
                 (WHITE.alpha(0.09 * hover).lerp(paper, on), t.soft.lerp(t.text, hover).lerp(t.on_accent, on))
@@ -90,21 +103,16 @@ impl Button {
         };
         let radius = self.height * 0.5;
         let mut el = El::row().key(key).h(self.height).centered().gap(8.0).radius(radius).bg(bg);
-        el = el.pads([0.0, 17.0, 0.0, if self.icon.is_some() { 14.0 } else { 17.0 }]);
-        el = match self.kind {
-            Kind::Primary => el
-                .bg(Fill::vertical(bg.lerp(WHITE, 0.16), bg))
-                .edge(WHITE.alpha(0.55), WHITE.alpha(0.0))
-                .shadow(Shadow::new(t.accent.alpha(0.20 + 0.16 * hover - 0.10 * press), 13.0 + 5.0 * hover, 4.0)),
-            Kind::Soft => el.edge(WHITE.alpha(0.12 + 0.06 * hover), WHITE.alpha(0.03)),
-            Kind::Plain => el,
-        };
+        let before = if self.icon.is_some() { 14.0 } else { 17.0 };
+        el = el.pads([0.0, 17.0, 0.0, before]);
+        let [start, end] = self.flush;
+        el = el.margins([0.0, if end { -17.0 } else { 0.0 }, 0.0, if start { -before } else { 0.0 }]);
         if self.wide {
             el = el.w_full()
         }
         let el = el
             .scale(1.0 - 0.045 * press)
-            .opacity(1.0 - 0.55 * dim)
+            .opacity(1.0 - if self.kind == Kind::Primary { 0.15 } else { 0.45 } * dim)
             .sense(Sense::CLICK)
             .focusable(Takes::Activate)
             .disabled(self.disabled)
@@ -127,12 +135,13 @@ pub struct IconButton {
     size: f32,
     selected: bool,
     plain: bool,
+    key: &'static str,
 }
 
 impl IconButton {
     /// The label is for the tooltip and for screen readers.
     pub fn new(icon: Icon, label: &'static str) -> Self {
-        Self { icon, label, size: 34.0, selected: false, plain: false }
+        Self { icon, label, size: 34.0, selected: false, plain: false, key: label }
     }
     pub fn size(mut self, s: f32) -> Self {
         self.size = s;
@@ -146,8 +155,13 @@ impl IconButton {
         self.plain = true;
         self
     }
+    /// Needed when the label changes while the button stays the same button.
+    pub fn key(mut self, key: &'static str) -> Self {
+        self.key = key;
+        self
+    }
     pub fn show(self, ui: &mut Ui) -> Response {
-        let id = ui.id(self.label);
+        let id = ui.id(self.key);
         let r = ui.response(id);
         let hover = ui.ease(id.with("hover"), r.hovered, QUICK);
         let press = ui.spring(id.with("press"), (r.pressed && r.hovered) as u8 as f32, Motion::new(0.22, 0.55));
@@ -158,7 +172,7 @@ impl IconButton {
         let ink = t.soft.lerp(t.text, hover.max(0.4)).lerp(t.on_accent, on);
         let (size, icon) = (self.size, self.icon);
         let el = El::canvas(size, size, move |p, r| p.icon(icon, r.center(), size * 0.47, 2.0, ink));
-        let el = el.key(self.label).bg(bg).radius(size * 0.5).scale(1.0 - 0.1 * press);
+        let el = el.key(self.key).bg(bg).radius(size * 0.5).scale(1.0 - 0.1 * press);
         let el = el.sense(Sense::CLICK).focusable(Takes::Activate).cursor(Cursor::Pointer).ring(3.0);
         ui.add(el.access(Role::Button, self.label));
         ui.tooltip(&r, self.label);
@@ -169,15 +183,15 @@ impl IconButton {
 /// An on/off switch, with an optional label and explanation that also flip it.
 pub struct Toggle {
     label: &'static str,
-    help: &'static str,
+    help: Cow<'static, str>,
 }
 
 impl Toggle {
     pub fn new(label: &'static str) -> Self {
-        Self { label, help: "" }
+        Self { label, help: "".into() }
     }
-    pub fn help(mut self, help: &'static str) -> Self {
-        self.help = help;
+    pub fn help(mut self, help: impl Into<Cow<'static, str>>) -> Self {
+        self.help = help.into();
         self
     }
     /// Returns true when it was flipped.
@@ -317,7 +331,7 @@ impl Progress {
                 }
             };
             let c = t.accent;
-            p.quad(Quad::new(bar, Fill::Linear(vec2(0.0, 0.0), vec2(1.0, 0.0), c.fade(0.65), c)).radius(3.0));
+            p.quad(Quad::new(bar, c).radius(3.0));
         }));
     }
     /// A small ring, for inside buttons and cards.

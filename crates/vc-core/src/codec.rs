@@ -51,7 +51,7 @@ impl fmt::Display for FileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing => write!(f, "The file is no longer there."),
-            Self::Unreadable(why) => write!(f, "This file cannot be read as audio ({why})."),
+            Self::Unreadable(why) => write!(f, "This cannot be read as sound: {why}."),
             Self::Empty => write!(f, "The file contains no sound."),
             Self::Full => write!(f, "The disk is full."),
             Self::Io(why) => write!(f, "The file system reported: {why}."),
@@ -89,7 +89,7 @@ pub fn read(path: &Path, mut progress: impl FnMut(f32) -> bool) -> Result<Audio,
     let unreadable = |e: Error| match e {
         Error::IoError(e) if e.kind() != io::ErrorKind::UnexpectedEof => FileError::from(e),
         // The decoder's own words mean nothing to people.
-        _ => FileError::Unreadable("it is another kind of file, or damaged".into()),
+        _ => FileError::Unreadable("another kind of file, or damaged".into()),
     };
     let mut hint = Hint::new();
     if let Some(e) = path.extension().and_then(|e| e.to_str()) {

@@ -106,3 +106,42 @@ fn shapes() {
 fn shaders_are_valid() {
     assert_eq!(shader_sources(&[]).len(), 2);
 }
+
+/// Bodies that come close grow a neck; apart they are the same pictures as alone.
+#[test]
+fn bodies_flow_into_each_other() {
+    use vc_ui::voice::{Blob, Pose, Traits, VoiceArt, look};
+    let mut gpu = Gpu::headless().expect("a GPU");
+    let art = VoiceArt::new(&mut gpu);
+    let mut r = Renderer::new(gpu);
+    let (mut scene, mut text) = (Scene::default(), TextSystem::new(false));
+    let blob = |hz: f32, x: f32| Blob {
+        look: look(&Traits { hz, breath: 0.0, grit: 0.0, bright: 0.6 }, 3, 0.0),
+        pose: Pose { presence: 1.0, ..Default::default() },
+        center: vec2(x, 100.0),
+        radius: 40.0,
+    };
+    let mut draw = |name: &str, gap: f32, pull: f32| {
+        scene.begin(400, 200, 1.0);
+        let (a, b) = (blob(90.0, 200.0 - 40.0 - gap * 0.5), blob(240.0, 200.0 + 40.0 + gap * 0.5));
+        art.paint_flow(&mut Painter::new(&mut scene, &mut text), &[a, b], pull);
+        let image = r.capture(&mut scene, &mut text, 0.0).unwrap();
+        image.save(out(name)).unwrap();
+        image
+    };
+    let light = |i: &image::RgbaImage, x: u32| i.get_pixel(x, 100).0[..3].iter().map(|v| *v as u32).sum::<u32>();
+    let apart = draw("flow-apart.png", 90.0, 24.0);
+    let near = draw("flow-near.png", 8.0, 30.0);
+    assert!(light(&apart, 200) < 12 && light(&near, 200) > 90, "{} {}", light(&apart, 200), light(&near, 200));
+    // Red on the one side, blue on the other, and something of both in between.
+    let [left, middle, right] = [150, 200, 250].map(|x| near.get_pixel(x, 100).0);
+    assert!(left[0] > left[2] && right[2] > right[0], "{left:?} {middle:?} {right:?}");
+    // With one far away the other is as if alone.
+    let alone = draw("flow-alone.png", 200.0, 24.0);
+    let worst = (60..140).flat_map(|y| (0..40).map(move |dx| (dx, y))).map(|(dx, y)| {
+        let (a, b) = (apart.get_pixel(115 + dx, y).0, alone.get_pixel(60 + dx, y).0);
+        a.iter().zip(b).map(|(p, q)| p.abs_diff(q)).max().unwrap_or(0)
+    });
+    let worst = worst.max().unwrap_or(0);
+    assert!(worst <= 8, "a body looks the same wherever it is, but {worst}");
+}

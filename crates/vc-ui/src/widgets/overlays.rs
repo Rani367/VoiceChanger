@@ -64,6 +64,20 @@ impl Sheet {
     }
     pub fn show(self, ui: &mut Ui, open: &mut bool, f: impl FnOnce(&mut Ui, &mut bool)) {
         let id = Id::new("sheet").with(self.title);
+        // The keys belong to the sheet as long as it is open. Then they go back to where they were.
+        struct Before(bool, Option<Id>);
+        let (was, before) = ui.state(id.with("focus"), || Before(false, None), |ui, b| {
+            let was = std::mem::replace(&mut b.0, *open);
+            if *open && !was {
+                b.1 = ui.focused()
+            }
+            (was, b.1)
+        });
+        if *open && !was {
+            ui.set_focus(None)
+        } else if was && !*open {
+            ui.set_focus(before)
+        }
         if *open && ui.shortcut(|k| k.is(K::Escape)) {
             *open = false
         }
@@ -82,7 +96,7 @@ impl Sheet {
                 let el = el.shadow(Shadow::new(BLACK.alpha(0.5), 34.0, 22.0)).sense(Sense::CLICK);
                 let el = el.layer(o, 6.0 * (1.0 - o)).scale(0.93 + 0.07 * k).shift(0.0, 26.0 * (1.0 - k));
                 let mut close = false;
-                ui.with(el.access(Role::Dialog, self.title), |ui| {
+                ui.with(el.access(Role::Dialog, self.title).access_with(|n| n.set_modal()), |ui| {
                     ui.add(El::text(self.title, type_::TITLE));
                     f(ui, &mut close)
                 });

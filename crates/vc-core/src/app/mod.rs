@@ -104,6 +104,7 @@ impl App {
         st.characters = chain::characters().into();
         st.board.volumes = s.volumes;
         st.export = s.export;
+        st.size = s.size;
         st.hotkeys = Arc::new(s.hotkeys);
         (st.devices.microphone, st.devices.headphones) = (s.microphone, s.headphones);
         self.load_library();
@@ -128,7 +129,7 @@ impl App {
             tunings: self.tunings.clone(), favourites: st.library.favourites.to_vec(), recents: st.library.recents.to_vec(), presets: st.presets.to_vec(),
             quality: (!st.quality.automatic).then_some(st.quality.now), loads: st.quality.loads, cleanup: st.cleanup, gains: self.live.gains.clone(),
             microphone: st.devices.microphone.clone(), headphones: st.devices.headphones.clone(), cable: self.devices.cable.clone(),
-            private: self.devices.private.clone(), pads: st.board.pads.to_vec(), volumes: st.board.volumes, hotkeys: (*st.hotkeys).clone(), export: st.export.clone(),
+            private: self.devices.private.clone(), pads: st.board.pads.to_vec(), volumes: st.board.volumes, hotkeys: (*st.hotkeys).clone(), export: st.export.clone(), size: st.size,
         }
     }
 
@@ -212,6 +213,7 @@ impl App {
             RetryFile(id) => self.retry_file(id),
             ForgetFile(id) => self.forget_file(id),
             SetExport(e) => self.state.export = e,
+            SetSize(x) => self.state.size = x,
 
             AddPad(p) => self.add_pad(p),
             PlayPad(id) => self.play_pad(id),

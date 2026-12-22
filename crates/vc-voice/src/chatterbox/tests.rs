@@ -126,6 +126,16 @@ fn silence_gate_matches_the_reference() {
 }
 
 #[test]
+fn rumble_does_not_count_as_speech() {
+    let level = |hz: f64| {
+        let x: Vec<f32> = (0..16000).map(|i| (2.0 * std::f64::consts::PI * hz * i as f64 / 16000.0).sin() as f32).collect();
+        decibels(&without_rumble(&x)[4000..]) + 3.01
+    };
+    println!("50 Hz {:.1} dB, 150 Hz {:.1} dB, 400 Hz {:.1} dB", level(50.0), level(150.0), level(400.0));
+    assert!((level(50.0) + 19.1).abs() < 0.3 && (level(150.0) + 3.0).abs() < 0.1 && level(400.0).abs() < 0.2);
+}
+
+#[test]
 fn noise_is_normal_and_belongs_to_its_frame() {
     let x: Vec<f64> = (0..4000).flat_map(noise).map(f64::from).collect();
     let n = x.len() as f64;
@@ -206,16 +216,23 @@ static TURN: Mutex<()> = Mutex::new(());
 static FILES: LazyLock<Option<Arc<Files>>> = LazyLock::new(|| {
     let places = Places::of_project().ok()?;
     if !places.models.join(FOLDER).join("weights.bin").exists() {
-        println!("SKIPPED: no models in {}", places.models.join(FOLDER).display());
         return None;
     }
     Some(Arc::new(Files::open(Runtime::open(places, || {}).unwrap()).unwrap()))
 });
 
+/// Every test that cannot run says so.
+fn the_files() -> Option<&'static Arc<Files>> {
+    if FILES.is_none() {
+        println!("SKIPPED: no models");
+    }
+    FILES.as_ref()
+}
+
 #[test]
 fn built_in_data_is_complete() {
     let spec = Spec::built_in();
-    for r in [Role::Tokenizer, Role::Timbre, Role::Encoder, Role::Prompt, Role::Flow, Role::Vocoder] {
+    for r in [Role::Tokenizer, Role::Timbre, Role::Encoder, Role::Prompt, Role::Flow, Role::Vocoder, Role::Speech, Role::SecondEar, Role::Fit] {
         let (g, s) = (spec.graph(r), shape(r));
         assert_eq!((g.inputs.len(), g.outputs.len().min(s.outputs.len()), g.free.len()), (s.inputs.len(), s.outputs.len(), s.free.len()), "{r:?}");
         assert!(g.model.bytes > 0 && g.model.sha256.len() == 64);
@@ -228,7 +245,7 @@ fn built_in_data_is_complete() {
 #[test]
 fn networks_match_the_reference() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(files) = FILES.as_ref() else { return };
+    let Some(files) = the_files() else { return };
     // The weights are stored in 8 or 16 bits, so the results differ a little.
     for (role, name, limit) in [
         (Role::Timbre, "speaker", 0.005),
@@ -265,9 +282,18 @@ fn networks_match_the_reference() {
 }
 
 #[test]
+fn every_library_voice_can_speak_in_files() {
+    let Some(files) = the_files() else { return };
+    let entries = &crate::library::Library::built_in().entries;
+    let missing: Vec<_> = entries.iter().filter(|e| files.library().voice(&e.parts).is_none()).map(|e| &e.info.name).collect();
+    println!("{} voices, {} clips", entries.len(), files.library().speakers().count());
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
+#[test]
 fn a_clip_becomes_the_reference_voice() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(files) = FILES.as_ref() else { return };
+    let Some(files) = the_files() else { return };
     let g = golden("voice_p276");
     let v = files.ear().unwrap().voice(&f32s(&g["in_wav24"]), 24000).unwrap();
     let same = v.tokens.iter().zip(&g["tokens"].1).filter(|(a, b)| **a as f64 == **b).count();
@@ -304,7 +330,7 @@ fn correlation(a: &[f32], b: &[f32]) -> f32 {
 #[test]
 fn files_keep_length_start_and_silence() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(files) = FILES.as_ref() else { return };
+    let Some(files) = the_files() else { return };
     let voice = as_voice(files.library().get("p311").unwrap());
     let mut engine = files.engine().unwrap();
     let mut convert = |x: &[f32], rate: u32| engine.convert(x, rate, &voice, Params::default(), &mut |_| ControlFlow::Continue(())).unwrap();
@@ -331,7 +357,7 @@ fn files_keep_length_start_and_silence() {
 
     let quiet = convert(&vec![0.0; 48_000], 48_000);
     assert!(quiet.audio.len() == 48_000 && decibels(&quiet.audio) < -100.0);
-    assert!(convert(&[], 48_000).audio.is_empty());
+    assert!(convert(&[], 48_000).audio.is_empty() && resample(&[0.5; 9], 0, 48_000, SHARP).is_empty());
     assert_eq!(convert(&[0.1; 7], 48_000).audio.len(), 7);
 
     // A pause with room noise stays quiet, and one broken sample breaks nothing.
@@ -347,7 +373,7 @@ fn files_keep_length_start_and_silence() {
 #[test]
 fn jobs_report_progress_and_stop() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(files) = FILES.as_ref() else { return };
+    let Some(files) = the_files() else { return };
     let voice = as_voice(files.library().get("p276").unwrap());
     let mut engine = files.engine().unwrap();
     let speech = f32s(&golden("voice_p276")["in_wav24"])[..96_000].to_vec();

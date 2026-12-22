@@ -28,6 +28,8 @@ const PICTURE: Format = Format::Rgba8Unorm;
 /// Pictures of cached shaders: stretched ones would show the steps of eight bits.
 const FINE: Format = Format::Rgba16Float;
 const SLOT: u64 = 256;
+/// The same for the numbers of a custom shader, which are a multiple of that.
+const PARAM_SLOT: u64 = size_of::<Params>() as u64;
 
 /// How a shader will be drawn, so that its pipeline is ready in time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,7 +208,7 @@ impl Gpu {
             ],
         );
         let image_layout = layout("image", &[texture(0)]);
-        let params_layout = layout("params", &[buffer(0, Stage::FRAGMENT, uniform, true, SLOT)]);
+        let params_layout = layout("params", &[buffer(0, Stage::FRAGMENT, uniform, true, PARAM_SLOT)]);
         let post_layout =
             layout("post", &[buffer(0, both, uniform, true, size_of::<Post>() as u64), texture(1), sampler(2)]);
         let pipes = |label, groups: &[Option<&wgpu::BindGroupLayout>]| {
@@ -543,7 +545,7 @@ impl Renderer {
     pub fn new(mut gpu: Gpu) -> Self {
         use wgpu::BufferUsages as B;
         let d = gpu.device.clone();
-        let params = make_buffer(&d, "params", SLOT * 64, B::UNIFORM);
+        let params = make_buffer(&d, "params", PARAM_SLOT * 16, B::UNIFORM);
         let params_bind = params_bind(&gpu, &params);
         const FRAMES: u32 = 5;
         let stamp = |i| Stamp {
@@ -915,7 +917,7 @@ impl Renderer {
                 let mut p = begin(&mut enc, &k.target.view, true, false);
                 p.set_pipeline(&self.gpu.shaders[id.0 as usize].0);
                 p.set_bind_group(0, base, &[*slot]);
-                p.set_bind_group(1, &self.params_bind, &[params * SLOT as u32]);
+                p.set_bind_group(1, &self.params_bind, &[params * PARAM_SLOT as u32]);
                 p.draw(0..4, *fill..*fill + 1);
                 continue;
             }
@@ -956,7 +958,7 @@ impl Renderer {
                     Op::Shader { id, inst, params } => {
                         bound = None;
                         p.set_pipeline(&self.gpu.shaders[id.0 as usize].0);
-                        p.set_bind_group(1, &self.params_bind, &[params * SLOT as u32]);
+                        p.set_bind_group(1, &self.params_bind, &[params * PARAM_SLOT as u32]);
                         p.draw(0..4, inst..inst + 1);
                     }
                     _ => {}
@@ -1178,7 +1180,7 @@ impl Renderer {
 }
 
 fn params_bind(gpu: &Gpu, buffer: &wgpu::Buffer) -> wgpu::BindGroup {
-    let size = std::num::NonZeroU64::new(SLOT);
+    let size = std::num::NonZeroU64::new(PARAM_SLOT);
     gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("params"),
         layout: &gpu.params_layout,

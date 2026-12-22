@@ -13,6 +13,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     thread::JoinHandle,
@@ -47,6 +48,7 @@ pub struct Core {
     tx: Sender<Msg>,
     published: Published,
     meters: Arc<Meters>,
+    sent: AtomicU64,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -108,13 +110,19 @@ impl Core {
     fn prepare(cfg: Config, jobs: Launch) -> (Self, Stepper) {
         let (tx, rx) = channel();
         let (published, meters) = (Published::default(), Arc::new(Meters::default()));
-        let core = Self { tx: tx.clone(), published: published.clone(), meters: meters.clone(), thread: None };
+        let core = Self { tx: tx.clone(), published: published.clone(), meters: meters.clone(), sent: AtomicU64::new(0), thread: None };
         (core, Stepper { start: Box::new(move || App::new(cfg, tx, published, meters, jobs)), rx })
     }
 
     pub fn send(&self, c: Command) {
+        self.sent.fetch_add(1, Relaxed);
         // Fails only while quitting.
         let _ = self.tx.send(Msg::Command(c));
+    }
+
+    /// Commands so far. An interface that is left alone must not send any.
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Relaxed)
     }
 
     /// The newest snapshot. Cheap enough for every frame.
@@ -133,8 +141,7 @@ impl State {
         let mut s = Self { revision: self.revision + 1, live: Default::default(), strip: Default::default(), reading: None, recording: None, checking: false, cloning: None, ..self.clone() };
         s.player.playing = false;
         s.devices.microphone_now = None;
-        let problem = Problem::CannotDo("Something went wrong inside the app. Please start it again.".into());
-        s.notices = vec![Notice { id: u64::MAX, problem }].into();
+        s.notices = vec![Notice { id: u64::MAX, problem: Problem::Crashed }].into();
         s
     }
 }

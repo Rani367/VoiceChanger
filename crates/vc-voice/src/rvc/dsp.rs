@@ -1,4 +1,4 @@
-//! Every step around the networks, the same as `tools/ml/rvc/dsp.py`. Nothing here allocates after `new`.
+//! Every step around the networks, the same as `tools/ml/rvc/dsp.py` and `tools/ml/fast/fcpe.py`. Nothing here allocates after `new`.
 
 use super::spec::{BINS, HOP16, HOP48, MELS};
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
@@ -33,6 +33,7 @@ pub fn fir() -> [f32; TAPS] {
 }
 
 /// Takes three samples for every one it gives. Delay: [`DECIMATOR_DELAY`].
+#[derive(Clone)]
 pub struct Decimator {
     taps: [f32; TAPS],
     /// The last 96 samples and room for one block.
@@ -54,43 +55,73 @@ impl Decimator {
     pub fn reset(&mut self) {
         self.recent.fill(0.0);
     }
+    /// Without allocating.
+    pub fn copy_from(&mut self, other: &Self) {
+        self.recent.copy_from_slice(&other.recent);
+    }
 }
 
 // ---- pitch ----------------------------------------------------------------------------------------
 
 const FFT: usize = 1024;
 
-fn mel_of(hz: f64) -> f64 {
-    2595.0 * (1.0 + hz / 700.0).log10()
-}
-fn hz_of(mel: f64) -> f64 {
-    700.0 * (10f64.powf(mel / 2595.0) - 1.0)
-}
-
-/// Triangles of unit area between 30 and 8000 Hz, evenly spaced on the HTK mel scale: first bin and weights.
-pub fn mel_filters() -> Vec<(usize, Vec<f32>)> {
-    let (lo, hi) = (mel_of(30.0), mel_of(8000.0));
-    let edge = |i: usize| hz_of(lo + (hi - lo) * i as f64 / (MELS + 1) as f64);
-    (0..MELS)
-        .map(|i| {
-            let (a, b, c) = (edge(i), edge(i + 1), edge(i + 2));
-            let weight = |k: usize| {
-                let f = k as f64 * 16000.0 / FFT as f64;
-                ((f - a) / (b - a)).min((c - f) / (c - b)).max(0.0) * 2.0 / (c - a)
-            };
-            let inside = |k: &usize| weight(*k) > 0.0;
-            let first = (0..=FFT / 2).find(inside).unwrap_or(0);
-            let last = (0..=FFT / 2).rev().find(inside).unwrap_or(0);
-            (first, (first..=last).map(|k| weight(k) as f32).collect())
-        })
-        .collect()
+/// How a mel spectrum spreads its 128 bands: each pitch network was trained with its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scale {
+    /// RMVPE: 30 to 8000 Hz.
+    Htk,
+    /// FCPE: 0 to 8000 Hz, even below 1000 Hz.
+    Slaney,
 }
 
-/// Logarithmic mel spectrum, the input of the pitch network.
+/// In steps of the Slaney scale: 200/3 Hz each below 1000 Hz, 27 per factor of 6.4 above.
+const SLANEY_KNEE: f64 = 15.0;
+
+impl Scale {
+    fn mel_of(self, hz: f64) -> f64 {
+        match self {
+            Self::Htk => 2595.0 * (1.0 + hz / 700.0).log10(),
+            Self::Slaney if hz < 1000.0 => hz * 3.0 / 200.0,
+            Self::Slaney => SLANEY_KNEE + (hz / 1000.0).ln() * 27.0 / 6.4f64.ln(),
+        }
+    }
+    fn hz_of(self, mel: f64) -> f64 {
+        match self {
+            Self::Htk => 700.0 * (10f64.powf(mel / 2595.0) - 1.0),
+            Self::Slaney if mel < SLANEY_KNEE => mel * 200.0 / 3.0,
+            Self::Slaney => 1000.0 * ((mel - SLANEY_KNEE) * 6.4f64.ln() / 27.0).exp(),
+        }
+    }
+
+    /// Triangles of unit area, evenly spaced on the scale: first bin and weights of each band.
+    pub fn filters(self) -> Vec<(usize, Vec<f32>)> {
+        let lowest = if self == Self::Htk { 30.0 } else { 0.0 };
+        let (lo, hi) = (self.mel_of(lowest), self.mel_of(8000.0));
+        let edge = |i: usize| self.hz_of(lo + (hi - lo) * i as f64 / (MELS + 1) as f64);
+        (0..MELS)
+            .map(|i| {
+                let (a, b, c) = (edge(i), edge(i + 1), edge(i + 2));
+                let weight = |k: usize| {
+                    let f = k as f64 * 16000.0 / FFT as f64;
+                    ((f - a) / (b - a)).min((c - f) / (c - b)).max(0.0) * 2.0 / (c - a)
+                };
+                let inside = |k: &usize| weight(*k) > 0.0;
+                let first = (0..=FFT / 2).find(inside).unwrap_or(0);
+                let last = (0..=FFT / 2).rev().find(inside).unwrap_or(0);
+                (first, (first..=last).map(|k| weight(k) as f32).collect())
+            })
+            .collect()
+    }
+}
+
+/// Logarithmic mel spectrum, the input of a pitch network.
 pub struct LogMel {
+    scale: Scale,
     fft: Arc<dyn RealToComplex<f32>>,
     window: Vec<f32>,
     filters: Vec<(usize, Vec<f32>)>,
+    /// What pink noise with an rms of 1 adds to every band, on average.
+    pub pink: Vec<f32>,
     frame: Vec<f32>,
     spectrum: Vec<Complex<f32>>,
     scratch: Vec<Complex<f32>>,
@@ -98,11 +129,16 @@ pub struct LogMel {
 }
 
 impl LogMel {
-    pub fn new() -> Self {
+    pub fn new(scale: Scale) -> Self {
         let fft = RealFftPlanner::new().plan_fft_forward(FFT);
+        let window: Vec<f32> = (0..FFT).map(|i| (0.5 - 0.5 * (2.0 * PI * i as f64 / FFT as f64).cos()) as f32).collect();
+        let filters = scale.filters();
+        let shape: Vec<f64> = (0..=FFT / 2).map(|k| (k as f64 * 16000.0 / FFT as f64).max(30.0).sqrt().recip()).collect();
+        let energy: f64 = window.iter().map(|w| f64::from(*w).powi(2)).sum();
+        let gain = (energy * FFT as f64 / (2.0 * shape.iter().map(|p| p * p).sum::<f64>())).sqrt();
+        let pink = filters.iter().map(|(first, w)| (w.iter().zip(&shape[*first..]).map(|(w, p)| f64::from(*w) * p).sum::<f64>() * gain) as f32).collect();
         Self {
-            window: (0..FFT).map(|i| (0.5 - 0.5 * (2.0 * PI * i as f64 / FFT as f64).cos()) as f32).collect(),
-            filters: mel_filters(),
+            scale, window, filters, pink,
             frame: fft.make_input_vec(),
             spectrum: fft.make_output_vec(),
             scratch: fft.make_scratch_vec(),
@@ -116,33 +152,54 @@ impl LogMel {
         HOP16 * (frames - 1) + FFT
     }
 
-    /// Frame `k` covers the 1024 samples from `160 k`. Writes `mel` as [band, frame].
-    pub fn run(&mut self, audio: &[f32], mel: &mut [f32]) {
+    /// Frame `k` covers the 1024 samples from `160 k`. `floor` is the rms of pink noise that is added in effect.
+    /// Writes `mel` as its network wants it: [band, frame] for `Htk`, [frame, band] for `Slaney`.
+    pub fn run(&mut self, audio: &[f32], floor: f32, mel: &mut [f32]) {
         let frames = mel.len() / MELS;
+        let tiny = if self.scale == Scale::Htk { 0.0 } else { 1e-9 };
         for (k, x) in audio.windows(FFT).step_by(HOP16).take(frames).enumerate() {
             self.frame.iter_mut().zip(x).zip(&self.window).for_each(|((y, x), w)| *y = x * w);
             self.fft.process_with_scratch(&mut self.frame, &mut self.spectrum, &mut self.scratch).expect("buffers made for this transform");
-            self.magnitude.iter_mut().zip(&self.spectrum).for_each(|(m, c)| *m = c.norm());
-            for (band, (first, weights)) in self.filters.iter().enumerate() {
+            self.magnitude.iter_mut().zip(&self.spectrum).for_each(|(m, c)| *m = (c.norm_sqr() + tiny).sqrt());
+            for (band, ((first, weights), pink)) in self.filters.iter().zip(&self.pink).enumerate() {
                 let sum: f32 = weights.iter().zip(&self.magnitude[*first..]).map(|(w, m)| w * m).sum();
-                mel[band * frames + k] = sum.max(1e-5).ln();
+                let sum = if floor > 0.0 { (sum * sum + (floor * pink).powi(2)).sqrt() } else { sum };
+                mel[if self.scale == Scale::Htk { band * frames + k } else { k * MELS + band }] = sum.max(1e-5).ln();
             }
         }
     }
 }
 
-/// Frequencies from the pitch network's answer [frame, class]: the mean of the nine classes around the
-/// strongest one, or 0 where nothing is voiced.
-pub fn decode_pitch(salience: &[f32], hz: &mut [f32]) {
-    const VOICED: f32 = 0.03;
+/// Class with the highest value, and that value.
+fn peak(row: &[f32]) -> (usize, f32) {
+    row.iter().enumerate().fold((0, f32::MIN), |best, (i, v)| if *v > best.1 { (i, *v) } else { best })
+}
+
+/// Frequency from classes with their weights and their pitch in cents above 10 Hz.
+fn mean_pitch(classes: impl Iterator<Item = (f32, f64)>) -> f32 {
+    let (sum, weights) = classes.fold((0.0, 0.0), |(s, n), (w, cents)| (s + f64::from(w) * cents, n + f64::from(w)));
+    (10.0 * 2f64.powf(sum / weights / 1200.0)) as f32
+}
+
+/// Frequencies from RMVPE's answer [frame, class]: the mean of the nine classes around the strongest one, or 0
+/// where nothing is voiced.
+pub fn decode_rmvpe(salience: &[f32], hz: &mut [f32]) {
     for (row, hz) in salience.as_chunks::<BINS>().0.iter().zip(hz) {
-        let (peak, top) = row.iter().enumerate().fold((0, f32::MIN), |best, (i, v)| if *v > best.1 { (i, *v) } else { best });
-        let (mut sum, mut weights) = (0.0, 0.0);
-        for (i, w) in row.iter().enumerate().take(peak + 5).skip(peak.saturating_sub(4)) {
-            sum += f64::from(*w) * (20.0 * i as f64 + 1_997.379_408_437_619);
-            weights += f64::from(*w);
-        }
-        *hz = if top > VOICED { (10.0 * 2f64.powf(sum / weights / 1200.0)) as f32 } else { 0.0 };
+        let (at, top) = peak(row);
+        let around = row.iter().enumerate().take(at + 5).skip(at.saturating_sub(4));
+        *hz = if top > 0.03 { mean_pitch(around.map(|(i, w)| (*w, 20.0 * i as f64 + 1_997.379_408_437_619))) } else { 0.0 };
+    }
+}
+
+/// The same for FCPE, whose classes lie between 32.7 and 1975.5 Hz. The classes at the edges count again for those
+/// beyond them.
+pub fn decode_fcpe(salience: &[f32], hz: &mut [f32]) {
+    let cents = |hz: f64| 1200.0 * (hz / 10.0).log2();
+    let (low, high) = (cents(32.7), cents(1975.5));
+    for (row, hz) in salience.as_chunks::<BINS>().0.iter().zip(hz) {
+        let (at, top) = peak(row);
+        let around = (0..9).map(|i| (at + i).saturating_sub(4).min(BINS - 1));
+        *hz = if top > 0.05 { mean_pitch(around.map(|i| (row[i], low + (high - low) * i as f64 / (BINS - 1) as f64))) } else { 0.0 };
     }
 }
 
@@ -190,9 +247,26 @@ pub enum Noise {
     Recorded { values: Vec<f32>, at: usize },
 }
 
+/// See [`Noise::place`].
+pub type Place = (u64, Option<f32>);
+
 impl Noise {
     pub fn new(seed: u64) -> Self {
         Self::Generated { state: seed, spare: None }
+    }
+
+    /// Where it stands, to go back there: the same stream then gets the same noise.
+    pub fn place(&self) -> Place {
+        match self {
+            Self::Generated { state, spare } => (*state, *spare),
+            Self::Recorded { at, .. } => (*at as u64, None),
+        }
+    }
+    pub fn go_to(&mut self, place: Place) {
+        match self {
+            Self::Generated { state, spare } => (*state, *spare) = place,
+            Self::Recorded { at, .. } => *at = place.0 as usize,
+        }
     }
 
     pub fn fill(&mut self, out: &mut [f32]) {

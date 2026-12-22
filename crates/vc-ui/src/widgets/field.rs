@@ -216,7 +216,8 @@ impl TextField {
             let (x, y) = (r.x + lead, r.center().y - height * 0.5);
             let inner = rect(x - 1.0, r.y, r.w - lead - 33.0, r.h);
             p.with_clip(inner, 0.0.into(), [0.0, 10.0, 0.0, if scroll > 1.0 { 10.0 } else { 0.0 }], |p| {
-                if gone > 0.01 {
+                // Never below what is being typed.
+                if gone > 0.01 && empty {
                     let slide = (1.0 - gone) * 8.0;
                     p.with_opacity(gone, |p| {
                         p.text(placeholder, &STYLE, vec2(x + slide, y), t.faint.fade(1.25));

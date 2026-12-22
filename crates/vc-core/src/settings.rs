@@ -3,7 +3,7 @@
 use crate::{
     chain::Cleanup,
     keys::Hotkeys,
-    state::{Choice, Export, Pad, Preset, TakeId, Tuning, Volumes},
+    state::{Choice, Export, Pad, Preset, Size, TakeId, Tuning, Volumes},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -41,4 +41,5 @@ pub struct Settings {
     pub volumes: Volumes,
     pub hotkeys: Hotkeys,
     pub export: Export,
+    pub size: Size,
 }

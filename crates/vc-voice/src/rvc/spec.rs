@@ -1,23 +1,18 @@
-//! Everything about the networks that can change without a change of code: files, names, checksums, devices,
-//! sizes and block lengths. [`Spec::built_in`] is `engine.json` beside this file; a file `engine.json` in the
-//! model folder replaces it.
+//! Files, sizes and settings of the live engine: `engine.json` beside this file, written by `tools/ml/app/assemble.py`.
 
 use crate::{
     Quality, Result, VoiceError,
-    runtime::{GraphSpec, ModelFile, Shape},
+    runtime::{Device, GraphSpec, ModelFile, Shape},
 };
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, path::Path};
 
 /// 16 kHz and 48 kHz samples per frame of 10 ms, the unit of every setting.
 pub const HOP16: usize = 160;
 pub const HOP48: usize = 480;
 /// The newest feature needs this many 16 kHz samples more than its hop.
 pub const TAIL: usize = 80;
-/// Exact left context of the flow, in frames.
-pub const WARM: usize = 24;
-/// Silent 20 ms frames after the newest one: the networks take the end of their input for the end of the utterance.
-pub const PAD: usize = 10;
 /// Numbers per speaker vector, convolution feature, content feature and latent frame.
 pub const VOICE: usize = 256;
 pub const FEATURE: usize = 512;
@@ -26,70 +21,96 @@ pub const LATENT: usize = 192;
 /// Mel bands into the pitch network, pitch classes out of it.
 pub const MELS: usize = 128;
 pub const BINS: usize = 360;
+/// Attention layers of the content network and of the text encoder; each keeps keys and values.
+pub const LAYERS: usize = 12;
+pub const TEXT_LAYERS: usize = 6;
+/// Numbers that the flow carries from block to block.
+const FLOW: usize = 10_368;
+/// First-layer features before the tokens that are computed, because of a wide filter.
+pub const REACH: usize = 64;
+/// Exact left context of the flow, in frames.
+pub const WARM: usize = 24;
+/// Tensors that the graph for graphics processors carries from block to block.
+const STATES: usize = 174;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role {
-    Front,
-    Content,
-    Pitch,
-    Latent,
-    Decoder,
+/// Which files compute the voice. The result differs by rounding only, except for `Approved`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Networks {
+    /// For processors with a matrix unit: Apple M4 and newer.
+    Matrix,
+    /// For every other processor.
+    Plain,
+    /// With 8-bit products, faster where the processor has instructions for them.
+    Eight,
+    /// One 16-bit graph on the graphics processor.
+    Graphics,
+    /// The networks that the user first listened to: twice the work, 900 MB. Not installed by default.
+    Approved,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Graphs {
-    pub front: GraphSpec,
-    pub content: GraphSpec,
-    pub pitch: GraphSpec,
-    pub latent: GraphSpec,
-    pub decoder: GraphSpec,
-}
-
-/// One trade between delay and quality. Lengths are in frames of 10 ms.
+/// How long and how wide the networks look. Frames of 10 ms and tokens of 20 ms; `docs/engines/speed.md` explains them.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Setting {
-    /// New audio per step.
+pub struct Size {
+    /// Frames of new audio per step (B), and newest frames that are computed but not played yet (R).
     pub block: usize,
-    /// Newest frames that are computed but not played yet.
     pub look: usize,
-    /// History that the content network sees.
-    pub window: usize,
-    /// Newest content features taken over at each step. Older ones keep the value they have.
-    pub fresh: usize,
-    /// History that the text encoder sees.
+    /// Newest tokens, computed at every step (N), and the age at which a token is computed a last time (A).
+    pub newest: usize,
+    pub second: usize,
+    /// Silent tokens after the newest one (P), and finished ones that are only looked at (C).
+    pub silent: usize,
+    pub finished: usize,
+    /// Frames that the text encoder only looks at (D).
     pub text: usize,
-    /// Frames that the pitch network sees.
-    pub pitch_frames: usize,
-    /// Overlap of two blocks. Lies in the lookahead, so it costs no delay.
-    pub fade: usize,
-    /// Time that a change of voice, pitch or expression takes. 0 changes at once, softened only by `fade`.
-    pub glide: usize,
-    /// Scale of the latent noise.
-    pub noise: f32,
-    /// Seconds that the input normalisation remembers.
-    pub memory: f64,
-    /// Deliver a block one step later, so that two steps are computed at the same time. Then only the slower half
-    /// of the work has to fit into a block, instead of all of it. The gain is small while both halves need the
-    /// same unit, as on Apple processors without the graphics processor: there both halves get slower.
-    pub pipeline: bool,
+    /// Silent frames after the lookahead in the flow (Q).
+    pub quiet: usize,
+    /// Frames that the pitch network sees (F).
+    pub pitch: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
-    pub graphs: Graphs,
+    /// Weights of all networks. They find it by its name, beside them.
+    pub weights: ModelFile,
     /// Mean and mean square of the first layer on average speech, and the table of speakers.
     pub prior: ModelFile,
     pub speakers: ModelFile,
+    /// What the caches hold before the first sound.
+    pub quiet: ModelFile,
+    /// Speech and what the engine makes of it, for the self-test.
+    pub check: ModelFile,
+    /// By name: `front_8`, `content_8_6_q8`, ...
+    pub graphs: BTreeMap<String, ModelFile>,
+    /// By name: `8_6` is 80 ms of new audio and 60 ms of lookahead.
+    pub sizes: BTreeMap<String, Size>,
+    /// Sizes for each quality, best first: the first one that a computer can keep up with is taken.
+    pub fastest: Vec<String>,
+    pub balanced: Vec<String>,
+    pub best: Vec<String>,
     /// Numbers that the decoder carries from block to block.
     pub context: usize,
-    pub fastest: Setting,
-    pub balanced: Setting,
-    pub best: Setting,
-    /// Block lengths to step up to when a computer cannot keep up. They run without a pipeline: work per second
-    /// falls with the block length, and the pipeline would add a whole block of delay.
-    pub larger: Vec<usize>,
+    /// Frames that a change of voice, pitch or expression takes.
+    pub glide: usize,
+    /// Scale of the latent noise.
+    pub noise: f32,
+    /// Seconds that the input normalisation remembers.
+    pub memory: f64,
+    /// Frames of silence after which the engine stands still.
+    pub hold: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Front,
+    Pitch,
+    Content,
+    Latent,
+    Decoder,
+    /// Content, latent and decoder in one graph.
+    Whole,
 }
 
 impl Spec {
@@ -97,96 +118,85 @@ impl Spec {
         serde_json::from_str(include_str!("engine.json")).expect("a test reads this file")
     }
 
-    /// `engine.json` of the model folder if there is one, otherwise the built-in data.
+    /// `engine.json` of the model folder if there is one, for work on the models, otherwise the built-in data.
     pub fn of_folder(folder: &Path) -> Result<Self> {
         let path = folder.join("engine.json");
-        let spec = match std::fs::read(&path) {
-            Ok(text) => serde_json::from_slice(&text).map_err(|e| VoiceError::Model(format!("{}: {e}", path.display())))?,
-            Err(_) => Self::built_in(),
-        };
-        for s in [&spec.fastest, &spec.balanced, &spec.best] {
-            s.check()?;
+        match std::fs::read(&path) {
+            Ok(text) => serde_json::from_slice(&text).map_err(|e| VoiceError::Model(format!("{}: {e}", path.display()))),
+            Err(_) => Ok(Self::built_in()),
         }
-        Ok(spec)
     }
 
-    pub fn setting(&self, q: Quality) -> Setting {
+    /// Changes with every change of the models.
+    pub fn version(&self) -> String {
+        let text = serde_json::to_vec(self).unwrap_or_default();
+        Sha256::digest(&text)[..8].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub fn sizes_for(&self, q: Quality) -> &[String] {
         match q {
-            Quality::Fastest => self.fastest,
-            Quality::Balanced => self.balanced,
-            Quality::Best => self.best,
+            Quality::Fastest => &self.fastest,
+            Quality::Balanced => &self.balanced,
+            Quality::Best => &self.best,
         }
     }
 
-    /// The same quality with the `step`-th larger block.
-    pub fn larger(&self, q: Quality, step: usize) -> Option<Setting> {
-        let s = self.setting(q);
-        match step {
-            0 => Some(s),
-            _ => self.larger.iter().filter(|b| **b > s.block).nth(step - 1).map(|b| Setting { block: *b, pipeline: false, ..s }),
-        }
+    pub fn size(&self, name: &str) -> Result<Size> {
+        let s = *self.sizes.get(name).ok_or_else(|| VoiceError::Internal(format!("there is no size {name}")))?;
+        let step = s.block / 2;
+        let fits = s.block >= 2 && s.block % 2 == 0 && s.look >= 1 && 2 * s.newest >= s.block + s.look && s.pitch >= s.block + s.look + 4;
+        let rings = s.second > s.newest + step && (s.second - s.newest).is_multiple_of(step) && s.finished.is_multiple_of(step) && 2 * s.second + 4 >= s.pitch;
+        if fits && rings { Ok(s) } else { Err(VoiceError::Model(format!("engine.json: the size {name} cannot work"))) }
     }
 
-    pub fn graph(&self, r: Role) -> &GraphSpec {
-        match r {
-            Role::Front => &self.graphs.front,
-            Role::Content => &self.graphs.content,
-            Role::Pitch => &self.graphs.pitch,
-            Role::Latent => &self.graphs.latent,
-            Role::Decoder => &self.graphs.decoder,
-        }
-    }
-
-    /// The sizes of a network under a setting, in the order of the names in its [`GraphSpec`].
-    pub fn shape(&self, r: Role, s: &Setting) -> Shape {
-        let (samples, features, played) = (HOP16 * s.block + TAIL, s.window / 2 + PAD, s.block + s.look);
-        let (frames, flow) = (s.text + 2 * PAD, WARM + played + 2 * PAD);
-        match r {
-            Role::Front => Shape { inputs: vec![vec![1, samples], vec![1, 2, FEATURE], vec![]], outputs: vec![vec![1, s.block / 2 + 2, FEATURE], vec![1, 2, FEATURE]], free: vec![samples] },
-            Role::Content => Shape { inputs: vec![vec![1, features, FEATURE]], outputs: vec![vec![1, features, CONTENT]], free: vec![features] },
-            Role::Pitch => Shape { inputs: vec![vec![1, MELS, s.pitch_frames]], outputs: vec![vec![1, s.pitch_frames, BINS]], free: vec![s.pitch_frames] },
-            Role::Latent => Shape {
-                inputs: vec![vec![1, frames, CONTENT], vec![1, frames], vec![1, VOICE, 1], vec![1, LATENT, flow], vec![]],
-                outputs: vec![vec![1, played + 2 * PAD, LATENT]],
-                free: vec![frames, flow],
-            },
-            Role::Decoder => Shape {
-                inputs: vec![vec![1, played, LATENT], vec![1, HOP48 * played], vec![1, VOICE, 1], vec![1, self.context], vec![]],
-                outputs: vec![vec![1, HOP48 * s.decoded()], vec![1, self.context]],
-                free: vec![played],
-            },
-        }
+    /// The file, the names of its ends and the sizes of a network.
+    pub fn graph(&self, r: Role, name: &str, n: Networks, threads: usize) -> Result<(GraphSpec, Shape)> {
+        let s = self.size(name)?;
+        let eight = if n == Networks::Eight { "_q8" } else { "" };
+        let matrix = if n == Networks::Matrix { "_sme" } else { "" };
+        let (step, seen, frames, played) = (s.block / 2, REACH + s.second + s.silent, 2 * (s.second + s.silent), s.block + s.look);
+        let (voice, noise) = (vec![1, VOICE, 1], vec![1, LATENT, played + s.quiet]);
+        type Ends = &'static [&'static str];
+        let (file, inputs, outputs, i, o): (String, Ends, Ends, Vec<Vec<usize>>, Vec<Vec<usize>>) = match r {
+            Role::Front => {
+                let edges = vec![1, 2, FEATURE];
+                (format!("front_{}", s.block), &["audio", "acc", "count"], &["feats", "acc_out"], vec![vec![1, HOP16 * s.block + TAIL], edges.clone(), vec![]], vec![vec![1, step + 2, FEATURE], edges])
+            }
+            Role::Pitch => ("fcpe".into(), &["mel"], &["salience"], vec![vec![1, s.pitch, MELS]], vec![vec![1, s.pitch, BINS]]),
+            Role::Content => {
+                let kept = |tokens| vec![LAYERS, 2, tokens, CONTENT];
+                let inputs = vec![vec![1, seen, FEATURE], kept(s.finished), kept(s.second - s.newest - step)];
+                (format!("content_{name}{eight}"), &["feats", "old", "mid"], &["phone", "fresh"], inputs, vec![vec![1, step + s.newest + s.silent, CONTENT], kept(2 * step)])
+            }
+            Role::Latent => {
+                let (cache, flow) = (vec![TEXT_LAYERS, 2, s.text, LATENT], vec![1, FLOW]);
+                let inputs = vec![vec![1, frames, CONTENT], vec![1, frames], voice, noise, cache.clone(), flow.clone(), vec![]];
+                (format!("latent_{name}{eight}"), &["phone", "pitch", "g", "noise", "cache", "ctx", "seen"], &["z", "cache_out", "ctx_out"], inputs, vec![vec![1, played, LATENT], cache, flow])
+            }
+            Role::Decoder => {
+                let context = vec![1, self.context];
+                let inputs = vec![vec![1, played, LATENT], vec![1, HOP48 * played], voice, context.clone()];
+                (format!("decoder_{name}{matrix}"), &["z", "source", "g", "ctx"], &["audio", "ctx_out"], inputs, vec![vec![1, HOP48 * s.block], context])
+            }
+            Role::Whole => {
+                let inputs = vec![vec![1, seen, FEATURE], vec![1, frames], voice, noise, vec![1, 1, HOP48 * played], vec![1]];
+                (format!("voice_{name}"), &["feats", "pitch", "g", "noise", "source", "seen"], &["audio"], inputs, vec![vec![1, HOP48 * s.block]])
+            }
+        };
+        let model = self.graphs.get(&file).ok_or_else(|| VoiceError::Model(format!("engine.json names no file {file}")))?.clone();
+        let text = |v: Ends| v.iter().map(|n| (*n).to_owned()).collect();
+        let (device, states) = if r == Role::Whole { (Device::Gpu, STATES) } else { (Device::Cpu, 0) };
+        Ok((GraphSpec { model, device, threads, inputs: text(inputs), outputs: text(outputs), free: vec![], states }, Shape { inputs: i, outputs: o, free: vec![] }))
     }
 }
 
-impl Setting {
-    /// Frames of audio that the decoder returns: the block, one to blend, one that only gave context.
-    pub fn decoded(&self) -> usize {
-        self.block + self.look.min(2)
-    }
+impl Size {
     /// Samples at 48 kHz per step.
     pub fn samples(&self) -> usize {
         HOP48 * self.block
     }
-    /// Samples at 48 kHz by which the output lags the input, without the block: lookahead, the tail of the
-    /// newest feature, the decimator, and one step if there is a pipeline.
-    pub fn latency(&self) -> usize {
-        HOP48 * self.look + 3 * TAIL + super::dsp::DECIMATOR_DELAY + if self.pipeline { self.samples() } else { 0 }
-    }
-
-    pub fn check(&self) -> Result<()> {
-        let rules = [
-            (self.block >= 2 && self.block.is_multiple_of(2), "block is even"),
-            (self.look >= 1, "look is at least 1"),
-            (self.window.is_multiple_of(2) && self.fresh.is_multiple_of(2) && self.text.is_multiple_of(2), "window, fresh and text are even"),
-            (self.window >= self.fresh && self.fresh >= self.block, "fresh lies between block and window"),
-            (self.text >= self.window && self.text >= self.block + self.look + WARM, "text covers window, block, lookahead and flow"),
-            (self.pitch_frames.is_multiple_of(32) && self.pitch_frames >= self.block + 4, "pitch_frames is a multiple of 32 and longer than the block"),
-            (self.fade >= 1 && self.fade <= self.look.min(2), "fade fits into the lookahead"),
-        ];
-        match rules.iter().find(|r| !r.0) {
-            Some((_, rule)) => Err(VoiceError::Model(format!("engine.json breaks the rule: {rule}"))),
-            None => Ok(()),
-        }
+    /// Frames of pitch that are remembered, and that the text encoder computes.
+    pub fn remembered(&self) -> usize {
+        2 * self.second
     }
 }

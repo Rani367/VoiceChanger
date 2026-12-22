@@ -1,0 +1,183 @@
+//! The start-up test on computers that only exist here.
+
+use super::{super::Spec, *};
+
+/// Milliseconds per block of 80 ms for each set of networks, and what is wrong with it.
+#[derive(Clone, Default)]
+struct Fake {
+    processor: Vec<(Networks, Outcome)>,
+    graphics: Option<Outcome>,
+    approved: Option<Outcome>,
+    asked: Vec<String>,
+}
+
+#[derive(Clone)]
+enum Outcome {
+    Works(f32),
+    /// Fast, but the sound is another one.
+    Wrong,
+    /// Right at first and then too slow, as graphics processors that clock down.
+    SlowWhenPaced(f32),
+    Fails,
+}
+
+impl Fake {
+    fn outcome(&self, n: Networks) -> Outcome {
+        let found = match n {
+            Networks::Graphics => self.graphics.clone(),
+            Networks::Approved => self.approved.clone(),
+            _ => self.processor.iter().find(|p| p.0 == n).map(|p| p.1.clone()),
+        };
+        found.unwrap_or(Outcome::Fails)
+    }
+}
+
+impl Bench for Fake {
+    fn processor(&self) -> Vec<Networks> {
+        self.processor.iter().map(|p| p.0).collect()
+    }
+    fn graphics(&self) -> Option<f32> {
+        self.graphics.as_ref().map(|_| 0.5)
+    }
+    fn approved(&self) -> bool {
+        self.approved.is_some()
+    }
+    fn check(&mut self, p: &Plan) -> Result<(f32, f32)> {
+        self.asked.push(format!("check {:?} {}", p.networks, p.size));
+        match self.outcome(p.networks) {
+            Outcome::Works(ms) => Ok((60.0, ms)),
+            Outcome::SlowWhenPaced(_) => Ok((60.0, 1.0)),
+            Outcome::Wrong => Ok((-3.0, 1.0)),
+            Outcome::Fails => Err(VoiceError::Internal("device removed".into())),
+        }
+    }
+    fn pace(&mut self, p: &Plan) -> Result<Vec<f32>> {
+        self.asked.push(format!("pace {:?} {}", p.networks, p.size));
+        let block = Spec::built_in().sizes[&p.size].block as f32;
+        // Half of the work does not depend on the length of a block, as measured.
+        let share = 0.5 + 0.5 * block / 8.0;
+        match self.outcome(p.networks) {
+            Outcome::Works(ms) | Outcome::SlowWhenPaced(ms) => Ok((0..40).map(|i| share * ms * if i == 7 { 3.0 } else { 1.0 }).collect()),
+            _ => Err(VoiceError::Internal("device removed".into())),
+        }
+    }
+}
+
+fn found(mut bench: Fake) -> (Tuning, Fake) {
+    let t = find(&mut bench, &Spec::built_in(), &mut |_| {}, &mut |_| ControlFlow::Continue(())).unwrap();
+    println!("{:?} at {:?}, refused {:?}", t.plans.each_ref().map(|p| format!("{:?} {} wait {}", p.networks, p.size, p.wait)), t.loads, t.refused);
+    (t, bench)
+}
+fn sizes(t: &Tuning) -> [&str; 3] {
+    t.plans.each_ref().map(|p| p.size.as_str())
+}
+
+#[test]
+fn a_fast_processor_gets_what_was_asked_for() {
+    let (t, bench) = found(Fake { processor: vec![(Networks::Matrix, Outcome::Works(35.0)), (Networks::Plain, Outcome::Works(70.0))], graphics: Some(Outcome::Works(5.0)), ..Fake::default() });
+    assert_eq!(sizes(&t), ["4_3", "4_6", "8_6"]);
+    assert!(t.plans.iter().all(|p| p.networks == Networks::Matrix));
+    // 35 ms and a margin; a shorter block has less to compute.
+    assert_eq!(t.plans.each_ref().map(|p| p.wait), [4, 4, 4]);
+    assert!(!bench.asked.iter().any(|a| a.contains("Graphics")), "nothing is compiled for no reason");
+}
+
+#[test]
+fn a_slow_processor_leaves_it_to_the_graphics_processor() {
+    let (t, _) = found(Fake { processor: vec![(Networks::Eight, Outcome::Works(60.0)), (Networks::Plain, Outcome::Works(75.0))], graphics: Some(Outcome::Works(20.0)), ..Fake::default() });
+    assert_eq!(sizes(&t), ["4_3", "4_6", "8_6"]);
+    assert!(t.plans.iter().all(|p| p.networks == Networks::Graphics));
+    assert_eq!(t.processor.unwrap().networks, Networks::Eight);
+}
+
+#[test]
+fn a_bad_graphics_processor_is_not_used() {
+    for bad in [Outcome::Wrong, Outcome::Fails, Outcome::SlowWhenPaced(90.0)] {
+        let (t, _) = found(Fake { processor: vec![(Networks::Eight, Outcome::Works(60.0))], graphics: Some(bad), ..Fake::default() });
+        assert!(t.plans.iter().all(|p| p.networks == Networks::Eight));
+        // 45 ms do not fit into a block of 40 ms, but 60 ms fit into 80.
+        assert_eq!(sizes(&t), ["8_6", "8_6", "8_6"]);
+    }
+}
+
+#[test]
+fn a_very_slow_computer_gets_the_largest_block_and_two_of_them_at_once() {
+    let (t, _) = found(Fake { processor: vec![(Networks::Eight, Outcome::Works(110.0))], ..Fake::default() });
+    assert_eq!(sizes(&t), ["12_6", "12_6", "12_6"]);
+    assert!(t.loads[2] > 1.0 && t.plans[2].wait == 24);
+}
+
+#[test]
+fn a_busy_computer_is_judged_by_its_undisturbed_blocks() {
+    let m = |p20, p50, p95| Measured { networks: Networks::Matrix, size: "8_6".into(), threads: 1, block: 80.0, p20, p50, p95 };
+    assert!(m(34.0, 35.0, 36.0).steady() && !m(36.0, 90.0, 260.0).steady());
+    assert_eq!(m(34.0, 35.0, 36.0).plan().wait, 5);
+    // 36 ms and what a quiet computer adds to it, not the 260 of this moment.
+    assert!(m(36.0, 90.0, 260.0).fits() && m(36.0, 90.0, 260.0).plan().wait == 6);
+    // What is not good enough while others are busy is no answer; what is good enough counts.
+    let t = |steady, load| Tuning { plans: [1, 2, 3].map(|_| m(34.0, 35.0, 36.0).plan()), loads: [load; 3], steady, processor: None, measured: vec![], refused: vec![] };
+    assert!(t(false, 1.5).plan(Quality::Best).is_none() && t(true, 1.5).plan(Quality::Best).is_some() && t(false, 0.8).plan(Quality::Best).is_some());
+    // Busy or not, this one is too slow.
+    assert!(!m(75.0, 90.0, 260.0).fits() && m(75.0, 90.0, 260.0).plan().wait == 16);
+}
+
+#[test]
+fn wrong_sound_from_the_processor_is_noticed_too() {
+    let (t, _) = found(Fake { processor: vec![(Networks::Eight, Outcome::Wrong), (Networks::Plain, Outcome::Works(50.0))], ..Fake::default() });
+    assert!(t.plans.iter().all(|p| p.networks == Networks::Plain) && t.refused[0].contains("sound is wrong"));
+    let mut nothing = Fake { processor: vec![(Networks::Eight, Outcome::Fails)], graphics: Some(Outcome::Wrong), ..Fake::default() };
+    let e = find(&mut nothing, &Spec::built_in(), &mut |_| {}, &mut |_| ControlFlow::Continue(())).unwrap_err();
+    assert!(e.to_string().contains("no voice engine works") && e.to_string().contains("device removed"));
+}
+
+#[test]
+fn the_approved_networks_are_the_best_where_they_keep_up() {
+    let fake = |ms| Fake { processor: vec![(Networks::Matrix, Outcome::Works(35.0))], approved: Some(Outcome::Works(ms)), ..Fake::default() };
+    assert_eq!(found(fake(55.0)).0.plans.map(|p| p.networks), [Networks::Matrix, Networks::Matrix, Networks::Approved]);
+    assert_eq!(found(fake(75.0)).0.plans.map(|p| p.networks), [Networks::Matrix; 3]);
+}
+
+#[test]
+fn a_test_can_be_stopped_and_the_device_on_trial_is_noted() {
+    let bench = Fake { processor: vec![(Networks::Eight, Outcome::Works(60.0))], graphics: Some(Outcome::Works(20.0)), ..Fake::default() };
+    let stopped = find(&mut bench.clone(), &Spec::built_in(), &mut |_| {}, &mut |p| if p > 0.2 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) });
+    assert_eq!(stopped, Err(VoiceError::Cancelled));
+    let mut noted = Vec::new();
+    find(&mut bench.clone(), &Spec::built_in(), &mut |n| noted.push(n), &mut |_| ControlFlow::Continue(())).unwrap();
+    assert_eq!(noted, [Some(Networks::Graphics), None]);
+}
+
+#[test]
+fn hanging_and_crashing_become_errors() {
+    let e = guarded(Duration::from_millis(50), || -> Result<()> {
+        std::thread::sleep(Duration::from_secs(2));
+        Ok(())
+    });
+    assert!(e.unwrap_err().to_string().contains("no answer"));
+    assert!(guarded(Duration::from_secs(5), || -> Result<()> { panic!("expected by this test") }).unwrap_err().to_string().contains("crashed"));
+    assert_eq!(guarded(Duration::from_secs(5), || Ok(3)), Ok(3));
+}
+
+#[test]
+fn distances_between_sounds() {
+    let x: Vec<f32> = (0..1000).map(|i| (i as f32 * 0.1).sin()).collect();
+    assert!((nearness(&x, &x.iter().map(|v| v * 0.99).collect::<Vec<_>>()) - 40.0).abs() < 0.1);
+    assert!(nearness(&x, &x.iter().rev().copied().collect::<Vec<_>>()) < 3.0);
+    assert_eq!(nearness(&x, &[f32::NAN; 1000]), f32::NEG_INFINITY);
+}
+
+#[test]
+fn quitting_during_the_test_is_not_a_crash_but_twice_is() {
+    // Compiling for a graphics processor takes up to minutes at the first start, and people quit programs.
+    let mut s = Stored { trying: Some(Networks::Graphics), ..Stored::default() };
+    s.look_back();
+    assert!(s.banned.is_empty() && s.trying.is_none(), "{s:?}");
+    s.trying = Some(Networks::Graphics);
+    s.look_back();
+    assert_eq!(s.banned, [Networks::Graphics]);
+    s.look_back();
+    assert_eq!(s.banned, [Networks::Graphics]);
+    // A note of an older version is still understood.
+    let old: Stored = serde_json::from_str(r#"{"key": "a", "tuning": null, "tries": 2, "trying": "graphics", "banned": []}"#).unwrap();
+    assert_eq!((old.tries, old.falls), (2, 0));
+}

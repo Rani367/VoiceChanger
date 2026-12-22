@@ -15,13 +15,16 @@ webgpu = ["ort/webgpu"]
 half = "2"
 # The library is a file named at run time (see runtime.rs), so building fetches nothing. API 24 is the newest
 # that Microsoft's last DirectML build has.
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "half", "load-dynamic", "api-24"] }
 realfft = "3"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.11"
+# Cleans recordings that become voices.
+vc-dsp = { path = "../vc-dsp" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["coreml"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -30,5 +33,6 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["directm
 [dev-dependencies]
 hound = "3"
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-libc = "0.2"
+# tests/graphics.rs: DirectML on the software adapter.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_LibraryLoader"] }

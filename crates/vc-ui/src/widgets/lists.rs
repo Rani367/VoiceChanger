@@ -192,6 +192,12 @@ impl<'a> Grid<'a> {
         let new = || Memory { set, changed: now, held: None, cells: HashMap::new(), cols, w: dx, h: dy, seen: 0 };
         let mem_id = id.with("cells");
         let mut mem = ui.state(mem_id, || Some(new()), |_, m| m.take()).unwrap_or_else(new);
+        // Seen again after a while: everything is simply where it belongs now.
+        let back = mem.seen > 0 && frame - mem.seen > 2;
+        if back {
+            mem.cells.clear();
+            (mem.cols, mem.w, mem.h) = (cols, dx, dy)
+        }
         let resized = (mem.cols, mem.w, mem.h) != (cols, dx, dy);
         let old = (mem.cols, mem.w, mem.h);
         if resized && mem.cols != cols {
@@ -224,7 +230,7 @@ impl<'a> Grid<'a> {
         }
         (mem.cols, mem.w, mem.h) = (cols, dx, dy);
         if mem.set != set {
-            (mem.set, mem.changed) = (set, now);
+            (mem.set, mem.changed) = (set, if back { f64::MIN } else { now });
             // The view goes straight to where it will be, and the cells are moved along by as much:
             // for the eye they start from where they were.
             let offset = ui.scroll(id, |s| s.offset());
@@ -249,7 +255,11 @@ impl<'a> Grid<'a> {
                 (s.max, s.view) = (event.max, view_h);
                 let at = s.target();
                 if held.is_some() && (y - at < above || y + h - at > view_h - below) {
-                    let to = y + h * 0.5 - view_h * 0.5;
+                    // What can be seen a little already moves no farther than it must, so that it stays under
+                    // the pointer that has just clicked it.
+                    let seen = y + h - at > above + h * 0.3 && y - at < view_h - below - h * 0.3;
+                    let near = at.min(y - above).max(y + h + below - view_h);
+                    let to = if seen { near } else { y + h * 0.5 - view_h * 0.5 };
                     if first { s.jump(to) } else { s.glide_to(to, FLUID) }
                 }
             });

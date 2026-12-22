@@ -36,6 +36,9 @@ pub trait App {
     fn graphics_reset(&mut self, _: &mut Renderer) {}
     /// Somebody called [`Waker::wake`]. Also while the window is hidden and nothing is drawn.
     fn woken(&mut self) {}
+    /// The window got the keyboard or lost it. Also when it is covered and nothing is drawn: end
+    /// here what must last only as long as something is held down.
+    fn focused(&mut self, _: bool) {}
     /// Return false to stay open.
     fn closing(&mut self) -> bool {
         true
@@ -192,6 +195,8 @@ struct Live<A> {
     border: Option<crate::color::Color>,
     quit: bool,
     place: Option<LogicalPosition<f64>>,
+    zoom: f64,
+    min_size: (f32, f32),
     /// When the last frame was meant to be seen.
     aimed: f64,
     /// How often in a row drawing had to wait for a free picture.
@@ -331,6 +336,8 @@ impl<P, A: App> Runner<P, A> {
             border: None,
             quit: false,
             place,
+            zoom: 1.0,
+            min_size: o.min_size,
             aimed: -1.0,
             waits: 0,
             starved: 0.0,
@@ -382,8 +389,20 @@ impl<A: App> Live<A> {
     fn now(&self) -> f64 {
         self.began.elapsed().as_secs_f64()
     }
+    /// Device pixels per pixel of the interface.
     fn scale(&self) -> f64 {
-        self.window.scale_factor()
+        self.window.scale_factor() * self.zoom
+    }
+    /// The window grows with its content if it would become too small for it.
+    fn zoom(&mut self, k: f64) {
+        self.zoom = k;
+        let min = LogicalSize::new(self.min_size.0 as f64 * k, self.min_size.1 as f64 * k);
+        self.window.set_min_inner_size(Some(min));
+        let now = self.window.inner_size().to_logical::<f64>(self.window.scale_factor());
+        if now.width < min.width || now.height < min.height {
+            let _ = self.window.request_inner_size(LogicalSize::new(now.width.max(min.width), now.height.max(min.height)));
+        }
+        self.redraw()
     }
     fn redraw(&mut self) {
         if !self.hidden {
@@ -482,6 +501,7 @@ impl<A: App> Live<A> {
                 if let Some(n) = &self.native {
                     self.ui.reduced_motion = n.reduced_motion()
                 }
+                self.app.focused(on);
                 self.input(Event::WindowFocus(on))
             }
             WindowEvent::ThemeChanged(_) => self.redraw(),
@@ -553,7 +573,7 @@ impl<A: App> Live<A> {
     /// No pointer events arrive while another program drags files over us.
     fn locate_pointer(&mut self) {
         if let Some(p) = self.native.as_ref().and_then(Native::pointer) {
-            self.ui.event(Event::Move(p));
+            self.ui.event(Event::Move(p * (1.0 / self.zoom as f32)));
         }
     }
 
@@ -566,6 +586,7 @@ impl<A: App> Live<A> {
                 WindowCommand::Drag => {
                     let _ = self.window.drag_window();
                 }
+                WindowCommand::Zoom(k) => self.zoom(k as f64),
                 WindowCommand::Title(t) => {
                     self.window.set_title(&t);
                     self.title = t;
@@ -658,13 +679,15 @@ impl<A: App> Live<A> {
         let k = self.scale();
         let ui = &mut self.ui;
         ui.period = period as f32;
-        ui.scale = k as f32;
+        (ui.scale, ui.zoom) = (k as f32, self.zoom as f32);
         ui.size = vec2(self.config.width as f32 / k as f32, self.config.height as f32 / k as f32);
         if let Some(n) = &self.native {
-            ui.chrome = n.chrome(k);
+            let c = n.chrome(k);
+            let z = self.zoom as f32;
+            ui.chrome = crate::ui::Chrome { leading: c.leading / z, trailing: c.trailing / z, height: c.height / z, ..c };
             if !ui.files_over.is_empty() {
                 // Keep following the drag; the system does not report its position.
-                let p = n.pointer();
+                let p = n.pointer().map(|p| p * (1.0 / z));
                 if p != ui.pointer {
                     ui.pointer = p
                 }

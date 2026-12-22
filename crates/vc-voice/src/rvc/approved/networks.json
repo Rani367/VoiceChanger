@@ -1,0 +1,30 @@
+{
+  "graphs": {
+    "front": {
+      "file": "front.onnx", "bytes": 16820933, "sha256": "e67bdcbdde9d64f23e433d820aa189ea4b50d793871bd78f9588178fe0ec6758",
+      "device": "cpu", "threads": 1, "inputs": ["audio", "acc", "count"], "outputs": ["feats", "acc_out"], "free": ["samples"]
+    },
+    "content": {
+      "file": "content.onnx", "bytes": 360775282, "sha256": "528a8f440958e855ac72a2ffda545addf97a17466c9a4ca4d84a9e932973b7ba",
+      "device": "cpu", "threads": 1, "inputs": ["feats"], "outputs": ["phone"], "free": ["frames"]
+    },
+    "pitch": {
+      "file": "rmvpe.onnx", "bytes": 362209713, "sha256": "8fd864f0e8602fe9c4fa09cb75ae43090ecab851f7076748229f40d3c92133c0",
+      "device": "cpu", "threads": 1, "inputs": ["mel"], "outputs": ["salience"], "free": ["frames"]
+    },
+    "latent": {
+      "file": "latent48.onnx", "bytes": 52275208, "sha256": "6fe0e513657f00570b6560561f1a8525a076a8c5394fad14aa95e2ca4bfa41f5",
+      "device": "cpu", "threads": 1, "inputs": ["phone", "pitch", "g", "noise", "flow_head"], "outputs": ["z"], "free": ["frames", "flow_frames"]
+    },
+    "decoder": {
+      "file": "decoder48.onnx", "bytes": 107417040, "sha256": "d2746a0bd276117efe93f7cd08b1c7f8c166a7efe27bf792b6943eec4e318478",
+      "device": "cpu", "threads": 1, "inputs": ["z", "source", "g", "ctx", "advance"], "outputs": ["audio", "ctx_out"], "free": ["frames"]
+    }
+  },
+  "prior": { "file": "front_prior.npy", "bytes": 4224, "sha256": "cd6b1cf54d47fdb0378e68894042bf5211038799669bebdf7efecb0d4a297ffa" },
+  "speakers": { "file": "speakers48.npy", "bytes": 111744, "sha256": "6461efefc04fb48d81571cd5ab65ee83ee8ff0cbd5a4b40bd0971bcbd3240820" },
+  "context": 53492,
+  "fastest": { "block": 4, "look": 3, "window": 200, "fresh": 200, "text": 200, "pitch_frames": 32, "fade": 1, "glide": 6, "noise": 0.5, "memory": 4.0 },
+  "balanced": { "block": 4, "look": 6, "window": 200, "fresh": 200, "text": 200, "pitch_frames": 32, "fade": 1, "glide": 6, "noise": 0.5, "memory": 4.0 },
+  "best": { "block": 8, "look": 6, "window": 200, "fresh": 200, "text": 200, "pitch_frames": 32, "fade": 1, "glide": 6, "noise": 0.5, "memory": 4.0 }
+}

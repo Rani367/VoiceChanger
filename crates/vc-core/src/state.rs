@@ -136,6 +136,7 @@ pub struct State {
     pub files: List<FileItem>,
     /// Where converted files and exports go, and as what.
     pub export: Export,
+    pub size: Size,
     pub board: Board,
     pub cloning: Option<Cloning>,
     pub hotkeys: Arc<Hotkeys>,
@@ -228,6 +229,8 @@ pub struct QualityChoice {
     pub now: Quality,
     /// Chosen by measuring this computer.
     pub automatic: bool,
+    /// That is going on now. If it fails there are no `loads` afterwards.
+    pub measuring: bool,
     /// Computing time in percent of real time, by quality (Fastest, Balanced, Best), once measured.
     pub loads: Option<[u32; 3]>,
 }
@@ -432,6 +435,15 @@ pub struct Export {
     /// `None`: the folder "Exports" in the data folder.
     pub folder: Option<PathBuf>,
     pub format: Format,
+}
+
+/// How large the interface is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Size {
+    #[default]
+    Normal,
+    Large,
+    Larger,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

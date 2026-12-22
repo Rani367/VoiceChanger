@@ -1,44 +1,22 @@
 //! Runs recordings through the file engine, for `tools/ml/score.py`, and makes the library's voices for it.
 //!
 //! ```text
-//! cargo run --release -p vc-voice --example convert_files -- OUT [--sources A,B] [--targets p227,p311] [--seconds N (repeats the recording)]
-//!     [--clip FILE.wav (a new voice from this file instead of --targets)] [--gpu (compiles first)] [--quiet DB (sets the level)]
-//! cargo run --release -p vc-voice --example convert_files -- --make-voices      writes models/onnx/files/voices.bin
+//! cargo run --release -p vc-voice --example convert_files -- OUT [--in DIR (testdata/sources)] [--sources A,B] [--targets p227,p311] [--seconds N (repeats the recording)]
+//!     [--clip FILE.wav --pitch HZ (a new voice from this file instead of --targets, and its median pitch; also through the live engine)] [--gpu (compiles first)] [--quiet DB (sets the level)]
+//! cargo run --release -p vc-voice --example convert_files -- --make-voices      writes files/voices.bin in the model folder (VC_MODELS=models/onnx)
 //! ```
 
-use std::{collections::HashMap, error::Error, fs, ops::ControlFlow, path::Path, sync::Arc, time::Instant};
+mod shared;
+
+use shared::{Fallible, load, save};
+use std::{collections::HashMap, fs, ops::ControlFlow, path::Path, sync::Arc, time::Instant};
 use vc_voice::{
-    FileEngine, Params, Studio, Voice,
-    chatterbox::{FOLDER, FileVoice, Files, Library},
+    FileEngine, LiveEngine, Params, Quality, Studio, Voice,
+    chatterbox::{FOLDER, FileVoice, Files, Library, SHARP, resample},
     mock::MockStudio,
     runtime::{Places, Runtime},
+    rvc::{Options as Tweaks, Plan, Rvc, RvcLive},
 };
-
-type Fallible<T> = Result<T, Box<dyn Error>>;
-
-/// Any WAV file as mono, with its rate.
-fn load(path: &Path) -> Fallible<(Vec<f32>, u32)> {
-    let mut r = hound::WavReader::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let spec = r.spec();
-    let all: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => r.samples::<f32>().collect::<Result<_, _>>()?,
-        hound::SampleFormat::Int => r.samples::<i32>().map(|s| s.map(|v| v as f32 / (1u32 << (spec.bits_per_sample - 1)) as f32)).collect::<Result<_, _>>()?,
-    };
-    Ok((all.chunks_exact(spec.channels.into()).map(|c| c.iter().sum::<f32>() / c.len() as f32).collect(), spec.sample_rate))
-}
-
-fn save(path: &Path, y: &[f32], rate: u32) -> Fallible<()> {
-    let spec = hound::WavSpec { channels: 1, sample_rate: rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
-    let mut w = hound::WavWriter::create(path, spec)?;
-    // Dither of one step: otherwise pauses become exact zeros, which the speaker score takes for a trait of the voice.
-    let mut state = 1u32;
-    let mut random = || {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (state >> 8) as f32 / (1 << 24) as f32
-    };
-    y.iter().try_for_each(|v| w.write_sample((v * 32767.0 + random() - random()).round().clamp(-32768.0, 32767.0) as i16))?;
-    Ok(w.finalize()?)
-}
 
 fn make_voices(files: &Files, clips: &Path, to: &Path) -> Fallible<()> {
     let mut ear = files.ear()?;
@@ -56,6 +34,16 @@ fn make_voices(files: &Files, clips: &Path, to: &Path) -> Fallible<()> {
     Ok(())
 }
 
+/// The same voice in the live engine at its best quality, block by block, with the delay removed.
+fn live(engine: &mut RvcLive, root: &Path, source: &str, voice: &Voice, x: &[f32], rate: u32, to: &Path) -> Fallible<()> {
+    let medians: serde_json::Value = serde_json::from_slice(&fs::read(root.join("models/onnx/rvc/source_f0.json"))?)?;
+    let own = medians[source].as_f64().ok_or("the source's pitch is unknown")? as f32;
+    engine.set_voice(&Arc::new(voice.clone()))?;
+    engine.set_params(Params { semitones: 12.0 * (voice.info.pitch.median / own).log2(), expression: 0.0 });
+    let y = engine.convert_all(&resample(x, rate, 48_000, SHARP), |_| true).ok_or("stopped")?;
+    save(to, &y, 48_000)
+}
+
 fn main() -> Fallible<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let options: HashMap<&str, &str> = args.windows(2).filter(|w| w[0].starts_with("--")).map(|w| (&w[0][2..], w[1].as_str())).collect();
@@ -67,7 +55,7 @@ fn main() -> Fallible<()> {
     if flag("make-voices") {
         return make_voices(&Files::open_without_voices(runtime)?, &root.join("models/voices/vctk"), &places.models.join(FOLDER).join("voices.bin"));
     }
-    let files = Arc::new(if options.contains_key("clip") { Files::open_without_voices(runtime)? } else { Files::open(runtime)? });
+    let files = Arc::new(Files::open(runtime.clone())?);
     if flag("gpu") {
         files.compile()?;
         println!("compiled after {:.1} s", started.elapsed().as_secs_f32());
@@ -80,7 +68,11 @@ fn main() -> Fallible<()> {
     let targets: Vec<(String, Voice)> = match options.get("clip") {
         Some(path) => {
             let (x, rate) = load(Path::new(path))?;
-            vec![(Path::new(path).file_stem().unwrap_or_default().to_string_lossy().into(), voice(&files.ear()?.voice(&x, rate)?))]
+            let (from, mut info) = (Instant::now(), info.clone());
+            info.pitch.median = options.get("pitch").ok_or("--pitch is missing")?.parse()?;
+            let voice = files.clone_voice(&x, rate, info, |_| Ok(()))?;
+            println!("cloned in {:.0} s", from.elapsed().as_secs_f32());
+            vec![(Path::new(path).file_stem().unwrap_or_default().to_string_lossy().into(), voice)]
         }
         None => {
             let known = |t: &String| files.library().get(t).map(|v| (t.clone(), voice(v))).ok_or_else(|| format!("no voice {t}"));
@@ -88,10 +80,12 @@ fn main() -> Fallible<()> {
         }
     };
     let mut engine = files.engine()?;
+    let live_of = |rvc: Rvc| rvc.live_with(&Plan { wait: 0, ..rvc.guess(Quality::Best) }, Tweaks { patient: true, ..Tweaks::default() });
+    let mut live_engine = options.get("clip").map(|_| Rvc::open(runtime.clone()).and_then(live_of)).transpose()?;
     println!("ready after {:.1} s", started.elapsed().as_secs_f32());
     for (name, voice) in &targets {
         for source in list("sources", "Butter,Antoni,Andrea,Blake") {
-            let (mut x, rate) = load(&root.join(format!("testdata/sources/{source}.wav")))?;
+            let (mut x, rate) = load(&options.get("in").map_or(root.join("testdata/sources"), |d| d.into()).join(format!("{source}.wav")))?;
             if let Some(s) = options.get("seconds") {
                 x = x.iter().copied().cycle().take(s.parse::<usize>()? * rate as usize).collect();
             }
@@ -106,6 +100,9 @@ fn main() -> Fallible<()> {
             };
             let y = engine.convert(&x, rate, voice, Params::default(), watch)?;
             save(&out.join(format!("{source}__{name}.wav")), &y.audio, y.rate)?;
+            if let Some(live_engine) = &mut live_engine {
+                live(live_engine, &root, &source, voice, &x, rate, &out.join("live").join(format!("{source}__{name}.wav")))?;
+            }
             let (took, long) = (from.elapsed().as_secs_f32(), x.len() as f32 / rate as f32);
             println!("{source}__{name}: {long:.1} s in {took:.1} s, {:.1} times as fast as it plays (first progress after {first:.1} s)", long / took);
         }

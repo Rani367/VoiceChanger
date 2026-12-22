@@ -143,6 +143,15 @@ fn shade_body(px: vec2f) -> vec4f {
     n = normalize(n);
     n = normalize(vec3f(n.xy, max(n.z, 0.02)));
 
+    let c = skin(n0, n, sw, px);
+    // Breathy voices dissolve at the edge.
+    let haze = mix(1.0, smoothstep(0.02, 0.62, n.z), u[1].w * 0.80);
+    let a = cover * haze * u[0].w;
+    return vec4f(encode(shoulder(c)) * a, a);
+}
+
+// The colour of the surface in direction n0 from the middle, with the normal n. sw is what body_at says there.
+fn skin(n0: vec3f, n: vec3f, sw: vec2f, px: vec2f) -> vec3f {
     let level = u[1].x;
     let body = u[3].rgb;
     let light = u[4].rgb;
@@ -178,12 +187,9 @@ fn shade_body(px: vec2f) -> vec4f {
     let sky = clamp(n.y * 0.65 - n.x * 0.45 + 0.35, 0.0, 1.0);
     c += mix(body, light, sky * 0.9) * pow(1.0 - n.z, 2.6) * (0.10 + 0.82 * sky);
 
-    // Gritty voices have tooth, breathy ones dissolve at the edge.
+    // Gritty voices have tooth.
     let grain = hash(floor(px * 0.85) + 3.0) - 0.5;
-    c *= 1.0 + grain * (0.04 + 0.22 * u[1].z);
-    let haze = mix(1.0, smoothstep(0.02, 0.62, n.z), u[1].w * 0.80);
-    let a = cover * haze * u[0].w;
-    return vec4f(encode(shoulder(c)) * a, a);
+    return c * (1.0 + grain * (0.04 + 0.22 * u[1].z));
 }
 
 // The room the body lights: never a flat fill.

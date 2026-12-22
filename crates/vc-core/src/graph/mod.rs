@@ -128,6 +128,10 @@ impl Meters {
     pub fn others(&self) -> Features {
         self.readers()[1].read()
     }
+    /// Blocks that no engine had ready in time, since the start.
+    pub fn misses(&self) -> u64 {
+        path::MISSES.load(Relaxed)
+    }
     /// Where the player is in the take, 0..1.
     pub fn position(&self) -> f32 {
         f32::from_bits(self.position.load(Relaxed))

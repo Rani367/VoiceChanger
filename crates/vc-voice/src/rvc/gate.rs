@@ -28,6 +28,8 @@ pub struct Gate {
 }
 
 const CLOSED: f32 = -80.0;
+/// The lowest threshold, in dBFS. The reference scores were made here.
+pub const LOWEST: f32 = -60.0;
 
 impl Gate {
     pub fn new(threshold: Threshold) -> Self {
@@ -96,8 +98,7 @@ impl Room {
         i.unwrap_or(Self::RANGE - 1) as f32 - 100.0
     }
     /// 8 dB above the quietest tenth of the time, at least 20 dB below the loudest one.
-    /// Never below -60 dBFS, where the reference scores were made.
     fn threshold(&self) -> f32 {
-        (self.level(0.1) + 8.0).min(self.level(0.9) - 20.0).clamp(-60.0, -38.0)
+        (self.level(0.1) + 8.0).min(self.level(0.9) - 20.0).clamp(LOWEST, -38.0)
     }
 }

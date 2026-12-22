@@ -1,31 +1,55 @@
 {
+  "weights": {"file": "weights.bin", "bytes": 191488768, "sha256": "d3d1f18a92be2e4d5b3c84bea1c4c9d3143baece82d4cd7362b654d82d155ef0"},
+  "prior": {"file": "front_prior.npy", "bytes": 4224, "sha256": "cd6b1cf54d47fdb0378e68894042bf5211038799669bebdf7efecb0d4a297ffa"},
+  "speakers": {"file": "speakers48.npy", "bytes": 111744, "sha256": "6461efefc04fb48d81571cd5ab65ee83ee8ff0cbd5a4b40bd0971bcbd3240820"},
+  "quiet": {"file": "quiet.npz", "bytes": 300236, "sha256": "9340d3d2e9aad9d5282f7598c26c3a38756a9e86db5484d5158530f813ec0a9c"},
+  "check": {"file": "check.npz", "bytes": 922818, "sha256": "0cc77e62f79414744a0208b869f218961280cf92c923a73c53376fe27f21a3e7"},
   "graphs": {
-    "front": {
-      "file": "front.onnx", "bytes": 16820933, "sha256": "e67bdcbdde9d64f23e433d820aa189ea4b50d793871bd78f9588178fe0ec6758",
-      "device": "cpu", "threads": 1, "inputs": ["audio", "acc", "count"], "outputs": ["feats", "acc_out"], "free": ["samples"]
-    },
-    "content": {
-      "file": "content.onnx", "bytes": 360775282, "sha256": "528a8f440958e855ac72a2ffda545addf97a17466c9a4ca4d84a9e932973b7ba",
-      "device": "cpu", "threads": 1, "inputs": ["feats"], "outputs": ["phone"], "free": ["frames"]
-    },
-    "pitch": {
-      "file": "rmvpe.onnx", "bytes": 362209713, "sha256": "8fd864f0e8602fe9c4fa09cb75ae43090ecab851f7076748229f40d3c92133c0",
-      "device": "cpu", "threads": 1, "inputs": ["mel"], "outputs": ["salience"], "free": ["frames"]
-    },
-    "latent": {
-      "file": "latent48.onnx", "bytes": 52275208, "sha256": "6fe0e513657f00570b6560561f1a8525a076a8c5394fad14aa95e2ca4bfa41f5",
-      "device": "cpu", "threads": 1, "inputs": ["phone", "pitch", "g", "noise", "flow_head"], "outputs": ["z"], "free": ["frames", "flow_frames"]
-    },
-    "decoder": {
-      "file": "decoder48.onnx", "bytes": 107417040, "sha256": "d2746a0bd276117efe93f7cd08b1c7f8c166a7efe27bf792b6943eec4e318478",
-      "device": "cpu", "threads": 1, "inputs": ["z", "source", "g", "ctx", "advance"], "outputs": ["audio", "ctx_out"], "free": ["frames"]
-    }
+    "content_12_6": {"file": "content_12_6.onnx", "bytes": 505652, "sha256": "8a73d4fa758a6d84a1ec7c16977b1c899e01dba2f6dc85140493c90d57449299"},
+    "content_12_6_q8": {"file": "content_12_6_q8.onnx", "bytes": 475964, "sha256": "d6a8ab5ee1e83cf24f5a0c4c8852e6f2cdaf537afc1a1f765c1ad605f6b779cd"},
+    "content_4_3": {"file": "content_4_3.onnx", "bytes": 505566, "sha256": "696a0aa6639d9c157bcbcc5b6922ccdbb845f97effd1a1d3a2f6920592ffa094"},
+    "content_4_3_q8": {"file": "content_4_3_q8.onnx", "bytes": 475878, "sha256": "99742fc9645cef3ff50b4b04cb43dbe25b9ac94133a2527c3e4b14154ed13f8a"},
+    "content_4_6": {"file": "content_4_6.onnx", "bytes": 505566, "sha256": "696a0aa6639d9c157bcbcc5b6922ccdbb845f97effd1a1d3a2f6920592ffa094"},
+    "content_4_6_q8": {"file": "content_4_6_q8.onnx", "bytes": 475878, "sha256": "99742fc9645cef3ff50b4b04cb43dbe25b9ac94133a2527c3e4b14154ed13f8a"},
+    "content_8_6": {"file": "content_8_6.onnx", "bytes": 505603, "sha256": "3f0808e48742ae05a008d682abfbf05bcdc954f92c80075f4bb5f4625c796742"},
+    "content_8_6_q8": {"file": "content_8_6_q8.onnx", "bytes": 475915, "sha256": "0755d532835a6390dba46c1221e5d6f80d4a92d99fac640b11a055cd085acb05"},
+    "decoder_12_6": {"file": "decoder_12_6.onnx", "bytes": 1072686, "sha256": "993b68fde9bcd12453d8d739213e20c3b0f6721b7a24cd976fa645bc79d0f6fd"},
+    "decoder_12_6_sme": {"file": "decoder_12_6_sme.onnx", "bytes": 1260417, "sha256": "7e95df685be26c8b6fef4f10f9086161822f5849ff573b35954c84cf19e067cd"},
+    "decoder_4_3": {"file": "decoder_4_3.onnx", "bytes": 1066188, "sha256": "cc838bd0ea5f5c859b42d807dc2befe0aa362ee03fa07625ee8b56f604ec792f"},
+    "decoder_4_3_sme": {"file": "decoder_4_3_sme.onnx", "bytes": 1272984, "sha256": "cbf43ef3f1fa6cde2619b4462459cf94a9585e0aa311e6e4777904357c0d4f9b"},
+    "decoder_4_6": {"file": "decoder_4_6.onnx", "bytes": 1062956, "sha256": "225afd93d2da5f35eb3062dda55914ab4c4b15c32f98dd4cd7a98965366dda46"},
+    "decoder_4_6_sme": {"file": "decoder_4_6_sme.onnx", "bytes": 1269160, "sha256": "e2950427a45708ebaa54d302359c4fe4511ee218253feb895568612a9f6eee19"},
+    "decoder_8_6": {"file": "decoder_8_6.onnx", "bytes": 1058144, "sha256": "a863e5bb873e108ef955e4645c8b0ba3b8f2688ae8475badce7e84585816d30f"},
+    "decoder_8_6_sme": {"file": "decoder_8_6_sme.onnx", "bytes": 1272105, "sha256": "1810572700c42f8dd99b3c194c10a41d21958f4b609d8539fda93430fcd38984"},
+    "fcpe": {"file": "fcpe.onnx", "bytes": 87599, "sha256": "5133e4548f13b158792ed1d6b2fc94b6d259b3269e1a9ef17af781a348a16d6a"},
+    "front_12": {"file": "front_12.onnx", "bytes": 35872, "sha256": "9141578084c06802cc00ae0af6351cbcedbe192af9c800baffc8d51fe83d00d2"},
+    "front_4": {"file": "front_4.onnx", "bytes": 35872, "sha256": "fa77f47ba500c7a669b26f0acbef0a2126ae34b61b6a1903f2f0a181ae2c2bda"},
+    "front_8": {"file": "front_8.onnx", "bytes": 35872, "sha256": "9ce5138226e216e0512f1e8d900d64d26f5e88327f425d598433689be9cdd96d"},
+    "latent_12_6": {"file": "latent_12_6.onnx", "bytes": 324694, "sha256": "20c2f4e96d1b15cfe27aeffc9e53976ba78f4ea6acbdb40dcb07718c65156f6d"},
+    "latent_12_6_q8": {"file": "latent_12_6_q8.onnx", "bytes": 277033, "sha256": "f521ea4899c8edbde00cdf0efdde9573e2c111d437799fe9eba48923ecf32928"},
+    "latent_4_3": {"file": "latent_4_3.onnx", "bytes": 319451, "sha256": "ab13de8c4d40aa02afda4e3a5a45cdf128d465d468591778a8d397b407fe6a57"},
+    "latent_4_3_q8": {"file": "latent_4_3_q8.onnx", "bytes": 271790, "sha256": "803ca904756a8e5904bac88a13d5b0b190ea82208506e16a72b1610049bf681f"},
+    "latent_4_6": {"file": "latent_4_6.onnx", "bytes": 320891, "sha256": "39da274ed4e55c846a93dfd1fdf01f97eed94d5f2a33dd969a11e1289da263fa"},
+    "latent_4_6_q8": {"file": "latent_4_6_q8.onnx", "bytes": 273230, "sha256": "7eb32fd767978c6151f1bbb1b2b43a5e3919dbe29706ce8724fcf4364e131699"},
+    "latent_8_6": {"file": "latent_8_6.onnx", "bytes": 322815, "sha256": "0bc65fbd277903415c1bbd2e2c3f66c9b4d5c11998a9b742b81acade611c8525"},
+    "latent_8_6_q8": {"file": "latent_8_6_q8.onnx", "bytes": 275154, "sha256": "e917bfab40cff3d833dd7aff1e0b7ae1232a9ab32af4e4e15f9f370e977df5af"},
+    "voice_12_6": {"file": "voice_12_6.onnx", "bytes": 799891, "sha256": "247c88894ed57ecae70f1ccd51441008384e79ab31b2e732dd0d9aba928041cb"},
+    "voice_4_3": {"file": "voice_4_3.onnx", "bytes": 799877, "sha256": "cbb46c2fbcb2fff6facab1061e0b560c1553d2ee431be82a552ac5e56f29c7e9"},
+    "voice_4_6": {"file": "voice_4_6.onnx", "bytes": 799890, "sha256": "99955f192b9515ba1c8894df91cbc757d6b23fb7cd5d7eb45136be8b570ceec7"},
+    "voice_8_6": {"file": "voice_8_6.onnx", "bytes": 799921, "sha256": "1eea1d85c7ea0ee382784fa4e0571c03d43022ab1da3e4395ee533d2625f40d2"}
   },
-  "prior": { "file": "front_prior.npy", "bytes": 4224, "sha256": "cd6b1cf54d47fdb0378e68894042bf5211038799669bebdf7efecb0d4a297ffa" },
-  "speakers": { "file": "speakers48.npy", "bytes": 111744, "sha256": "6461efefc04fb48d81571cd5ab65ee83ee8ff0cbd5a4b40bd0971bcbd3240820" },
-  "context": 53492,
-  "fastest": { "block": 4, "look": 3, "window": 200, "fresh": 200, "text": 200, "pitch_frames": 32, "fade": 1, "glide": 6, "noise": 0.5, "memory": 4.0, "pipeline": true },
-  "balanced": { "block": 4, "look": 6, "window": 200, "fresh": 200, "text": 200, "pitch_frames": 32, "fade": 1, "glide": 6, "noise": 0.5, "memory": 4.0, "pipeline": true },
-  "best": { "block": 8, "look": 6, "window": 200, "fresh": 200, "text": 200, "pitch_frames": 32, "fade": 1, "glide": 6, "noise": 0.5, "memory": 4.0, "pipeline": false },
-  "larger": [8, 12, 16]
+  "sizes": {
+    "4_3": {"block": 4, "look": 3, "newest": 6, "second": 24, "silent": 6, "finished": 80, "text": 180, "quiet": 8, "pitch": 32},
+    "4_6": {"block": 4, "look": 6, "newest": 6, "second": 24, "silent": 6, "finished": 80, "text": 180, "quiet": 8, "pitch": 32},
+    "8_6": {"block": 8, "look": 6, "newest": 8, "second": 24, "silent": 6, "finished": 80, "text": 180, "quiet": 8, "pitch": 32},
+    "12_6": {"block": 12, "look": 6, "newest": 12, "second": 24, "silent": 6, "finished": 78, "text": 180, "quiet": 8, "pitch": 32}
+  },
+  "fastest": ["4_3", "4_6", "8_6", "12_6"],
+  "balanced": ["4_6", "8_6", "12_6"],
+  "best": ["8_6", "12_6"],
+  "context": 118134,
+  "glide": 6,
+  "noise": 0.5,
+  "memory": 4.0,
+  "hold": 50
 }

@@ -59,6 +59,13 @@ pub struct GraphSpec {
     pub outputs: Vec<String>,
     /// Names of the dimensions that [`Shape::free`] fixes, in that order. Only compilers need them.
     pub free: Vec<String>,
+    /// Number of further inputs `s0`, `s1`, ... that the network hands on to its next run as `s0_out`, `s1_out`, ...
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub states: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// The sizes one engine setting gives to a network.
@@ -69,13 +76,17 @@ pub struct Shape {
     pub free: Vec<usize>,
 }
 
+/// Another way to DirectML for `tests/graphics.rs`, which has to find it on computers without a graphics card.
+#[doc(hidden)]
+pub static OTHER_GRAPHICS: OnceLock<fn(&mut SessionBuilder) -> ort::Result<()>> = OnceLock::new();
+
 /// Files and folders this module uses.
 #[derive(Clone, Debug)]
 pub struct Places {
     /// The ONNX Runtime library, version 1.24 or newer: `libonnxruntime.dylib`, `onnxruntime.dll`. Always a full
     /// path: Windows has an old library of the same name in its own folder. `DirectML.dll` belongs beside the program.
     pub library: PathBuf,
-    /// Contains one folder per engine: `rvc`, ...
+    /// Contains one folder per engine, `rvc` and `files`: what `tools/ml/app/assemble.py` makes.
     pub models: PathBuf,
     /// Compiled models and remembered checksums. May be deleted at any time.
     pub cache: PathBuf,
@@ -87,9 +98,15 @@ impl Places {
     pub fn of_project() -> Result<Self> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
-        let library = var("VC_ONNXRUNTIME").or_else(|| python_library(&root)).ok_or_else(|| VoiceError::Model("no ONNX Runtime library in tools/ml/.venv; set VC_ONNXRUNTIME to one".into()))?;
-        Ok(Self { library, models: var("VC_MODELS").unwrap_or_else(|| root.join("models/onnx")), cache: var("VC_CACHE").unwrap_or_else(|| root.join("target/vc-cache")) })
+        let library = var("VC_ONNXRUNTIME").or_else(|| our_library(&root)).or_else(|| python_library(&root)).ok_or_else(|| VoiceError::Model("no ONNX Runtime library in tools/ml/.venv; set VC_ONNXRUNTIME to one".into()))?;
+        Ok(Self { library, models: var("VC_MODELS").unwrap_or_else(|| root.join("models/app")), cache: var("VC_CACHE").unwrap_or_else(|| root.join("target/vc-cache")) })
     }
+}
+
+/// The library that ships: built from source without the code that reports usage to Microsoft.
+fn our_library(root: &Path) -> Option<PathBuf> {
+    let file = if cfg!(windows) { "windows-x64/onnxruntime.dll" } else { "macos-arm64/libonnxruntime.dylib" };
+    Some(root.join("vendor/onnxruntime").join(file)).filter(|p| p.is_file())
 }
 
 /// The library inside the Python package that the tools use.
@@ -101,6 +118,12 @@ fn python_library(root: &Path) -> Option<PathBuf> {
         let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
         name == "onnxruntime.dll" || name.starts_with("libonnxruntime.")
     })
+}
+
+/// 10 log10 of the energy of `right` over the energy of the difference.
+pub fn nearness(right: &[f32], y: &[f32]) -> f32 {
+    let (a, b) = right.iter().zip(y).fold((0f64, 1e-30f64), |(a, b), (r, y)| (a + f64::from(*r).powi(2), b + f64::from(r - y).powi(2)));
+    if b.is_finite() { (10.0 * (a / b).log10()) as f32 } else { f32::NEG_INFINITY }
 }
 
 /// What was true of a file when its checksum was last found right.
@@ -149,6 +172,20 @@ impl Runtime {
         Ok(Arc::new(Self { environment, places, verified: Mutex::new(verified), shared: Mutex::default(), on_thread }))
     }
 
+    /// Which computer this is, for remembering what it can do: system, processor, cores, devices and library.
+    pub fn computer(&self) -> String {
+        let devices = self.environment.devices().map(|d| {
+            let h = d.hardware_device();
+            format!("{:?} {} {:x}", h.ty(), h.vendor().unwrap_or_default(), h.id())
+        });
+        let library = fs::metadata(&self.places.library).map_or(0, |m| m.len());
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        format!("{}; {}; {cores} threads; {}; library {library}", system(), processor(), devices.collect::<Vec<_>>().join(", "))
+    }
+    /// A folder whose contents may be deleted at any time.
+    pub fn cache(&self) -> &Path {
+        &self.places.cache
+    }
     pub fn models(&self) -> &Path {
         &self.places.models
     }
@@ -177,14 +214,43 @@ impl Runtime {
     }
 
     /// Where a system compiler keeps its result for exactly this network, size and device.
-    fn compiled(&self, g: &GraphSpec, s: &Shape) -> PathBuf {
+    fn compiled(&self, folder: &str, g: &GraphSpec, s: &Shape) -> PathBuf {
         let sizes: String = s.free.iter().map(|n| format!("-{n}")).collect();
-        self.places.cache.join("compiled").join(format!("{}-{:?}{sizes}", &g.model.sha256[..16.min(g.model.sha256.len())], g.device))
+        // The numbers of a network may lie in a file of their own, which every engine checks before it opens one.
+        let weights = self.places.models.join(folder).join("weights.bin");
+        let weights = self.verified.lock().unwrap_or_else(|e| e.into_inner()).get(&weights).map_or(String::new(), |w| w.sha256[..8].to_owned());
+        self.places.cache.join("compiled").join(format!("{}{weights}-{:?}{sizes}", &g.model.sha256[..16.min(g.model.sha256.len())], g.device))
     }
 
     /// False if opening this graph would start with a compilation, which takes up to minutes.
-    pub fn is_compiled(&self, g: &GraphSpec, s: &Shape) -> bool {
-        g.device == Device::Cpu || !cfg!(target_os = "macos") || fs::read_to_string(self.compiled(g, s).join("ready")).is_ok_and(|by| by == program_and_system())
+    pub fn is_compiled(&self, folder: &str, g: &GraphSpec, s: &Shape) -> bool {
+        g.device == Device::Cpu || !cfg!(target_os = "macos") || fs::read_to_string(self.compiled(folder, g, s).join("ready")).is_ok_and(|by| by == program_and_system())
+    }
+
+    /// Whether a network may run on its device: it is compiled there, and [`Runtime::trust`] found its answer right.
+    pub fn is_trusted(&self, folder: &str, g: &GraphSpec, s: &Shape) -> bool {
+        g.device == Device::Cpu || (self.is_compiled(folder, g, s) && self.compiled(folder, g, s).join("right").exists())
+    }
+
+    /// Compiles a network for its device and compares its answer with that of the processor, on noise. A graphics
+    /// driver can work without an error and be wrong.
+    pub fn trust(&self, folder: &str, g: &GraphSpec, s: &Shape) -> Result<()> {
+        if self.is_trusted(folder, g, s) {
+            return Ok(());
+        }
+        let answer = |g: &GraphSpec| -> Result<Vec<f32>> {
+            let mut graph = self.graph(folder, g, s)?;
+            graph.fill_with_noise();
+            graph.run()?;
+            Ok(graph.output(0).to_vec())
+        };
+        let (right, found) = (answer(&GraphSpec { device: Device::Cpu, ..g.clone() })?, answer(g)?);
+        let near = nearness(&right, &found);
+        // Different arithmetic reaches 40 dB and more; an unrelated answer is at -3 dB.
+        if near < 25.0 {
+            return Err(VoiceError::Model(format!("{} is wrong on this {:?}: {near:.0} dB from the processor's answer", g.model.file, g.device)));
+        }
+        fs::write(self.compiled(folder, g, s).join("right"), format!("{near:.0} dB")).map_err(model(&g.model.file))
     }
 
     /// Opens a network with fixed sizes. Its device is the one asked for, or an error: never a silent replacement.
@@ -198,24 +264,24 @@ impl Runtime {
                 match slot.upgrade() {
                     Some(open) => open,
                     None => {
-                        let new = Arc::new(self.session(&path, g, s).map_err(model(name))?);
+                        let new = Arc::new(self.session(&path, folder, g, s).map_err(model(name))?);
                         *slot = Arc::downgrade(&new);
                         new
                     }
                 }
             }
-            _ => Arc::new(self.session(&path, g, s).map_err(model(name))?),
+            _ => Arc::new(self.session(&path, folder, g, s).map_err(model(name))?),
         };
         let graph = Graph::new(session, g, s).map_err(|e| VoiceError::Model(format!("{name}: {e}")))?;
         if g.device != Device::Cpu {
-            let _ = fs::write(self.compiled(g, s).join("ready"), program_and_system());
+            let _ = fs::write(self.compiled(folder, g, s).join("ready"), program_and_system());
         }
         Ok(graph)
     }
 
     // The builder travels inside its errors; this runs once per network.
     #[allow(clippy::result_large_err)]
-    fn session(&self, path: &Path, g: &GraphSpec, s: &Shape) -> std::result::Result<Session, String> {
+    fn session(&self, path: &Path, folder: &str, g: &GraphSpec, s: &Shape) -> std::result::Result<Session, String> {
         let text = |e: ort::Error<SessionBuilder>| e.to_string();
         let mut b = Session::builder(&self.environment)
             .map_err(|e| e.to_string())?
@@ -230,7 +296,7 @@ impl Runtime {
             for (name, n) in g.free.iter().zip(&s.free) {
                 b = b.with_dimension_override(name, *n as i64).map_err(text)?;
             }
-            let cache = self.compiled(g, s);
+            let cache = self.compiled(folder, g, s);
             if !cache.join("ready").exists() {
                 // Whatever is there comes from a compilation that did not finish.
                 let _ = fs::remove_dir_all(&cache);
@@ -239,7 +305,10 @@ impl Runtime {
             let provider = provider(g.device, &cache).ok_or_else(|| format!("{:?} is not available on this system", g.device))?;
             // DirectML allows neither memory patterns nor parallel execution.
             b = b.with_memory_pattern(!cfg!(windows)).and_then(|b| b.with_parallel_execution(false)).map_err(text)?;
-            b = b.with_execution_providers([provider.error_on_failure()]).map_err(text)?;
+            b = match OTHER_GRAPHICS.get().filter(|_| g.device == Device::Gpu) {
+                Some(add) => add(&mut b).map(|()| b).map_err(|e| e.to_string())?,
+                None => b.with_execution_providers([provider.error_on_failure()]).map_err(text)?,
+            };
         }
         b.commit_from_file(path).map_err(|e| e.to_string())
     }
@@ -249,8 +318,41 @@ impl Runtime {
 /// When either changes, opening a compiled network takes as long as the first time.
 fn program_and_system() -> String {
     let program = std::env::current_exe().ok().and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned())).unwrap_or_default();
-    let system = fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").unwrap_or_default();
-    format!("{program}\n{system}")
+    format!("{program}\n{}", system())
+}
+
+/// The system and its version, where a file says it.
+fn system() -> String {
+    let plist = fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").unwrap_or_default();
+    let version = |key: &str| plist.split_once(key).and_then(|(_, v)| v.split(['<', '>']).nth(4)).unwrap_or_default().to_owned();
+    format!("{} {}", std::env::consts::OS, version("ProductBuildVersion")).trim_end().to_owned()
+}
+
+#[cfg(target_os = "macos")]
+fn processor() -> String {
+    sysctl(c"machdep.cpu.brand_string").map(|b| String::from_utf8_lossy(&b).trim_end_matches('\0').to_owned()).unwrap_or_default()
+}
+#[cfg(not(target_os = "macos"))]
+fn processor() -> String {
+    // Windows sets these for every program: family, model and stepping.
+    ["PROCESSOR_IDENTIFIER", "PROCESSOR_ARCHITECTURE"].iter().find_map(|k| std::env::var(k).ok()).unwrap_or_else(|| std::env::consts::ARCH.into())
+}
+
+/// Whether the processor has a matrix unit that this program can use: Apple M4 and newer.
+pub fn has_matrix_unit() -> bool {
+    #[cfg(target_os = "macos")]
+    return sysctl(c"hw.optional.arm.FEAT_SME").is_some_and(|v| v.first() == Some(&1));
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl(name: &std::ffi::CStr) -> Option<Vec<u8>> {
+    let (mut value, mut len) = (vec![0u8; 256], 256);
+    // SAFETY: the buffer is as long as `len` says, and the call writes at most that much.
+    let failed = unsafe { libc::sysctlbyname(name.as_ptr(), value.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
+    value.truncate(len);
+    (failed == 0).then_some(value)
 }
 
 #[cfg(target_os = "macos")]
@@ -309,6 +411,51 @@ pub struct Graph {
     raw_names: [Vec<*const c_char>; 2],
     raw_inputs: Vec<*const ort::sys::OrtValue>,
     raw_outputs: Vec<*mut ort::sys::OrtValue>,
+    /// Their places in the lists above follow the other inputs and outputs.
+    states: Option<States>,
+}
+
+/// What a network carries from run to run. Nothing is copied: a run reads one set of tensors and writes another.
+struct States {
+    /// Where a new stream starts, the last result, and the next one.
+    sets: [Vec<DynTensor>; 3],
+    start: usize,
+    now: usize,
+}
+
+impl States {
+    /// `start` lies in main memory, the others on the device if it has memory of its own.
+    fn new(session: &Session, g: &GraphSpec) -> std::result::Result<Self, String> {
+        let ends: Vec<_> = (0..g.states).map(|i| session.inputs().iter().find(|e| e.name() == format!("s{i}")).ok_or_else(|| format!("there is no input `s{i}`"))).collect::<std::result::Result<_, _>>()?;
+        let device = device_memory(session, g.device);
+        let set = |memory: &Allocator| {
+            ends.iter()
+                .map(|e| {
+                    let (Some(ty), Some(size)) = (e.dtype().tensor_type(), e.dtype().tensor_shape()) else { return Err(format!("`{}` is no tensor", e.name())) };
+                    if size.iter().any(|n| *n <= 0) {
+                        return Err(format!("`{}` has no fixed size", e.name()));
+                    }
+                    DynTensor::new(memory, ty, size.to_vec()).map_err(|e| e.to_string())
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()
+        };
+        let main = Allocator::default();
+        let on_device = || set(device.as_ref().unwrap_or(&main));
+        Ok(Self { sets: [set(&main)?, on_device()?, on_device()?], start: 0, now: 0 })
+    }
+    /// The set that holds nothing of value.
+    fn next(&self) -> usize {
+        (0..3).find(|i| *i != self.start && *i != self.now).expect("three sets, two of them in use")
+    }
+}
+
+/// Memory of the graphics card. `None` where graphics and processor share it, or where the library does not say.
+fn device_memory(session: &Session, d: Device) -> Option<Allocator> {
+    use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
+    if !cfg!(windows) || d != Device::Gpu {
+        return None;
+    }
+    Allocator::new(session, MemoryInfo::new(AllocationDevice::DIRECTML, 0, AllocatorType::Device, MemoryType::Default).ok()?).ok()
 }
 
 // SAFETY: the raw pointers lead to heap memory that this struct owns and never replaces, and `run` needs `&mut`.
@@ -325,14 +472,30 @@ impl Graph {
         };
         let mut inputs = tensors("input", session.inputs(), &g.inputs, &s.inputs)?;
         let mut outputs = tensors("output", session.outputs(), &g.outputs, &s.outputs)?;
-        let c = |v: &[String]| v.iter().map(|n| CString::new(n.as_str()).map_err(|e| e.to_string())).collect::<std::result::Result<Vec<_>, _>>();
-        let names = [c(&g.inputs)?, c(&g.outputs)?];
+        let states = (g.states > 0).then(|| States::new(&session, g)).transpose()?;
+        let named = |v: &[String], end: &str| v.iter().cloned().chain((0..g.states).map(|i| format!("s{i}{end}"))).collect::<Vec<_>>();
+        let c = |v: Vec<String>| v.into_iter().map(|n| CString::new(n).map_err(|e| e.to_string())).collect::<std::result::Result<Vec<_>, _>>();
+        let names = [c(named(&g.inputs, ""))?, c(named(&g.outputs, "_out"))?];
         Ok(Self {
             raw_names: names.each_ref().map(|v| v.iter().map(|n| n.as_ptr()).collect()),
-            raw_inputs: inputs.iter_mut().map(|t| t.ptr()).collect(),
-            raw_outputs: outputs.iter_mut().map(|t| t.ptr_mut()).collect(),
-            session, names, inputs, outputs,
+            // The places of the states are filled before every run.
+            raw_inputs: inputs.iter_mut().map(|t| t.ptr()).chain(std::iter::repeat_n(std::ptr::null(), g.states)).collect(),
+            raw_outputs: outputs.iter_mut().map(|t| t.ptr_mut()).chain(std::iter::repeat_n(std::ptr::null_mut(), g.states)).collect(),
+            session, names, inputs, outputs, states,
         })
+    }
+
+    /// Numbers between -1 and 1 in every input, always the same ones.
+    fn fill_with_noise(&mut self) {
+        let mut state = 1u32;
+        for t in &mut self.inputs {
+            if let Ok((_, all)) = t.try_extract_tensor_mut::<f32>() {
+                all.iter_mut().for_each(|y| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *y = (state >> 8) as f32 / (1 << 23) as f32 - 1.0;
+                });
+            }
+        }
     }
 
     /// The numbers of an input, by its place in [`GraphSpec::inputs`].
@@ -353,7 +516,54 @@ impl Graph {
         self.inputs[input].try_extract_tensor_mut::<f32>().expect("an f32 input").1.copy_from_slice(from);
     }
 
+    /// An input to write and an output to read.
+    pub fn input_and_output(&mut self, input: usize, output: usize) -> (&mut [f32], &[f32]) {
+        (self.inputs[input].try_extract_tensor_mut().expect("an f32 input").1, self.outputs[output].try_extract_tensor().expect("an f32 output").1)
+    }
+
+    /// Sets a state at the start of a stream. `row` has the size `shape`; where that is 1, it is repeated.
+    /// Only before [`Graph::start_from_here`].
+    pub fn set_start(&mut self, i: usize, shape: &[usize], row: &[f32]) {
+        let states = self.states.as_mut().expect("a network with states");
+        let t = &mut states.sets[states.start][i];
+        let size: Vec<usize> = t.shape().iter().map(|n| *n as usize).collect();
+        assert!(size.len() == shape.len() && size.iter().zip(shape).all(|(n, m)| n == m || *m == 1), "state {i}: {shape:?} does not fill {size:?}");
+        let value = |mut at: usize| {
+            // From the last axis to the first.
+            let (mut from, mut step) = (0, 1);
+            for (n, m) in size.iter().zip(shape).rev() {
+                from += if *m == 1 { 0 } else { at % n * step };
+                (at, step) = (at / n, step * m);
+            }
+            row[from]
+        };
+        if let Ok((_, all)) = t.try_extract_tensor_mut::<half::f16>() {
+            all.iter_mut().enumerate().for_each(|(at, y)| *y = half::f16::from_f32(value(at)));
+        } else if let Ok((_, all)) = t.try_extract_tensor_mut::<f32>() {
+            all.iter_mut().enumerate().for_each(|(at, y)| *y = value(at));
+        }
+    }
+    /// The next run sees the states of the start.
+    pub fn start_over(&mut self) {
+        if let Some(s) = &mut self.states {
+            s.now = s.start;
+        }
+    }
+    /// The states that the last run left become the start.
+    pub fn start_from_here(&mut self) {
+        if let Some(s) = &mut self.states {
+            s.start = s.now;
+        }
+    }
+
     pub fn run(&mut self) -> Result<()> {
+        let mut next = 0;
+        if let Some(s) = &mut self.states {
+            next = s.next();
+            let (from, to) = (self.inputs.len(), self.outputs.len());
+            self.raw_inputs[from..].iter_mut().zip(&s.sets[s.now]).for_each(|(p, t)| *p = t.ptr());
+            self.raw_outputs[to..].iter_mut().zip(&mut s.sets[next]).for_each(|(p, t)| *p = t.ptr_mut());
+        }
         debug_assert_eq!(self.names[0].len(), self.raw_inputs.len());
         // The safe `Session::run` allocates names and results at every call.
         // SAFETY: the pointers are valid for as long as `self`, the lengths match them, `&mut self` keeps everyone
@@ -365,7 +575,11 @@ impl Graph {
             )
         };
         // SAFETY: `status` comes from the call above and is used once.
-        unsafe { ort::Error::result_from_status(status) }.map_err(|e| VoiceError::Internal(e.to_string()))
+        unsafe { ort::Error::result_from_status(status) }.map_err(|e| VoiceError::Internal(e.to_string()))?;
+        if let Some(s) = &mut self.states {
+            s.now = next;
+        }
+        Ok(())
     }
 }
 

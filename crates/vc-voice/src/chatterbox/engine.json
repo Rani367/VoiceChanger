@@ -1,10 +1,13 @@
 {
-  "weights": {"file": "weights.bin", "bytes": 307754496, "sha256": "20890f01bf7107f96c3256864788d9b143fc7eef377f03fe8cd52ed42f44e98e"},
+  "weights": {"file": "weights.bin", "bytes": 394453632, "sha256": "a98c821b5069061ea3fc5eebd2989ddb063b6290729f13d94bc6ae311252b40e"},
   "voices": {"file": "voices.bin", "bytes": 8574559, "sha256": "93bd03e25e87eb3de8bfb020e256315071beac54434cb2cb3ac814268ddb7ed5"},
-  "tokenizer": {"file": "tokenizer.onnx", "bytes": 83512, "sha256": "6920e2d77bbed3ebdb2b16b896525992fcdd600f41d948aef3703036e2053fe5", "device": "cpu", "threads": 2, "inputs": ["wav16", "peak"], "outputs": ["tokens"], "free": ["samples"]},
-  "timbre": {"file": "speaker.onnx", "bytes": 1239057, "sha256": "a9fde9a851242e490e1bb56ef1811d7c8d59c90b48181ce5e14053ca1133da00", "device": "cpu", "threads": 2, "inputs": ["wav16"], "outputs": ["xvector"], "free": ["samples"]},
-  "encoder": {"file": "encoder_mf.onnx", "bytes": 378434, "sha256": "6425cb8268afa910eb71d3c1ca502b098b6cbb9f14bd7cbd2f015538bd70fbdb", "device": "cpu", "threads": 2, "inputs": ["tokens", "xvector"], "outputs": ["mu", "spk"], "free": ["tokens"]},
-  "prompt": {"file": "prompt_mf.onnx", "bytes": 1397193, "sha256": "6c8b8fe00f3002436527ed8a59dc0fd412af6a06e15d302263856980aca6ddfc", "device": "cpu", "threads": 2, "inputs": ["x", "mu", "spk", "cond", "t", "r"], "outputs": ["v", "keys", "values", "conv"], "free": ["prompt"]},
-  "flow": {"file": "cached_mf.onnx", "bytes": 1511440, "sha256": "b95874bba8205f255a6966237883a10b233afadcfbd550bcd3b74ffcd1345170", "device": "gpu", "threads": 2, "inputs": ["x", "mu", "spk", "cond", "t", "r", "keys", "values", "conv"], "outputs": ["v"], "free": ["frames", "prompt"]},
-  "vocoder": {"file": "vocoder.onnx", "bytes": 299284, "sha256": "22968f50c23d7434120598445aeb66da37528a7976df81f8b7f3d67236ff545f", "device": "gpu", "threads": 2, "inputs": ["mel"], "outputs": ["wav"], "free": ["frames"]}
+  "tokenizer": {"file": "tokenizer.onnx", "bytes": 83445, "sha256": "8c7dabcd158bd8c3520afea86adb021de7f1e255d39cbe5ea6472b6400cb45ba", "device": "cpu", "threads": 0, "inputs": ["wav16", "peak"], "outputs": ["tokens"], "free": ["samples"]},
+  "timbre": {"file": "speaker.onnx", "bytes": 1239057, "sha256": "1d360ea0a5e8608caa142f542425aca656eb40edf0c6c9de89069a59cc0719af", "device": "cpu", "threads": 0, "inputs": ["wav16"], "outputs": ["xvector"], "free": ["samples"]},
+  "encoder": {"file": "encoder_mf.onnx", "bytes": 378434, "sha256": "289e86c57ec7a25a35c6d3f361552322caadf813e3e8cb21e6fa7dd3d3aa0a5e", "device": "cpu", "threads": 0, "inputs": ["tokens", "xvector"], "outputs": ["mu", "spk"], "free": ["tokens"]},
+  "prompt": {"file": "prompt_mf.onnx", "bytes": 1397193, "sha256": "cfceb338b81c3835c9fde02bb40ddbddf411592977d4985b422ab370dc357e64", "device": "cpu", "threads": 0, "inputs": ["x", "mu", "spk", "cond", "t", "r"], "outputs": ["v", "keys", "values", "conv"], "free": ["prompt"]},
+  "flow": {"file": "cached_mf.onnx", "bytes": 1511440, "sha256": "671d6d845e6be2a095813c858e8b2ee35af666f7ce5722c00297ad97c02c05db", "device": "gpu", "threads": 0, "inputs": ["x", "mu", "spk", "cond", "t", "r", "keys", "values", "conv"], "outputs": ["v"], "free": ["frames", "prompt"]},
+  "vocoder": {"file": "vocoder.onnx", "bytes": 299284, "sha256": "57c14e13dd807f83b94c7131acd2601891b47ebfabb47d87e2a04fc9005ca393", "device": "gpu", "threads": 0, "inputs": ["mel"], "outputs": ["wav"], "free": ["frames"]},
+  "speech": {"file": "speech.onnx", "bytes": 240338, "sha256": "a4887d99053ef5a7827ed2b0a968150925fa10ede807fa8cb1b62d87eb96ede7", "device": "cpu", "threads": 0, "inputs": ["pitch"], "outputs": ["mean", "spread", "hz"], "free": []},
+  "second_ear": {"file": "ear2.onnx", "bytes": 49032, "sha256": "ae6c225987c2e359b7242cd5e17ac8f081df4abd5476977ea4d634a1aec3c6aa", "device": "cpu", "threads": 0, "inputs": ["wav16", "xvector"], "outputs": ["voice", "guess"], "free": []},
+  "fit": {"file": "fit.onnx", "bytes": 815135, "sha256": "3885ba78bd9197f324085dbe17024a2eff0c6a08081d4470ccdceae93b68eca4", "device": "cpu", "threads": 0, "inputs": ["u", "latent", "source", "xvector", "voice"], "outputs": ["alike", "slope", "g"], "free": []}
 }

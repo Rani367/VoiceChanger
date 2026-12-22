@@ -597,6 +597,8 @@ pub enum WindowCommand {
     /// Ask for the clipboard; it comes back as [`Event::Commit`].
     Paste,
     Title(String),
+    /// Draws everything this much larger than the system asks for.
+    Zoom(f32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -628,6 +630,8 @@ pub struct Ui {
     /// The window in logical pixels, and device pixels per logical pixel.
     pub size: Vec2,
     pub scale: f32,
+    /// How much of `scale` is the user's wish, see [`WindowCommand::Zoom`]. What the system draws is not larger.
+    pub zoom: f32,
     /// Seconds on the animation clock, and since the last frame.
     pub time: f64,
     pub dt: f32,
@@ -676,6 +680,8 @@ pub struct Ui {
     pub(crate) toasts: Vec<crate::widgets::ToastState>,
     tip: Option<Tip>,
     tip_shown: f64,
+    /// Pressed while the pointer stays on it: it has said enough.
+    tip_spent: Option<Id>,
     again: bool,
     moving: bool,
     wake: Option<f64>,
@@ -685,6 +691,9 @@ pub struct Ui {
     commands: Vec<WindowCommand>,
     access: Vec<(NodeId, AxNode)>,
     access_on: bool,
+    /// Every line of text of the last frame and where it was drawn, for checks of what can be read.
+    /// Only kept together with the accessibility tree.
+    runs: Vec<(String, Rect)>,
     last_focus: Option<Id>,
 }
 
@@ -693,6 +702,7 @@ impl Ui {
         Ui {
             size: vec2(800.0, 600.0),
             scale: 1.0,
+            zoom: 1.0,
             time: 0.0,
             dt: 0.0,
             period: 1.0 / 60.0,
@@ -729,6 +739,7 @@ impl Ui {
             toasts: Vec::new(),
             tip: None,
             tip_shown: -10.0,
+            tip_spent: None,
             again: false,
             moving: false,
             wake: None,
@@ -738,6 +749,7 @@ impl Ui {
             commands: Vec::new(),
             access: Vec::new(),
             access_on: false,
+            runs: Vec::new(),
             last_focus: None,
         }
     }
@@ -1017,6 +1029,10 @@ impl Ui {
             .iter()
             .any(|k| matches!(k, crate::input::Key::Character(s) if s.chars().flat_map(char::to_lowercase).eq([c])))
     }
+    /// The same for a key with a name, such as Space.
+    pub fn holds_key(&self, key: crate::input::NamedKey) -> bool {
+        self.held.contains(&crate::input::Key::Named(key))
+    }
     pub fn focused(&self) -> Option<Id> {
         self.focus
     }
@@ -1028,6 +1044,10 @@ impl Ui {
             self.focus = id;
             self.moving = true;
         }
+    }
+    /// Whether a sheet or a menu is open: it has the pointer and the keyboard to itself.
+    pub fn covered(&self) -> bool {
+        self.hits.iter().any(|h| h.modal)
     }
     /// Whether the last input came from the keyboard.
     pub fn on_keyboard(&self) -> bool {
@@ -1053,7 +1073,12 @@ impl Ui {
 
     /// Shows `text` near the element when the pointer rests on it or the keyboard reaches it.
     pub fn tooltip(&mut self, r: &Response, text: impl Into<String>) {
-        let wanted = (r.hovered && !r.pressed) || r.focus_visible;
+        if r.pressed || r.clicked {
+            self.tip_spent = Some(r.id)
+        } else if !r.hovered && self.tip_spent == Some(r.id) {
+            self.tip_spent = None
+        }
+        let wanted = (r.hovered || r.focus_visible) && self.tip_spent != Some(r.id);
         let known = self.tip.as_ref().is_some_and(|t| t.id == r.id);
         if wanted && !known {
             self.tip = Some(Tip { id: r.id, text: text.into(), since: self.time });
@@ -1468,6 +1493,7 @@ impl Ui {
         self.hits.clear();
         self.order.clear();
         self.access.clear();
+        self.runs.clear();
         self.before = std::mem::take(&mut self.visual);
         scene.begin((self.size.x * self.scale).round() as u32, (self.size.y * self.scale).round() as u32, self.scale);
         let mut text = self.text.take().unwrap_or_default();
@@ -1476,6 +1502,10 @@ impl Ui {
         let window = rect(0.0, 0.0, self.size.x, self.size.y);
         let mut top = Vec::new();
         for (index, (root, modal)) in std::mem::take(&mut self.roots).into_iter().enumerate() {
+            if modal {
+                // What lies behind it is out of reach for the pointer, and so it is for a screen reader.
+                top.clear()
+            }
             let at = Place { origin: Vec2::ZERO, hit: None, clip: window, root: index, modal };
             self.place_node(&mut nodes, root, at, &mut p, &mut top);
         }
@@ -1598,6 +1628,9 @@ impl Ui {
                     }
                     if let Some((s, style, fill)) = el.content.take() {
                         let truncate = el.truncate;
+                        if self.access_on && p.opacity() > 0.0 && at.clip.contains(visual.origin()) && at.clip.contains(vec2(visual.right(), visual.bottom())) {
+                            self.runs.push((s.to_string(), visual))
+                        }
                         self.place_text(p, &s, &style, fill, own, truncate);
                     }
                     let mut kids = std::mem::take(&mut node.children);
@@ -1795,6 +1828,17 @@ impl Ui {
             Some((_, root)) => root.set_label(title),
             None => nodes.push((NodeId(0), AxNode::new(Role::Window))),
         }
+        // Children come before their parent. Without what lies behind a sheet.
+        let mut known: std::collections::HashSet<NodeId> = [NodeId(0)].into();
+        let mut kept = Vec::with_capacity(nodes.len());
+        for (id, n) in nodes.into_iter().rev() {
+            if known.contains(&id) {
+                known.extend(n.children().iter().copied());
+                kept.push((id, n))
+            }
+        }
+        kept.reverse();
+        let nodes = kept;
         let focus = self.focus.map(|f| NodeId(f.0)).filter(|f| nodes.iter().any(|n| n.0 == *f));
         accesskit::TreeUpdate {
             nodes,
@@ -1811,6 +1855,11 @@ impl Ui {
     /// Every element with this accessible name.
     pub fn rects(&self, label: &str) -> Vec<Rect> {
         self.access.iter().filter(|n| n.1.label() == Some(label)).map(|n| self.rect(Id(n.0.0))).collect()
+    }
+
+    /// Every line of text on screen, and where it is.
+    pub fn texts(&self) -> &[(String, Rect)] {
+        &self.runs
     }
 
     /// Every accessible name on screen.

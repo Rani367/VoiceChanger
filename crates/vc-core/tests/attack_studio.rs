@@ -62,6 +62,15 @@ fn restart(mut r: Rig) -> Rig {
     r
 }
 
+/// How large the interface is drawn is remembered.
+#[test]
+fn the_size_of_the_interface_is_remembered() {
+    let mut r = Rig::new();
+    r.send(SetSize(vc_core::state::Size::Larger));
+    r.run(0.1);
+    assert_eq!(restart(r).state().size, vc_core::state::Size::Larger);
+}
+
 // ---- recording ----------------------------------------------------------------------------------------
 
 /// Stop and start again at once: the end of the first recording must not end the second.

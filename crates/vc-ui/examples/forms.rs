@@ -7,7 +7,7 @@ use vc_ui::{
     render::{Gpu, Renderer},
     scene::Scene,
     text::TextSystem,
-    voice::{Pose, VoiceArt, look},
+    voice::{Blob, Pose, VoiceArt, look},
 };
 use voices::VOICES;
 
@@ -43,6 +43,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         p.text(VOICES[i].line, &type_::SMALL, cell.origin() + vec2(12.0, 306.0), WHITE.alpha(0.8));
     }
     r.capture(&mut scene, &mut text, 0.0)?.save(dir.join("bodies.png"))?;
+
+    // Two voices come closer to a third until they are one.
+    scene.begin(2400, 1600, 2.0);
+    let mut p = Painter::new(&mut scene, &mut text);
+    for (n, far) in [185.0, 150.0, 132.0, 112.0, 85.0, 40.0].into_iter().enumerate() {
+        let cell = rect((n % 3) as f32 * 400.0, (n / 3) as f32 * 400.0, 400.0, 400.0);
+        let (c, pose) = (cell.center(), Pose { live: 0.6, slow: 3.0, presence: 1.0, ..Default::default() });
+        art.paint_room(&mut p, cell, &looks[18], &pose, c, 80.0);
+        let blob = |i: usize, center, radius| Blob { look: looks[i], pose, center, radius };
+        let near = [blob(18, c, 80.0), blob(3, c + vec2(-0.82, -0.5) * far, 42.0), blob(33, c + vec2(0.7, 0.75) * far, 34.0)];
+        art.paint_flow(&mut p, &near, 40.0);
+    }
+    r.capture(&mut scene, &mut text, 0.0)?.save(dir.join("flow.png"))?;
     println!("GPU ms: {:?}", r.gpu_times);
     Ok(())
 }

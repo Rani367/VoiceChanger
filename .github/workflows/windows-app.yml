@@ -1,0 +1,199 @@
+# The whole app on real Windows: every test, the installer, the installed app at rest, its pictures, and the voice engine's graph for
+# graphics cards on Microsoft's software adapter. The voices are random numbers here (tools/ml/pc/stand_in.py); the real ones never
+# leave the developer's computer. docs/windows-first-hour.md says how to put them in.
+#
+# By hand, because it takes most of an hour: gh workflow run windows-app.yml, or push to the branch windows-app. A line
+# "parts: tests app gpu pictures" in the message of the newest commit runs only those.
+name: windows-app
+on:
+  push:
+    branches: [windows-app]
+  workflow_dispatch:
+    inputs:
+      parts:
+        description: tests, app, gpu, pictures (empty for all)
+        default: ""
+concurrency:
+  group: windows-app
+  cancel-in-progress: true
+permissions:
+  contents: read
+  actions: read # to load the ONNX Runtime that another workflow built
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+  ORT_DISABLE_TELEMETRY: 1
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: What to do, and with what
+        id: do
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+          WANTED: ${{ inputs.parts }}
+        run: |
+          $line = [regex]::Match($env:MESSAGE, '(?m)^parts:(.*)$').Groups[1].Value
+          $parts = ("$env:WANTED $line" -split '[\s,]+' | Where-Object { $_ })
+          if (-not $parts) { $parts = 'tests', 'app', 'gpu', 'pictures' }
+          foreach ($p in 'tests', 'app', 'gpu', 'pictures') { "$p=$(($parts -contains $p).ToString().ToLower())" >> $env:GITHUB_OUTPUT }
+          "parts: $parts"
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors | Format-List
+          Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion | Format-List
+          Get-Item "$env:WINDIR\System32\DirectML.dll", "$env:WINDIR\System32\d3d10warp.dll" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name) $($_.VersionInfo.FileVersion)" }
+          "session $((Get-Process -Id $PID).SessionId)"
+
+      - name: Read the scripts before anything takes long
+        run: |
+          foreach ($f in Get-ChildItem packaging/windows/*.ps1) {
+            $errors = $null
+            [Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors) | Out-Null
+            $errors | ForEach-Object { "::error::$($f.Name) line $($_.Extent.StartLineNumber): $($_.Message)" }
+            if ($errors) { exit 1 }
+          }
+          # The installer with any program and any files, only to see that Inno Setup understands it.
+          New-Item -ItemType Directory -Force try/parts, try/models/rvc | Out-Null
+          Copy-Item $env:WINDIR/System32/curl.exe try/voice-changer.exe
+          Set-Content try/parts/a.txt, try/models/rvc/weights.bin a
+          foreach ($more in @("/DModels=$PWD\try\models"), @('/DLabel=test')) {
+            & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp /DArch=x64 "/DBinDir=$PWD\try" "/DParts=$PWD\try\parts" @more "/O$PWD\try" packaging\windows\setup.iss
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          Get-ChildItem try/*.exe | ForEach-Object Name
+          Remove-Item try -Recurse
+
+      - name: Load the ONNX Runtime that reports nothing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $run = gh run list --workflow onnxruntime.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId'
+          if (-not $run) { throw "the workflow onnxruntime has not succeeded yet" }
+          gh run download $run --name onnxruntime-windows-x64 --dir vendor/onnxruntime/windows-x64
+          Get-ChildItem vendor/onnxruntime/windows-x64 | ForEach-Object { "{0,12:N0}  {1} {2}" -f $_.Length, $_.Name, $_.VersionInfo.ProductVersion }
+
+      - name: Make random voices, and references for the tests
+        run: |
+          python -m pip install -q numpy==2.5.5 onnx==1.24.0
+          python tools/ml/pc/stand_in.py fill stand-in
+          python tools/ml/pc/stand_in.py speech speech.wav
+          python tools/ml/pc/golden.py testdata/golden
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          # A part would leave half a cache, and that one would stay.
+          save-if: ${{ steps.do.outputs.tests == 'true' && steps.do.outputs.app == 'true' }}
+
+      # ---- tests ----
+      - name: Fetch openly licensed speech for the tests
+        if: steps.do.outputs.tests == 'true'
+        run: |
+          Get-Content testdata/public-speech.txt | Where-Object { $_ -notmatch '^#' } | ForEach-Object -ThrottleLimit 6 -Parallel {
+            $sha, $dest, $url = $_ -split '  '
+            New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
+            curl.exe -sSfL --retry 4 -o $dest $url
+            if ($sha -ne 'None' -and (Get-FileHash $dest).Hash -ne $sha) { Write-Error "wrong content: $dest" }
+          }
+      - name: Every test of the workspace
+        id: tests
+        if: steps.do.outputs.tests == 'true'
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          # Two tests compare with vectors that hold a recording of a person and stay on the developer's computer.
+          $left = 'spectra_match_the_networks_own', 'silence_gate_matches_the_reference'
+          cargo test --workspace --profile ci --no-fail-fast -- --show-output ($left | ForEach-Object { '--skip', $_ }) 2>&1 | Tee-Object out/tests.txt | Select-String -Pattern '^(test |test result|\s+Running|error|warning: unused|failures:|thread )' | ForEach-Object Line
+          $code = $LASTEXITCODE
+          $said = Get-Content out/tests.txt
+          $skipped = @(); $name = ''
+          foreach ($line in $said) {
+            if ($line -match '^---- (\S+) stdout ----$') { $name = $Matches[1] }
+            elseif ($line -cmatch 'SKIPPED' -and $name) { $skipped += "$name  ($($line.Trim()))"; $name = '' }
+          }
+          $skipped += $left | ForEach-Object { "$_  (its reference holds a recording)" }
+          $passed = ($said | Select-String '^test result: .* (\d+) passed' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value } | Measure-Object -Sum).Sum
+          $failed = @($said | Select-String '^test (\S+) \.\.\. FAILED' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+          $text = @("### Tests on Windows", "", "$passed passed, $($failed.Count) failed. Of the passed ones, $($skipped.Count - $left.Count) said that they could not test anything here:", "", '```') + ($skipped | Sort-Object -Unique) + '```'
+          if ($failed) { $text += 'Failed:', '```', $failed, '```' }
+          $text | Tee-Object out/skipped.txt
+          $text >> $env:GITHUB_STEP_SUMMARY
+          exit $code
+      - name: Tests that touch this machine
+        if: always() && steps.do.outputs.tests == 'true' && steps.tests.outcome != 'skipped'
+        run: cargo test --profile ci -p voice-changer --lib -- --ignored --show-output the_real_package the_login_entry
+
+      # ---- the graph for graphics cards ----
+      - name: The voice on the software adapter
+        id: gpu
+        if: always() && steps.do.outputs.gpu == 'true'
+        env:
+          VC_MODELS: ${{ github.workspace }}\stand-in
+          VC_CACHE: ${{ github.workspace }}\cache-gpu
+          VC_SOFTWARE_GRAPHICS: 1
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          cargo test --profile ci -p vc-voice --test graphics --no-fail-fast -- --nocapture --test-threads 1 2>&1 | Tee-Object out/graphics.txt
+          $code = $LASTEXITCODE
+          cargo test --profile ci -p vc-voice --test graphics -- --nocapture --ignored a_lost_device 2>&1 | Tee-Object -Append out/graphics.txt
+          exit ($code + $LASTEXITCODE)
+
+      # ---- pictures ----
+      - name: Draw the app
+        if: always() && steps.do.outputs.pictures == 'true'
+        run: |
+          foreach ($set in 'shots', 'shots_first', 'shots_places') {
+            Measure-Command { cargo run --profile ci -p voice-changer --example $set -- out/pictures large '@1' 2>&1 | Out-Host; if ($LASTEXITCODE -ne 0) { throw "$set failed" } } | ForEach-Object { "$set took $([int]$_.TotalSeconds) s" }
+          }
+          cargo run --profile ci -p voice-changer --example shots -- out/pictures small '@2' live sound settings guide 2>&1 | Out-Host
+
+      # ---- the app ----
+      - name: Build the program and both installers
+        id: build
+        if: always() && steps.do.outputs.app == 'true'
+        run: |
+          # First what the start-up test compares with: the sound that the processor makes of the random voices.
+          packaging/windows/build.ps1 -Models stand-in -Tools
+          Remove-Item out/voice-changer-*.exe
+          New-Item -ItemType Directory -Force check | Out-Null
+          $env:VC_MODELS = "$PWD\stand-in"; $env:VC_CACHE = "$PWD\cache-app"
+          & target/x86_64-pc-windows-msvc/release/examples/convert_live.exe --make-check speech.wav --to check
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python tools/ml/pc/stand_in.py check stand-in check
+          packaging/windows/build.ps1 -Models stand-in -NoBuild
+          packaging/windows/build.ps1 -Models stand-in -NoBuild -Beside
+      - name: Install it, watch it, remove it
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          $setup = Get-ChildItem out/voice-changer-*.exe | Where-Object Name -notlike '*beside*'
+          packaging/windows/check.ps1 -Setup $setup.FullName -Sound speech.wav
+          Get-Content out/windows-check/result.txt | ForEach-Object { "    $_" } >> $env:GITHUB_STEP_SUMMARY
+          exit $LASTEXITCODE
+      - name: The start-up test without a graphics card, and the installer that looks for voices beside it
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          $env:VC_MODELS = "$PWD\stand-in"; $env:VC_CACHE = "$PWD\cache-test"; $env:VC_ONNXRUNTIME = "$PWD\out\windows-x64\onnxruntime.dll"
+          & out/windows-tools/voice-test.exe --test
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-reports
+          path: |
+            out/*.txt
+            out/pictures
+            out/windows-check
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.build.outcome == 'success'
+        with:
+          name: windows-installer
+          path: |
+            out/voice-changer-*beside*.exe
+            out/windows-tools
+          retention-days: 30

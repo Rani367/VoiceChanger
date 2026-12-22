@@ -119,6 +119,11 @@ impl Query {
     }
 }
 
+/// Those of `some` that exist, the closest to the user first.
+pub fn nearest(voices: &[Arc<Voice>], me: &Personal, some: &[VoiceId]) -> Vec<VoiceId> {
+    Query::default().run(voices, me).into_iter().filter(|v| some.contains(v)).collect()
+}
+
 /// Voices for the first listening: the nearest human ones, with both sorts of voice among them.
 pub fn starters(voices: &[Arc<Voice>], me: &Personal, count: usize) -> Vec<VoiceId> {
     let human = Query { kind: Some(Kind::Human), ..Default::default() }.run(voices, me);

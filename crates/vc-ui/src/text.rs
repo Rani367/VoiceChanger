@@ -419,13 +419,14 @@ fn shape(
         builder.push_default(p);
     }
     let mut layout = builder.build(text);
-    layout.break_all_lines(max_width);
     let align = match style.align {
         Align::Start => Alignment::Start,
         Align::Center => Alignment::Center,
         Align::End => Alignment::End,
     };
+    // Counts for the lines that are broken after it.
     layout.set_alignment(align, AlignmentOptions::default());
+    layout.break_all_lines(max_width);
     TextLayout {
         size: vec2(layout.width(), layout.height()),
         baseline: layout.first_baseline().unwrap_or(0.0),

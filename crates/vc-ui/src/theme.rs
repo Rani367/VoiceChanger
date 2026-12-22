@@ -46,7 +46,7 @@ impl Theme {
             hairline: WHITE.alpha(0.11),
             good: Color::lch(0.80, 0.16, 150.0),
             warn: Color::lch(0.84, 0.15, 80.0),
-            bad: Color::lch(0.72, 0.18, 25.0),
+            bad: Color::lch(0.74, 0.17, 25.0),
         }
     }
 

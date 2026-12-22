@@ -15,8 +15,9 @@ pub struct ImageId(pub(crate) u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShaderId(pub(crate) u32);
 
-/// Sixteen vectors for a custom shader to interpret.
-pub type Params = [[f32; 4]; 16];
+/// Vectors for a custom shader to interpret: enough for eight voices that flow into each other.
+pub const PARAMS: usize = 96;
+pub type Params = [[f32; 4]; PARAMS];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fill {
