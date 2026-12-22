@@ -48,7 +48,7 @@ fn the_graph_never_allocates() {
     let path = |i: usize, step: usize| {
         let mut e = studio.live_larger(Quality::Balanced, step).unwrap().unwrap();
         e.set_voice(&voices[i]).unwrap();
-        Box::new(Path::new(e, Spec { quality: Quality::Balanced, step }, voices[i].info.id.clone(), HOP, health.clone()))
+        Box::new(Path::new(e, Spec { quality: Quality::Balanced, step, round: 0 }, voices[i].clone(), HOP, health.clone()))
     };
     let colour = |i: usize| {
         let all = chain::characters();
@@ -63,10 +63,21 @@ fn the_graph_never_allocates() {
         events.push((i * 100 + 70, Some(ToGraph::Clean(Box::new(Fx(chain::clean([Cleanup::Off, Cleanup::Strong][i % 2], 0.0, HOP)))))));
         events.push((i * 100 + 75, Some(ToGraph::Adjust(Shape { size: 0.3, breath: 0.6, ..Default::default() }, 0.3))));
         events.push((i * 100 + 80, Some(ToGraph::Stop(None))));
+        // Another voice in the engine that is there, with a colour of its own and without, and one that it refuses.
+        let mut stranger = (*voices[i]).clone();
+        stranger.data.engine = "another".into();
+        for (at, voice, own) in [(45, voices[11 - i].clone(), true), (50, voices[i].clone(), false), (90, Arc::new(stranger), true)] {
+            events.push((i * 100 + at, Some(ToGraph::Change { voice, params: Params::default(), colour: own.then(|| colour(i + 1)) })));
+        }
+    }
+    // Every other engine takes more time without another one.
+    studio.knobs.elastic.store(true, Relaxed);
+    for i in 0..10 {
+        events.push((i * 100 + 30, Some(ToGraph::Step(i % 3))));
     }
     link.controls.hear.store(true, Relaxed);
     let x = speech(140.0, 11.0, 0.3, 1);
-    let (mut a, mut b, mut back, mut times) = ([0.0; HOP], [0.0; HOP], 0, Vec::new());
+    let (mut a, mut b, mut back, mut stepped, mut times) = ([0.0; HOP], [0.0; HOP], 0, 0, Vec::new());
     for (k, hop) in x.as_chunks::<HOP>().0.iter().enumerate() {
         for (at, m) in &mut events {
             if *at == k && let Some(m) = m.take() {
@@ -88,10 +99,11 @@ fn the_graph_never_allocates() {
         WATCHED.set(false);
         times.push(t.elapsed());
         // Freed here, on the control side.
-        back += link.from.try_iter().filter(|m| !matches!(m, FromGraph::Howl)).count();
+        back += link.from.try_iter().inspect(|m| stepped += matches!(m, FromGraph::Stepped(_, true)) as usize).filter(|m| !matches!(m, FromGraph::Howl | FromGraph::Stepped(..))).count();
     }
+    assert!(stepped >= 8, "{stepped} changes of the delay");
     assert_eq!(COUNT.get(), 0, "allocations or frees on the audio thread");
-    assert!(back >= 30, "{back} parts came back");
+    assert!(back >= 60, "{back} parts came back");
     times.sort();
     let mean = times.iter().sum::<std::time::Duration>() / times.len() as u32;
     println!("everything but the neural voice, per 10 ms: mean {mean:?}, 99 % {:?}, slowest {:?}", times[times.len() * 99 / 100], times[times.len() - 1]);

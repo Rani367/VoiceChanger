@@ -58,11 +58,109 @@ fn going_live_and_stopping() {
     assert_eq!((s.live.silent, s.live.delay_ms, s.strip), (None, None, [Light::Dark; 3]));
 }
 
-/// The old voice speaks while the new one loads, and the change has neither a gap nor a click.
+/// The engine that speaks takes over the new voice: heard within its delay, without a gap, a click or another engine.
 #[test]
-fn changing_the_voice_is_seamless() {
+fn changing_the_voice_is_instant() {
+    let mut r = Rig::new();
+    r.say(hum(120));
+    r.go_live(3);
+    r.settle();
+    // Nothing can be loaded from now on.
+    r.knobs.fail.store(true, Relaxed);
+    let built = r.knobs.built.load(Relaxed);
+    let delay = r.state().live.delay_ms.unwrap() as usize * 48;
+    r.forget();
+    r.send(Choose(voice(7)));
+    r.run(0.04);
+    let s = r.state();
+    assert_eq!((s.live.voice.clone(), s.live.loading.clone(), s.live.silent), (Some(voice(7)), None, None));
+    r.run(1.0);
+    let x = r.others();
+    // Two looks of the control thread at most, and the delay of the way.
+    let heard = x.as_chunks::<480>().0.iter().position(|c| amplitude(c, ToneStudio::tone(7)) > 2.0 * amplitude(c, ToneStudio::tone(3))).unwrap() * 480;
+    assert!(heard < delay + 2 * 960, "after {} ms, the delay is {} ms", heard / 48, delay / 48);
+    let after = &x[x.len() - 9600..];
+    assert_eq!((who(after), longest_silence(&x) < 0.002), (Some(7), true));
+    // Not steeper than the higher tone alone. The loudness still drifts a little, so every 10 ms are judged by theirs.
+    let steep = |x: &[f32]| x.as_chunks::<480>().0.iter().map(|c| steepest(c) / level::rms(c)).fold(0.0, f32::max);
+    assert!(steep(&x) < 1.1 * steep(after), "{} against {}", steep(&x), steep(after));
+
+    // Running through the library: every voice at once, and the last one stays.
+    for i in [1, 2, 4, 5, 6, 8, 0, 9, 10, 11, 2, 8] {
+        r.send(Choose(voice(i)));
+        r.run(0.04);
+        assert_eq!((r.state().live.voice.clone(), r.state().live.loading.clone()), (Some(voice(i)), None));
+    }
+    r.run(0.4);
+    let x = r.others();
+    assert!(longest_silence(&x) < 0.002 && who(&x[x.len() - 4800..]) == Some(8));
+    assert_eq!((r.knobs.built.load(Relaxed), r.manual.jobs()), (built, 0));
+
+    // A voice with a character and a shape of its own brings them along, and they leave with it.
+    r.send(SetShape(vc_core::chain::Shape { brightness: 1.0, ..Default::default() }));
+    r.send(SetCharacter(Some(vc_core::chain::Character { id: "robot".into(), amount: 1.0 })));
+    r.run(1.0);
+    r.forget();
+    let pure = |x: &[f32], i: usize| amplitude(x, ToneStudio::tone(i)) / (level::rms(x) as f64 * 2f64.sqrt());
+    for (i, plain) in [(4, true), (8, false), (5, true)] {
+        r.send(Choose(voice(i)));
+        r.until("the other voice", |s| s.live.voice == Some(voice(i)) && s.live.loading.is_none());
+        r.run(0.5);
+        r.forget();
+        r.run(0.3);
+        let p = pure(&r.others(), i);
+        assert_eq!(p > 0.99, plain, "voice {i} is {p} pure");
+    }
+    assert_eq!(r.knobs.built.load(Relaxed), built);
+
+    // The way back after a stop is as short.
+    r.send(Power(false));
+    r.run(0.5);
+    r.send(Choose(voice(9)));
+    r.run(0.1);
+    assert_eq!(r.state().live.loading, None, "nothing has to be loaded");
+    r.forget();
+    r.send(Power(true));
+    r.run(0.8);
+    let x = r.others();
+    assert_eq!(x.as_chunks::<4800>().0.iter().filter_map(|c| who(c)).find(|i| *i != 9), None, "the voice before is not heard again");
+    assert_eq!((who(&x[x.len() - 9600..]), r.knobs.built.load(Relaxed)), (Some(9), built));
+}
+
+/// An engine that changes its voice itself can still refuse one. Then the old one goes on, as after every failure.
+#[test]
+fn a_voice_that_the_engine_refuses() {
     let mut r = Rig::new();
     r.say(hum(60));
+    r.go_live(3);
+    r.settle();
+    r.forget();
+    r.knobs.rigid.store(true, Relaxed);
+    r.knobs.fail.store(true, Relaxed);
+    r.send(Choose(voice(7)));
+    r.until("reported", |s| s.notices.iter().any(|n| matches!(n.problem, Problem::ModelDamaged(_))));
+    r.run(0.5);
+    let (s, x) = (r.state(), r.others());
+    assert_eq!((s.live.voice.clone(), s.live.loading.clone(), s.sound.as_ref().map(|s| s.voice.clone())), (Some(voice(3)), None, Some(voice(3))));
+    assert!(who(&x) == Some(3) && longest_silence(&x) < 0.002);
+    // With another engine it works.
+    r.knobs.fail.store(false, Relaxed);
+    r.send(Choose(voice(7)));
+    r.until("exchanged", |s| s.live.voice == Some(voice(7)) && s.live.loading.is_none());
+    r.run(0.5);
+    r.forget();
+    r.run(0.3);
+    assert_eq!(who(&r.others()), Some(7));
+}
+
+/// Engines that cannot change their voice are exchanged. The old voice speaks while the new one loads, and the
+/// change has neither a gap nor a click.
+#[test]
+fn exchanging_engines_is_seamless() {
+    let mut r = Rig::new();
+    r.knobs.rigid.store(true, Relaxed);
+    r.say(hum(60));
+    r.send(SetQuality(Some(vc_voice::Quality::Balanced)));
     r.go_live(3);
     r.knobs.hold(true);
     r.send(SetQuality(Some(vc_voice::Quality::Best)));
@@ -257,6 +355,131 @@ fn overload_raises_the_block_size() {
     r.sim.set_cost(Box::new(|_| 0.0115));
     r.until("no larger one", |s| s.notices.iter().any(|n| matches!(n.problem, Problem::TooSlow { .. })));
     assert_eq!(r.state().live.step, 2);
+}
+
+/// The computer was busy for a while. After a calm minute of speech the delay comes back down by itself, without a
+/// gap; a single hiccup changes nothing.
+#[test]
+fn a_calm_minute_gives_the_delay_back() {
+    let mut r = Rig::new();
+    r.say(speech(140.0, 200.0, 0.3, 1));
+    r.go_live(3);
+    r.settle();
+    let before = r.state().live.delay_ms.unwrap();
+    // One second in which nothing works.
+    r.sim.set_cost(Box::new(|_| 0.02));
+    r.run(1.0);
+    r.sim.set_cost(Box::new(|_| 0.001));
+    r.run(10.0);
+    assert_eq!((r.state().live.step, r.notice(|p| *p == Problem::Overloaded)), (0, None), "one hiccup is no overload");
+
+    r.sim.set_cost(Box::new(|_| 0.02));
+    r.until("more time", |s| s.live.step == 1);
+    r.sim.set_cost(Box::new(|_| 0.001));
+    r.until("exchanged", |s| s.live.delay_ms.is_some_and(|ms| ms > before + 30));
+    assert!(r.notice(|p| *p == Problem::Overloaded).is_some());
+    r.run(50.0);
+    assert_eq!(r.state().live.step, 1);
+    r.until("less delay", |s| s.live.step == 0 && s.live.loading.is_none());
+    r.run(2.0);
+    assert!(r.state().live.delay_ms.unwrap() <= before + 1);
+    r.run(12.0);
+    assert!(r.state().notices.is_empty(), "{:?}", r.state().notices);
+}
+
+/// A game in full screen takes the fast cores away, and the engine needs four times as long as it has. No delay helps
+/// then: say so, do not make it worse, and take the words back when the game is over.
+#[test]
+fn hopeless_overload_costs_no_delay() {
+    let mut r = Rig::new();
+    r.knobs.elastic.store(true, Relaxed);
+    r.knobs.load.store(50, Relaxed);
+    r.say(speech(140.0, 200.0, 0.3, 1));
+    r.go_live(3);
+    r.run(2.0);
+    let before = r.state().live.delay_ms;
+    r.knobs.load.store(400, Relaxed);
+    for _ in 0..250 {
+        r.knobs.late.fetch_add(1, Relaxed);
+        r.run(0.08);
+    }
+    let s = r.state();
+    assert_eq!((s.live.step, s.live.delay_ms, s.live.silent), (0, before, None));
+    assert!(r.notice(|p| matches!(p, Problem::TooSlow { .. })).is_some() && r.notice(|p| *p == Problem::Overloaded).is_none());
+    r.knobs.load.store(50, Relaxed);
+    r.run(12.0);
+    assert_eq!((r.state().live.step, r.state().notices.len()), (0, 0));
+}
+
+/// Engines with threads of their own speak together while they are exchanged, however busy they are: no gap.
+#[test]
+fn a_busy_engine_is_exchanged_without_a_gap() {
+    for (busy, gap) in [(90, false), (0, true)] {
+        let mut r = Rig::new();
+        r.knobs.load.store(busy, Relaxed);
+        // Without threads of its own it computes 90 % of the time on the audio thread, and there is no room for two.
+        r.knobs.spin_us.store(if busy == 0 { 36_000 } else { 0 }, Relaxed);
+        r.say(hum(60));
+        r.go_live(3);
+        r.run(1.0);
+        r.forget();
+        r.send(SetQuality(Some(vc_voice::Quality::Fastest)));
+        r.until("exchanged", |s| s.live.loading.is_none() && s.quality.now == vc_voice::Quality::Fastest);
+        r.run(0.5);
+        let silent = longest_silence(&r.others());
+        assert_eq!(silent > 0.01, gap, "{silent} s of silence, {busy} % busy");
+    }
+}
+
+/// An engine that can take more time by itself does so at once: no other engine on a computer that is busy already,
+/// one short silence, and in a pause of the speech when the time is given back.
+#[test]
+fn more_time_for_the_engine_that_speaks() {
+    let mut r = Rig::new();
+    r.knobs.elastic.store(true, Relaxed);
+    r.say(speech(140.0, 400.0, 0.3, 1));
+    r.go_live(3);
+    r.settle();
+    r.knobs.fail.store(true, Relaxed);
+    let (before, built) = (r.state().live.delay_ms.unwrap(), r.knobs.built.load(Relaxed));
+    let late = |r: &mut Rig, seconds: f64| {
+        for _ in 0..(seconds / 0.08) as usize {
+            r.knobs.late.fetch_add(1, Relaxed);
+            r.run(0.08);
+        }
+    };
+    late(&mut r, 1.2);
+    r.run(8.0);
+    late(&mut r, 0.1);
+    r.run(8.0);
+    assert_eq!(r.state().live.step, 0, "two hiccups");
+
+    r.forget();
+    late(&mut r, 2.6);
+    let s = r.state();
+    assert_eq!((s.live.step, s.live.loading.clone(), s.live.silent), (1, None, None));
+    assert_eq!(s.live.delay_ms, Some(before + 40));
+    assert!(steepest(&r.others()) < 0.25);
+    // Still not enough.
+    late(&mut r, 2.6);
+    r.run(0.1);
+    assert_eq!((r.state().live.step, r.state().live.delay_ms), (2, Some(before + 80)));
+    // There is no third step in this engine, and no other engine: say so, and go on.
+    late(&mut r, 3.0);
+    r.run(0.5);
+    let s = r.state();
+    assert_eq!((s.live.step, s.live.voice.clone(), s.live.silent), (2, Some(voice(3)), None), "{:?}", s.notices);
+
+    r.run(40.0);
+    assert_eq!(r.state().live.step, 2, "not before a minute");
+    r.until("one back", |s| s.live.step == 1);
+    r.run(40.0);
+    assert_eq!(r.state().live.step, 1, "one at a time");
+    r.until("both back", |s| s.live.step == 0);
+    r.run(1.0);
+    r.forget();
+    r.run(1.0);
+    assert_eq!((r.state().live.delay_ms, who(&r.others()), r.knobs.built.load(Relaxed)), (Some(before), Some(3), built));
 }
 
 // ---- microphone ---------------------------------------------------------------------------------

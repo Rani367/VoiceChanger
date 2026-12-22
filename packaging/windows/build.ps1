@@ -61,6 +61,10 @@ if (-not $NoBuild) {
             if ($LASTEXITCODE -ne 0) { throw 'The tools were not built.' }
             cargo build --release --locked --package vc-audio --bin vc-audio-tool --target $Target
             if ($LASTEXITCODE -ne 0) { throw 'The tools were not built.' }
+            # A test is a program, too. Cargo tells where it put it.
+            $said = cargo test --no-run --release --locked --package vc-voice --test graphics --target $Target --message-format json
+            if ($LASTEXITCODE -ne 0) { throw 'The tools were not built.' }
+            $cards = ($said | ConvertFrom-Json | Where-Object { $_.executable -and $_.target.name -eq 'graphics' }).executable
         }
     } finally {
         Pop-Location
@@ -124,5 +128,6 @@ if ($Tools) {
     New-Item -ItemType Directory -Force $kit | Out-Null
     Copy-Item "$release\examples\voice_changer.exe" "$kit\voice-test.exe"
     Copy-Item "$release\vc-audio-tool.exe" "$kit\sound-test.exe"
+    if ($cards) { Copy-Item $cards "$kit\graphics-test.exe" }
 }
 Get-ChildItem "$out\voice-changer-*.exe" | Sort-Object LastWriteTime | ForEach-Object { "{0}  {1:N0} MB  {2}" -f $_.Name, ($_.Length / 1MB), (Get-FileHash $_).Hash }

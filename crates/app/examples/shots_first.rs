@@ -214,6 +214,21 @@ const SHOTS: &[(&str, bool, Plugged, Act)] = &[
         copied(b);
         b.run(1.2);
     }),
+    ("copy-making", false, ALL, |b| {
+        copied(b);
+        b.run(1.0);
+        b.knobs.slow.store(true, std::sync::atomic::Ordering::Relaxed);
+        b.click("Make the voice");
+        b.until("begun", |s| s.cloning.as_ref().is_some_and(|c| c.made > 0.0));
+        b.run(1.6);
+    }),
+    ("copy-page", false, ALL, |b| {
+        copied(b);
+        b.run(1.0);
+        b.click("Make the voice");
+        b.until("made", |s| s.cloning.is_none());
+        b.run(4.0);
+    }),
     ("copy-refused", false, ALL, |b| {
         copy(b);
         b.say(speech(190.0, 2.0, 0.4, 1));
@@ -228,7 +243,7 @@ const SHOTS: &[(&str, bool, Plugged, Act)] = &[
     ("real-mine-page", false, ALL, |b| {
         let parts = vec![(b.voice("Galleon"), 1.0), (b.voice("Canyon"), 0.6), (b.voice("Lullaby"), 0.6)];
         b.send(Command::Blend { parts, name: "Gallaby".into() });
-        b.until("blended", |s| s.library.voices.len() == 116);
+        b.until("blended", |s| s.library.voices.len() == 115);
         open(b);
         b.text("i");
         b.run(1.0);

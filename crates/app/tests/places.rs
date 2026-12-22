@@ -7,7 +7,7 @@ use vc_core::{
     chain::Cleanup,
     codec::Format,
     keys::{Chord, HotAction, HotMode},
-    state::{Choice, MicSetup, Progress, Side, Take},
+    state::{Choice, MicSetup, Progress, Side, Take, Way},
     store::Scratch,
     testing::speech,
 };
@@ -228,6 +228,71 @@ fn many_voices_at_once() {
     b.click("Remove this voice");
     b.run(0.3);
     assert_eq!(take(&b).versions.iter().map(|v| v.sound.voice.clone()).collect::<Vec<_>>(), [b.voice("Osgood")]);
+}
+
+/// Whether these words are somewhere on the page.
+fn says(b: &Bench, words: &str) -> bool {
+    b.h.ui.texts().iter().any(|t| t.0.contains(words))
+}
+/// Presses the left or the right half of a control with two sides.
+fn half(b: &mut Bench, name: &str, right: bool) {
+    let r = b.h.rect(name);
+    b.press_at(vec2(r.x + r.w * if right { 0.75 } else { 0.25 }, r.center().y));
+    b.release();
+    b.run(0.4);
+}
+
+/// The most natural way without being asked, the live one on request, and it is remembered everywhere.
+#[test]
+fn two_ways_to_convert() {
+    let (mut b, dir) = (at(Place::Studio), Scratch::new("ways"));
+    opened(&mut b, &dir, 2.0);
+    b.click("Pick more voices");
+    b.run(0.8);
+    let (natural, live) = (voice_changer::words::way(Way::Natural), voice_changer::words::way(Way::AsLive));
+    assert!(says(&b, natural.0) && says(&b, live.0) && says(&b, natural.1) && !says(&b, live.1));
+    b.click("Osgood, Cavernous");
+    b.click("Try it");
+    b.until("natural", |s| s.takes[0].versions.len() == 1 && done(&s.takes[0]));
+    assert_eq!(take(&b).versions[0].way, Way::Natural);
+    b.run(0.8);
+    assert!(says(&b, "Cavernous") && !says(&b, "Like your live voice"));
+
+    b.click("Pick more voices");
+    b.run(0.8);
+    half(&mut b, "How to convert", true);
+    assert!(says(&b, live.1) && !says(&b, natural.1) && b.state().way == Way::AsLive);
+    b.click("Osgood, Cavernous");
+    b.click("Try it");
+    b.until("as live", |s| s.takes[0].versions.len() == 2 && done(&s.takes[0]));
+    assert_eq!(take(&b).versions[1].way, Way::AsLive);
+    b.until("the new one is heard", |s| s.player.side == Side::Version(1));
+    b.run(0.8);
+    assert!(says(&b, "Like your live voice"));
+
+    // The settings show the same choice, and files follow it.
+    b.shell.view.go(Place::Settings);
+    b.run(0.8);
+    b.click("Go to Quality");
+    b.run(1.2);
+    assert!(says(&b, live.1));
+    b.send(Command::ConvertFiles(vec![noises::talk(dir.path(), "Part", 150.0, 1.0, 1)], b.state().takes[0].versions[0].sound.clone(), Format::Wav));
+    b.until("converted", |s| s.files.len() == 1 && s.files[0].progress == Progress::Done);
+    assert_eq!(b.state().files[0].way, Way::AsLive);
+    half(&mut b, "How to convert", false);
+    assert_eq!(b.state().way, Way::Natural);
+    b.shell.view.go(Place::Studio);
+    b.run(1.0);
+    assert!(says(&b, "Osgood as live, WAV. Done"));
+
+    // Raised very far, the natural way loses what it is chosen for.
+    b.send(Command::Offset(7.0));
+    b.run(0.2);
+    b.click("Convert files");
+    b.run(0.8);
+    assert!(says(&b, "sounds better"));
+    half(&mut b, "How to convert", true);
+    assert!(!says(&b, "sounds better"));
 }
 
 #[test]

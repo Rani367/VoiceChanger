@@ -5,8 +5,8 @@ use crate::{
     codec::{self, Format},
     jobs::Job,
     notice::Problem,
-    render::{Pool, render},
-    state::{FileItem, Progress, Sound},
+    render::{Order, Pool, render},
+    state::{FileItem, Progress, Sound, Way},
 };
 use std::path::PathBuf;
 
@@ -14,7 +14,7 @@ use std::path::PathBuf;
 pub(super) struct Files {
     next: u32,
     job: Option<(u32, Job)>,
-    /// Shared with the takes.
+    /// Shared with the takes and the copies of voices.
     pub engines: Pool,
     /// When engines were last in use.
     used: f64,
@@ -24,6 +24,9 @@ pub(super) struct Files {
 const KEEP: f64 = 60.0;
 
 impl Files {
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
     pub fn shut_down(&self) {
         self.job.iter().for_each(|(_, j)| j.cancel());
     }
@@ -31,11 +34,11 @@ impl Files {
 
 impl App {
     pub(super) fn convert_files(&mut self, paths: Vec<PathBuf>, sound: Sound, format: Format) {
-        let first = self.files.next + 1;
+        let (first, way) = (self.files.next + 1, self.state.way);
         self.files.next += paths.len() as u32;
         self.state.files.edit(|l| {
             let new = paths.into_iter().zip(first..);
-            l.extend(new.map(|(source, id)| FileItem { id, source, sound: sound.clone(), format, progress: Progress::Waiting, result: None }));
+            l.extend(new.map(|(source, id)| FileItem { id, source, sound: sound.clone(), way, format, progress: Progress::Waiting, result: None }));
         });
     }
 
@@ -68,7 +71,7 @@ impl App {
     }
 
     pub(super) fn step_files(&mut self) {
-        if self.running > 0 {
+        if self.converting() {
             self.files.used = self.now;
         } else if self.now - self.files.used > KEEP && !self.files.engines.is_empty() {
             let engines = self.files.engines.clone();
@@ -94,9 +97,12 @@ impl App {
         let work = move |job: &Job| {
             let audio = codec::read(&f.source, |p| job.go_on(0.05 * p))?;
             // The speaker may be anybody, so without enough speech there is no pitch to assume.
-            let y = render(&*studio, &engines, &audio, &voice, &f.sound, cleanup, None, job)?;
-            let stem = f.source.file_stem().unwrap_or_default().to_string_lossy();
-            Ok(codec::export(&out, &format!("{stem} - {}", voice.info.name), &y, f.format, true)?)
+            let order = Order { voice, sound: f.sound, way: f.way, cleanup, user: None, first: false };
+            let y = render(&*studio, &engines, &audio, &order, job)?;
+            let (stem, name) = (f.source.file_stem().unwrap_or_default().to_string_lossy(), &order.voice.info.name);
+            // Somebody who compares the two ways has to tell the files apart.
+            let live = if f.way == Way::AsLive { ", as live" } else { "" };
+            Ok(codec::export(&out, &format!("{stem} - {name}{live}"), &y, f.format, true)?)
         };
         let job = self.spawn("convert file", work, move |app, r| {
             app.files.job = None;

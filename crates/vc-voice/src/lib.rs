@@ -137,6 +137,12 @@ pub trait LiveEngine: Send {
     fn change_voice(&mut self, _voice: &Arc<Voice>) -> Option<usize> {
         None
     }
+    /// The delay of another step of [`Studio::live_larger`], while sound flows and without an allocation or a lock:
+    /// silence of the difference for more, a jump over it for less, both without a click. [`LiveEngine::latency`]
+    /// tells the new delay at once. False: that step needs another engine, and nothing has changed.
+    fn change_step(&mut self, _step: usize) -> bool {
+        false
+    }
     fn set_params(&mut self, params: Params);
     /// `output` arrives zeroed. On any internal fault leave it silent; never copy `input` to it. An engine that
     /// cannot go on panics: the caller drops it and builds a new one.
@@ -180,8 +186,8 @@ pub trait Studio: Send + Sync {
         Vec::new()
     }
     fn live(&self, quality: Quality) -> Result<Box<dyn LiveEngine>>;
-    /// The same quality with a block `step` sizes larger (1, 2, ...): more delay, less load, for a
-    /// machine that cannot keep up. `None` when there is no such size.
+    /// The same quality with more time to compute (`step` is 1, 2, ...), later with larger blocks: more delay, less
+    /// load, for a machine that cannot keep up. `None` when there is no such step.
     fn live_larger(&self, _quality: Quality, _step: usize) -> Result<Option<Box<dyn LiveEngine>>> {
         Ok(None)
     }
@@ -201,6 +207,14 @@ pub trait Studio: Send + Sync {
     }
     /// Conditioning for a new voice from 5 to 30 s of clean speech.
     fn clone_voice(&self, audio: &[f32], rate: u32, info: VoiceInfo) -> Result<Voice>;
+    /// The same for somebody who waits for it, up to a minute: `progress` gets 0..1 and may stop it, which ends in
+    /// [`VoiceError::Cancelled`].
+    fn clone_voice_while(&self, audio: &[f32], rate: u32, info: VoiceInfo, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Voice> {
+        if progress(0.0).is_break() {
+            return Err(VoiceError::Cancelled);
+        }
+        self.clone_voice(audio, rate, info)
+    }
     /// A voice between others. Weights are normalised.
     fn blend(&self, parts: &[(Arc<Voice>, f32)], info: VoiceInfo) -> Result<Voice>;
 }

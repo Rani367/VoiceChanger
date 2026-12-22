@@ -102,6 +102,19 @@ fn files_can_sound_like_the_live_voice() {
     assert_eq!(engine.convert(&x, 48_000, &v, Params::default(), &mut |_| ControlFlow::Break(())), Err(VoiceError::Cancelled));
 }
 
+/// The networks stay open between recordings. Nothing of one may be heard in the next.
+#[test]
+fn every_recording_starts_from_nothing() {
+    let Some(s) = studio() else { return };
+    let (x, v) = (hum(2.0), s.voices());
+    let mut engine = s.file_as_live().unwrap();
+    let mut make = |i: usize, semitones: f32, x: &[f32]| engine.convert(x, 48_000, &v[i], Params { semitones, expression: 0.0 }, &mut |_| ControlFlow::Continue(())).unwrap().audio;
+    let first = make(60, 5.0, &x);
+    let loud: Vec<f32> = x.iter().rev().map(|x| 3.0 * x).collect();
+    make(10, -4.0, &loud);
+    assert!(make(60, 5.0, &x) == first, "the same recording gives the same sound");
+}
+
 #[test]
 fn a_recording_without_speech_makes_no_voice() {
     let Some(s) = studio() else { return };

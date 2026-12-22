@@ -24,7 +24,10 @@ fn rvc() -> Option<(&'static Rvc, MutexGuard<'static, ()>)> {
             return None;
         }
         #[cfg(windows)]
-        card::use_it();
+        if !card::use_it() {
+            println!("SKIPPED: no graphics card");
+            return None;
+        }
         Some(Rvc::open(Runtime::open(places, || {}).unwrap()).unwrap())
     };
     Some((RVC.get_or_init(open).as_ref()?, turn))
@@ -171,6 +174,32 @@ fn the_engine_makes_the_same_sound() {
     }
 }
 
+/// Milliseconds per block of every size at the pace of a microphone, for a real card: `tools/graphics-test.exe` in the folder for a
+/// PC. The start-up test looks at the card only if the processor has too much to do.
+#[test]
+#[ignore = "measures, and proves nothing"]
+fn how_long_a_block_takes() {
+    let Some((rvc, _turn)) = rvc() else { return };
+    let x = talk(5.0);
+    for size in SIZES {
+        let s = rvc.spec().size(size).unwrap();
+        let mut e = rvc.live_with(&Plan { size: size.into(), wait: 2 * s.block, ..plan(Networks::Graphics) }, Options::default()).unwrap();
+        e.warm_up().unwrap();
+        let (mut ms, mut y, start) = (Vec::new(), [0.0; 480], std::time::Instant::now());
+        for (i, x) in x.as_chunks::<480>().0.iter().enumerate() {
+            std::thread::sleep((start + std::time::Duration::from_millis(10 * i as u64)).saturating_duration_since(std::time::Instant::now()));
+            e.process(x, &mut y);
+            // The first results are those of the warm-up.
+            if i >= 4 * s.block && (i + 1) % s.block == 0 && e.times().work() > 0.0 {
+                ms.push((1e3 * e.times().decoder, 1e3 * e.times().work()));
+            }
+        }
+        ms.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let at = |part: f32| ms.get(((ms.len() as f32 - 1.0) * part) as usize).copied().unwrap_or_default();
+        println!("card, {size}: half of the blocks under {:.1} ms, 19 of 20 under {:.1} ms, of {} ms; of the middle one {:.1} ms on the card; {} missed", at(0.5).1, at(0.95).1, 10 * s.block, at(0.5).0, e.misses());
+    }
+}
+
 /// The card goes away in the middle of a word: silence, the engine gives up, and the next one runs on the processor.
 #[test]
 #[cfg(windows)]
@@ -184,7 +213,9 @@ fn a_lost_device_does_not_cost_the_voice() {
         return println!("SKIPPED: no models in {}", places.models.display());
     }
     places.cache = std::env::temp_dir().join(format!("vc-lost-{}", std::process::id()));
-    card::use_it();
+    if !card::use_it() {
+        return println!("SKIPPED: no graphics card");
+    }
     let cache = places.cache.clone();
     // What the start-up test leaves where the card is the best choice.
     let key = {
@@ -252,7 +283,7 @@ mod card {
             Graphics::{
                 Direct3D::D3D_FEATURE_LEVEL_11_0,
                 Direct3D12::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT, D3D12CreateDevice, ID3D12CommandQueue, ID3D12Device, ID3D12Device5},
-                Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4, IDXGIFactory6, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE},
+                Dxgi::{CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6},
             },
             System::LibraryLoader::{GetProcAddress, LoadLibraryW},
         },
@@ -296,14 +327,21 @@ mod card {
         }
     }
 
+    /// The fastest card, or the software adapter if that is wanted.
+    fn adapter() -> windows::core::Result<IDXGIAdapter1> {
+        // SAFETY: plain calls.
+        unsafe {
+            let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            if std::env::var_os("VC_SOFTWARE_GRAPHICS").is_some() { factory.EnumWarpAdapter() } else { factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }
+        }
+    }
+
     fn card() -> &'static Card {
         static CARD: OnceLock<Card> = OnceLock::new();
         CARD.get_or_init(|| {
             // SAFETY: calls as documented; the bindings check every pointer, and the library stays loaded.
             unsafe {
-                let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-                let software = std::env::var_os("VC_SOFTWARE_GRAPHICS").is_some();
-                let adapter: IDXGIAdapter1 = if software { factory.EnumWarpAdapter() } else { factory.cast::<IDXGIFactory6>().unwrap().EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }.unwrap();
+                let adapter = adapter().unwrap();
                 println!("adapter: {}", String::from_utf16_lossy(&adapter.GetDesc1().unwrap().Description).trim_end_matches('\0'));
                 let mut device: Option<ID3D12Device> = None;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
@@ -334,8 +372,12 @@ mod card {
         unsafe { ort::Error::result_from_status((api.SessionOptionsAppendExecutionProvider_DML1)(b.ptr_mut(), card.dml.as_raw(), card.queue.as_raw())) }
     }
 
-    pub fn use_it() {
+    /// False if there is only the software adapter and nobody asked for it.
+    pub fn use_it() -> bool {
         let _ = vc_voice::runtime::OTHER_GRAPHICS.set(add);
+        // SAFETY: plain call.
+        let software = adapter().and_then(|a| unsafe { a.GetDesc1() }).is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        !software || std::env::var_os("VC_SOFTWARE_GRAPHICS").is_some()
     }
 
     /// What a driver crash or a card that is pulled out does to everybody who uses the device.

@@ -100,9 +100,13 @@ jobs:
             curl.exe -sSfL --retry 4 -o $dest $url
             if ($sha -ne 'None' -and (Get-FileHash $dest).Hash -ne $sha) { Write-Error "wrong content: $dest" }
           }
-      - name: Every test of the workspace
+      - name: Build the tests
         id: tests
         if: steps.do.outputs.tests == 'true'
+        run: cargo test --workspace --profile ci --no-run
+      - name: Every test of the workspace
+        if: steps.do.outputs.tests == 'true'
+        timeout-minutes: 30 # a limit here, because a job that is stopped as a whole leaves no log
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
           # Two tests compare with vectors that hold a recording of a person and stay on the developer's computer.
@@ -124,12 +128,13 @@ jobs:
           $text >> $env:GITHUB_STEP_SUMMARY
           exit $code
       - name: Tests that touch this machine
-        if: always() && steps.do.outputs.tests == 'true' && steps.tests.outcome != 'skipped'
+        if: always() && steps.tests.outcome == 'success'
+        timeout-minutes: 8
         run: |
           cargo test --profile ci -p voice-changer --lib -- --ignored --show-output the_login_entry the_real_package
           exit $LASTEXITCODE
       - name: VB-CABLE with its own setup
-        if: always() && steps.do.outputs.tests == 'true' && steps.tests.outcome != 'skipped'
+        if: always() && steps.tests.outcome == 'success'
         continue-on-error: true # this machine is a server, for which the driver was not made
         timeout-minutes: 6
         run: |
@@ -164,6 +169,7 @@ jobs:
       # ---- pictures ----
       - name: Draw the app
         if: always() && steps.do.outputs.pictures == 'true'
+        timeout-minutes: 30
         run: |
           foreach ($set in 'shots', 'shots_first', 'shots_places') {
             Measure-Command { cargo run --profile ci -p voice-changer --example $set -- out/pictures large '@1' 2>&1 | Out-Host; if ($LASTEXITCODE -ne 0) { throw "$set failed" } } | ForEach-Object { "$set took $([int]$_.TotalSeconds) s" }
@@ -187,17 +193,39 @@ jobs:
           packaging/windows/build.ps1 -Models stand-in -NoBuild -Beside
       - name: Install it, watch it, remove it
         if: always() && steps.build.outcome == 'success'
+        timeout-minutes: 15
         run: |
           $setup = Get-ChildItem out/voice-changer-*.exe | Where-Object Name -notlike '*beside*'
           packaging/windows/check.ps1 -Setup $setup.FullName -Sound speech.wav
           Get-Content out/windows-check/result.txt | ForEach-Object { "    $_" } >> $env:GITHUB_STEP_SUMMARY
           exit $LASTEXITCODE
-      - name: The start-up test without a graphics card, and the installer that looks for voices beside it
+      - name: The folder that kit.sh makes, with the small installer
         if: always() && steps.build.outcome == 'success'
+        timeout-minutes: 10
         run: |
-          $env:VC_MODELS = "$PWD\stand-in"; $env:VC_CACHE = "$PWD\cache-test"; $env:VC_ONNXRUNTIME = "$PWD\out\windows-x64\onnxruntime.dll"
-          & out/windows-tools/voice-test.exe --test
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $dir = "$env:LOCALAPPDATA\Programs\Voice Changer"
+          $quiet = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER'
+          function Run($file, $words) { $p = Start-Process $file -ArgumentList $words -PassThru; $null = $p.Handle; if (-not $p.WaitForExit(300000)) { $p.Kill(); return 'no end' }; $p.ExitCode }
+          New-Item -ItemType Directory kit | Out-Null
+          Copy-Item out/voice-changer-*beside*.exe kit/setup.exe
+          $code = Run kit/setup.exe $quiet
+          "without the voices beside it: end code $code"
+          if ($code -eq 0 -or (Test-Path "$dir\voice-changer.exe")) { throw 'it installed an app without voices' }
+          Copy-Item -Recurse stand-in kit/models
+          Set-Content kit/models/rvc/.DS_Store x
+          $code = Run kit/setup.exe ($quiet + '/LOG=out\beside.txt')
+          "with them: end code $code"
+          $there = @(Get-ChildItem "$dir\models" -Recurse -File)
+          $wanted = @(Get-ChildItem stand-in/rvc, stand-in/files -File)
+          "$($there.Count) files of the voices, $($wanted.Count) wanted"
+          if ($code -ne 0 -or $there.Count -ne $wanted.Count) { Get-Content out/beside.txt -Tail 60; exit 1 }
+          # What the user starts in the third step of docs/windows-first-hour.md.
+          Copy-Item -Recurse out/windows-tools kit/tools
+          (Get-Content packaging/windows/measure.cmd) -join "`r`n" | Set-Content 'kit/Measure this PC.cmd' -Encoding ascii
+          Start-Process cmd -ArgumentList '/c ""kit\Measure this PC.cmd" < nul"' -NoNewWindow -Wait
+          Copy-Item 'kit/This PC.txt' out/this-pc.txt
+          if (-not (Select-String -Path out/this-pc.txt -Pattern 'tested in')) { throw 'nothing was measured' }
+          Run "$dir\unins000.exe" ('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

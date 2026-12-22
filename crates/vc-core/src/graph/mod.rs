@@ -17,7 +17,7 @@ pub mod slot;
 
 use crate::chain::{Colour, Shape};
 use board::{Mixer, Shot};
-use path::Path;
+use path::{EngineHealth, Path};
 use slot::{Slot, Stage, smooth};
 use std::sync::{
     Arc, Mutex, MutexGuard,
@@ -34,7 +34,7 @@ use vc_dsp::{
     level::{DeEsser, Howl, LIVE_LUFS, Limiter, Rider},
     meter::{Features, Meter, MeterReader},
 };
-use vc_voice::Params;
+use vc_voice::{Params, Voice};
 
 /// 10 ms. Engines with larger blocks run every few hops; that costs no extra delay.
 pub const HOP: usize = 480;
@@ -59,6 +59,11 @@ pub enum ToGraph {
     /// A voice comes with its colour. `overlap`: the computer can run the old and the new engine
     /// together for a moment.
     Voice { path: Box<Path>, colour: Box<Fx<Colour>>, overlap: bool },
+    /// Another voice in the engine that is there, heard within its delay. The colour changes at the same moment; `None`
+    /// if both voices have the same. Not while engines are exchanged.
+    Change { voice: Arc<Voice>, params: Params, colour: Option<Box<Fx<Colour>>> },
+    /// More or less time for the engine that is there, see [`vc_voice::LiveEngine::change_step`].
+    Step(usize),
     Clean(Box<Fx<Clean>>),
     Colour(Box<Fx<Colour>>),
     /// Sliders and amount of the character for the colour that is already there.
@@ -72,6 +77,10 @@ pub enum ToGraph {
 /// the old part has come back: replacing one that is fading in would click.
 pub enum FromGraph {
     Path(Box<Path>),
+    /// The answer to every [`ToGraph::Change`]: the voice before, or the new one if the engine could not take it.
+    Changed(Arc<Voice>, bool),
+    /// The answer to every [`ToGraph::Step`]. False: that step needs another engine.
+    Stepped(usize, bool),
     Clean(Box<Fx<Clean>>),
     Colour(Box<Fx<Colour>>),
     Shot(Shot),
@@ -107,12 +116,13 @@ pub struct Meters {
     pub(crate) position: AtomicU32,
     /// What the automatic level adds to the microphone, dB.
     pub(crate) gain: AtomicU32,
+    pub(crate) health: Arc<EngineHealth>,
 }
 
 impl Default for Meters {
     fn default() -> Self {
         let silent = Meter::new().reader();
-        Self { readers: Mutex::new([silent.clone(), silent]), latency: AtomicU32::new(0), position: AtomicU32::new(0), gain: AtomicU32::new(0) }
+        Self { readers: Mutex::new([silent.clone(), silent]), latency: AtomicU32::new(0), position: AtomicU32::new(0), gain: AtomicU32::new(0), health: Arc::default() }
     }
 }
 
@@ -128,9 +138,9 @@ impl Meters {
     pub fn others(&self) -> Features {
         self.readers()[1].read()
     }
-    /// Blocks that no engine had ready in time, since the start.
+    /// Blocks of the voice that were not ready in time since the app started. Each was silence.
     pub fn misses(&self) -> u64 {
-        path::MISSES.load(Relaxed)
+        self.health.misses()
     }
     /// Where the player is in the take, 0..1.
     pub fn position(&self) -> f32 {
@@ -279,6 +289,22 @@ impl Graph {
                     old.into_iter().flatten().for_each(|f| give(&self.to, FromGraph::Colour(f)));
                     let old = self.voice.put(path, 0, overlap, self.fresh);
                     old.into_iter().flatten().for_each(|p| give(&self.to, FromGraph::Path(p)));
+                }
+                ToGraph::Change { voice, params, colour } => {
+                    let (back, lag) = match self.voice.now_mut() {
+                        Some(p) => p.change(voice, params),
+                        None => (voice, None),
+                    };
+                    give(&self.to, FromGraph::Changed(back, lag.is_some()));
+                    let unused = match (colour, lag) {
+                        (Some(c), Some(lag)) => self.colour.put(c, lag, true, self.fresh),
+                        (c, _) => [c, None],
+                    };
+                    unused.into_iter().flatten().for_each(|f| give(&self.to, FromGraph::Colour(f)));
+                }
+                ToGraph::Step(step) => {
+                    let done = self.voice.now_mut().is_some_and(|p| p.change_step(step));
+                    give(&self.to, FromGraph::Stepped(step, done));
                 }
                 ToGraph::Clean(fx) => {
                     let old = self.clean.put(fx, 0, true, self.fresh);

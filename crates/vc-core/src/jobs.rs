@@ -62,6 +62,9 @@ impl Job {
     pub fn cancel(&self) {
         self.cancelled.store(true, Relaxed);
     }
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
+    }
     /// 0..1 in steps of a hundredth, so that watching it does not publish endless new states.
     pub fn progress(&self) -> f32 {
         self.progress.load(Relaxed) as f32 / 100.0

@@ -3,7 +3,7 @@
 What runs where, how fast, how good, and how to test it on another computer. The reasons are in [DECISION.md](DECISION.md), [speed.md](speed.md),
 [rvc.md](rvc.md) and [chatterbox.md](chatterbox.md).
 
-**Nobody has listened to the output of this version.** Every statement about quality is an automatic score. **Nothing ran on Windows**, except the timings in [pc-timings.md](pc-timings.md).
+**Nobody has listened to the output of this version.** Every statement about quality is an automatic score. On Windows it ran only on GitHub's machines and with random numbers for weights: the timings in [pc-timings.md](pc-timings.md), and `crates/vc-voice/tests/graphics.rs` (below).
 
 ## In one look
 
@@ -45,7 +45,9 @@ Its scores are the same or better ([below](#scores)). The first networks are sti
 - An engine that is getting ready computes at the priority of any other program. Its threads are raised with the first call of `process`, so loading one never makes another one stutter.
 - `live_larger` adds delay step by step: 20, 50 and 90 ms more time, then larger blocks, at last two blocks at once. The steps that only add time need no other engine:
   `change_step` does them while sound flows, with one silence of the difference, or a jump back.
-- When to take a step is decided in `crates/vc-core/src/app/strain.rs`; the rule stands there in one comment.
+- When to take a step is decided in `crates/vc-core/src/app/strain.rs`; the rule stands there in one comment. The step is remembered for the next start.
+- The whole way with this engine, without a microphone or a sound: `cargo run --release -p voice-changer --example speak -- IN.wav OUT.wav --voice Serenade --then Solstice --wait 7`
+  prints the first sound, every change of voice, and the blocks that were missed.
 
 ## The start-up test
 
@@ -81,7 +83,7 @@ All in `models/app/rvc`, with one `weights.bin` (191 MB). `B_R` is a size.
 |---|---|---|---|
 | Mac with M4 or newer | `content_B_R`, `latent_B_R` | `decoder_B_R_sme` | measured on an M5 |
 | Mac M1 to M3 | `voice_B_R` on the graphics processor | same graph | runs on the M5's; no such Mac was tried |
-| PC with a DirectX 12 card | `voice_B_R` through DirectML | same graph | only type-checked |
+| PC with a DirectX 12 card | `voice_B_R` through DirectML | same graph | right on Microsoft's software adapter; no card was tried |
 | Other PCs | `content_B_R_q8`, `latent_B_R_q8` or the plain ones | `decoder_B_R` | timed on two servers, networks only |
 
 **Why so small.** The speed lab's files are 1.5 GB, because each kind had its own weights. `tools/ml/app/shrink.py` stores every matrix once with 8 bits and one scale per 32 numbers, the rest with 16 bits, and lets ONNX Runtime
@@ -153,6 +155,16 @@ Two sources are few: 0.1 mos between two voices means nothing.
 
 - **The Rust engine costs no more than the Python one it was made from**, measured side by side at load 27: 209 against 225 million cycles and 362 against 370 million instructions per block. So the quiet 35 ms should hold for it **(inferred, not measured)**.
 - The slowest single `process` call of a run took 0.02 to 4 ms; the long ones are other programs taking the core. 0 allocations on our side while running.
+- The whole app path (`speak`, "Best", M5, load average 4 to 15, often with a colleague's voice network beside it, 14 s each, alone and beside eight busy threads):
+
+  | | before 22 December, 21:00 | now |
+  |---|---|---|
+  | Start pressed 7 s after the app opened: first sound | 0.24 to 0.28 s | 0.28 to 0.29 s |
+  | Start pressed at once: first sound | 2.3 to 6.7 s | 1.4 to 1.9 s |
+  | Another voice is heard after | 0.5 to 0.84 s, with a gap of 0.2 to 0.3 s | 0.05 to 0.2 s, no gap |
+  | Blocks missed in 14 s | 13 to 64 | 0 before the start-up test; after it 5 to 12 by a few milliseconds each, until one step of 20 ms |
+  | Delay to the headphones at the end | 254 to 486 ms | 285 ms before the start-up test, 244 to 265 ms after it |
+
 - **Behind a game in full screen the engine does not keep up.** macOS turns its game mode on and takes the fast cores away: with a Unity game in front, nothing else running and
   a load average of 5 to 8, one 80 ms block of `8_6` took 582 / 712 ms (p50 / p95) from hand-over to result instead of 54 / 67, at both priorities. No delay helps then; the app says so and adds none.
   Whether the graphics processor, or threads in the audio device's work group, get through was not tried.
@@ -164,6 +176,17 @@ Two sources are few: 0.1 mos between two voices means nothing.
 
 **PCs: estimates and one measurement.** Two server processors were timed with the networks alone ([pc-timings.md](pc-timings.md)): one core of an EPYC 9V45 needs 98 ms of the 80. For four desktop cores we estimate 30 to 45 ms **(estimate)**: real time, but not beside a game.
 For graphics cards there is no figure of ours at all; w-okada's own DirectX engine needs 11 ms for the same voice on a Radeon RX 7900 XTX **(his measurement)**. Promise nothing before the start-up test has run on the PC in question.
+
+## DirectML without a card
+
+`tests/graphics.rs` runs the shipped graphs through this crate's runtime on Microsoft's software adapter, with the weights of `tools/ml/pc/stand_in.py`
+(random numbers with the real sizes and spreads; every kind of network gives the same sound with them). Found on 22 December 2026, Windows Server 2025, ONNX Runtime 1.32, DirectML 1.15.4:
+
+- Every operator of all four `voice_B_R` runs on the device, none on the processor. The sound is 36 dB from the processor's, over the whole engine as well, with the states in the device's memory.
+- `4_3`, `4_6` and `8_6` run as one piece. **`voice_12_6` runs in 268 pieces**, because 24 `Concat` nodes have an input of length 0 (the middle tokens, which that size does not have). Leaving those inputs out
+  in `shrink.py` gives bit for bit the same result on the processor. Do it with the next change of the models.
+- When the device is removed in the middle of a word: an error within a block, silence, and the next engine on the processor speaks again, 3.7 s later on one core.
+- Without a card the library says "No devices detected", the start-up test notes it, and the processor does the work.
 
 ## Testing on a PC
 
@@ -201,7 +224,7 @@ Watch for: graphics times that grow after some seconds (the card clocks down), "
 ## Known gaps
 
 - Nobody has listened. `out/studio/approved` and `out/studio/best` hold the same 36 conversions from both engines, `out/studio/library` all voices.
-- No timing on a quiet Mac, on any other Mac, or on any PC. DirectML is only type-checked, including the way states stay on the card.
+- No timing on a quiet Mac, on any other Mac, or on any PC. DirectML ran only on the software adapter (WARP), where one block takes seconds.
 - A driver update does not start the test again. Deleting the cache folder does.
 - The pitch and expression sliders do nothing in the file engine. `file_as_live` follows them.
 - Live clones only lean towards the person; see `clone.rs`.

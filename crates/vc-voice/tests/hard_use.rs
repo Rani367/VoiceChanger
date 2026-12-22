@@ -167,6 +167,46 @@ fn a_device_that_gives_garbage_is_survived() {
     }
 }
 
+/// Everything the app can do to a speaking engine, at random moments of a word.
+#[test]
+fn any_order_of_changes_is_survived() {
+    let Some((s, _turn)) = studio() else { return };
+    let (voices, x) = (s.voices(), talk(12.0, 130.0));
+    let mut state = 7u32;
+    let mut dice = |n: u32| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 12) % n
+    };
+    for (q, patient) in [(Quality::Best, true), (Quality::Fastest, true), (Quality::Balanced, false)] {
+        let mut e: Box<dyn LiveEngine> = if patient { Box::new(engine(s, q, 30)) } else { s.live(q).unwrap() };
+        let (mut heard, mut resets) = (Vec::new(), 0);
+        for x in x.as_chunks::<480>().0 {
+            for _ in 0..dice(3) {
+                match dice(12) {
+                    0..4 => e.set_voice(&voices[dice(voices.len() as u32) as usize]).unwrap(),
+                    4..6 => drop(e.change_voice(&voices[dice(voices.len() as u32) as usize])),
+                    6..9 => e.set_params(Params { semitones: dice(60) as f32 - 30.0, expression: dice(20) as f32 / 10.0 - 1.0 }),
+                    9 | 10 => drop(e.change_step(dice(4) as usize)),
+                    _ => {
+                        resets += 1;
+                        e.reset();
+                    }
+                }
+            }
+            let mut y = [0.0; 480];
+            e.process(x, &mut y);
+            heard.extend(y);
+        }
+        println!("{q:?}, patient {patient}: {resets} restarts, {:.1} dBFS, peak {:.2}, {} misses", level(&heard), heard.iter().fold(0f32, |m, v| m.max(v.abs())), e.misses());
+        assert!(heard.iter().all(|v| v.is_finite() && v.abs() < 1.5) && (!patient || level(&heard) > -45.0));
+        // And it still speaks.
+        e.reset();
+        e.set_voice(&voices[30]).unwrap();
+        e.set_params(Params::default());
+        assert!(!patient || level(&run(&mut *e, &x[..96_000])) > -20.0);
+    }
+}
+
 /// A recording at -23 dBFS, where the clean-up brings it. Volunteers' recordings stay on the developer's computer.
 fn recording(name: &str) -> Option<Vec<f32>> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/sources").join(name).with_extension("wav");
@@ -411,7 +451,7 @@ fn damaged_model_files_are_named() {
 
 #[test]
 #[ignore = "half an hour of sound, about as long to compute"]
-fn half_an_hour_without_drift() {
+fn thirty_minutes_without_drift() {
     let Some((s, _turn)) = studio() else { return };
     let minutes: usize = std::env::var("VC_MINUTES").ok().and_then(|m| m.parse().ok()).unwrap_or(30);
     let threshold = Options { gate: Threshold::Automatic, patient: true, ..Options::default() };
@@ -432,6 +472,59 @@ fn half_an_hour_without_drift() {
         far.sort_by(f32::total_cmp);
         println!("minute {minute}: {:.2} dBFS, {hz:.1} Hz, loudness differs by {:.2} dB in the middle, {:.1} dB for one frame in a hundred, peak {:.2}, jump {:.3}, {} MB", level(&y), far[far.len() / 2], far[far.len() * 99 / 100], y.iter().fold(0f32, |m, v| m.max(v.abs())), jump(&y), memory());
         assert!(far[far.len() / 2] < 1.5 && e.misses() == 0);
+    }
+}
+
+/// The delay in ms at which the loudness of `y` fits that of `x` best, both at 48 kHz.
+fn delay(x: &[f32], y: &[f32]) -> i32 {
+    let contour = |x: &[f32]| -> Vec<f32> { x.chunks(480).map(|c| level(c).max(-50.0) + 50.0).collect() };
+    let (a, b) = (contour(x), contour(y));
+    let alike = |lag: i32| -> f32 { a.iter().enumerate().filter_map(|(i, a)| Some(a * b.get(usize::try_from(i as i32 + lag).ok()?)?)).sum() };
+    10 * (-50..=50).max_by(|l, m| alike(*l).total_cmp(&alike(*m))).unwrap()
+}
+
+#[test]
+fn pauses_cost_little_in_files() {
+    let Some((s, _turn)) = studio() else { return };
+    let mut e = s.file().unwrap();
+    let mut took = |x: &[f32]| {
+        let started = std::time::Instant::now();
+        let y = e.convert(x, 48_000, &s.voices()[30], Params::default(), &mut on).unwrap().audio;
+        (started.elapsed().as_secs_f32(), y)
+    };
+    let words = talk(8.0, 130.0);
+    took(&words);
+    let ((short, a), (long, b)) = (took(&words), took(&[&words[..], &vec![0.0; 120 * 48_000]].concat()));
+    println!("8 s of speech {short:.1} s, with two minutes of silence after it {long:.1} s; {:.0} dBFS there", level(&b[10 * 48_000..]));
+    let same = level(&a[..7 * 48_000].iter().zip(&b).map(|(a, b)| a - b).collect::<Vec<_>>());
+    assert!(level(&b[10 * 48_000..]) < -90.0 && same < -60.0, "{same}");
+    assert!(long < 3.0 * short + 5.0);
+}
+
+/// Mostly silence, which costs little, with speech at the start, in the middle and at the end.
+#[test]
+#[ignore = "an hour of sound, minutes to compute"]
+fn an_hour_in_one_file() {
+    let Some((s, _turn)) = studio() else { return };
+    let (rate, words) = (44_100usize, talk(8.0, 130.0));
+    let low = vc_voice::chatterbox::resample(&words, 48_000, rate as u32, vc_voice::chatterbox::SHARP);
+    let places = [0, 1800, 3591];
+    let mut x = vec![0.0; 3600 * rate];
+    places.iter().for_each(|at| x[at * rate..][..low.len()].copy_from_slice(&low));
+    for (name, mut e) in [("live", s.file_as_live().unwrap()), ("files", s.file().unwrap())] {
+        let (started, before, mut most, mut longest, mut last) = (std::time::Instant::now(), memory(), 0, 0.0f32, std::time::Instant::now());
+        let y = e.convert(&x, rate as u32, &s.voices()[30], Params::default(), &mut |_| {
+            (most, longest) = (most.max(memory()), longest.max(last.elapsed().as_secs_f32()));
+            last = std::time::Instant::now();
+            ControlFlow::Continue(())
+        });
+        let y = y.unwrap().audio;
+        let late = places.map(|at| delay(&words, &y[at * 48_000..][..8 * 48_000]));
+        let loud = places.map(|at| level(&y[at * 48_000..][..8 * 48_000]));
+        println!("{name}: {:.0} s, {before} MB before, {most} MB at most, {longest:.1} s between two reports, speech {late:?} ms late at {loud:.1?} dBFS, {:.0} dBFS between", started.elapsed().as_secs_f32(), level(&y[20 * 48_000..1790 * 48_000]));
+        assert_eq!(y.len(), 3600 * 48_000);
+        assert!(late.iter().all(|l| l.abs() <= 20) && loud.iter().all(|l| (l - loud[0]).abs() < 2.0));
+        assert!(level(&y[20 * 48_000..1790 * 48_000]) < -80.0);
     }
 }
 

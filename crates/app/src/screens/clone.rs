@@ -11,6 +11,7 @@ use super::{
 use crate::{
     platform::Pick,
     widgets::{coaching, swap_text, trouble, unread, words_lit},
+    words,
 };
 use vc_core::{
     Command, State,
@@ -133,7 +134,7 @@ impl Copy {
                 (0, _) => self.begin(ui, cx),
                 (1, _) => self.reading(ui, cx),
                 (2, Some(c)) => self.samples(ui, cx, c),
-                (3, Some(c)) => making(ui, &c.name),
+                (3, Some(c)) => making(ui, cx, c),
                 (4, Some(c)) => refused(ui, cx, c),
                 (5, Some(_)) => {
                     title(ui, "One sentence first".into());
@@ -249,13 +250,12 @@ impl Copy {
     }
 }
 
-/// How close a copy gets. Measured, see `docs/engines/DECISION.md`: files match the recording better than live speech.
-fn honest(ui: &mut Ui) {
+/// How close a copy gets: said before it is made, and again on its page.
+pub fn honest(ui: &mut Ui) {
     let t = ui.theme;
     ui.with(El::row().key("honest").w_full().gap(10.0).items(AlignItems::START).pads([2.0, 0.0, 0.0, 0.0]), |ui| {
         ui.with(El::row().w(23.0).h(18.0).centered(), |ui| ui.add(El::icon(icon::INFO, 15.0, t.soft)));
-        let line = "Converted files come closest to the recording. Live, the voice is similar, but not the same person.";
-        ui.add(El::text(line, type_::SMALL.wrap()).color(t.soft).shrink().access(Role::Paragraph, line));
+        ui.add(El::text(words::COPIES, type_::SMALL.wrap()).color(t.soft).shrink().max_w(470.0).access(Role::Paragraph, words::COPIES));
     });
 }
 
@@ -285,10 +285,19 @@ fn meter(ui: &mut Ui, c: &Cloning) {
     });
 }
 
-fn making(ui: &mut Ui, name: &str) {
-    title(ui, format!("Making {name}"));
-    ui.add(El::text("The app listens closely to the recording. This takes a few seconds.", type_::BODY.wrap()).color(ui.theme.soft));
-    ui.with(El::col().w_full().max_w(420.0).pads([8.0, 0.0, 0.0, 0.0]), |ui| Progress::new("Making the voice", None).show(ui));
+fn making(ui: &mut Ui, cx: &Cx, c: &Cloning) {
+    title(ui, format!("Making {}", c.name));
+    ui.add(El::text("The app listens closely to the recording and looks for the nearest voice. That can take a minute.", type_::BODY.wrap()).color(ui.theme.soft));
+    ui.with(El::col().w_full().max_w(420.0).pads([8.0, 0.0, 6.0, 0.0]), |ui| {
+        // It may have to wait until a conversion lets it go first.
+        Progress::new("Making the voice", (c.made > 0.0).then_some(c.made)).show(ui)
+    });
+    ui.with(El::row().w_full().gap(12.0), |ui| {
+        if Button::new("Stop").height(38.0).show(ui).clicked() {
+            cx.send(Command::CloneStop)
+        }
+        ui.add(El::text("What was recorded stays, so you can make it again.", type_::SMALL.wrap()).color(ui.theme.soft).shrink());
+    });
 }
 
 fn refused(ui: &mut Ui, cx: &mut Cx, c: &Cloning) {
@@ -318,7 +327,7 @@ mod tests {
 
     #[test]
     fn more_speech_is_better_up_to_a_point() {
-        let c = |speech| Cloning { name: String::new(), whose: Whose::Mine, stage: CloneStage::Samples, speech, needed: 5.0 };
+        let c = |speech| Cloning { name: String::new(), whose: Whose::Mine, stage: CloneStage::Samples, speech, needed: 5.0, made: 0.0 };
         let said: Vec<_> = [2.0, 7.0, 15.0, 28.0].map(|s| enough(&c(s))).to_vec();
         for (i, (head, line)) in said.iter().enumerate() {
             plain(head);

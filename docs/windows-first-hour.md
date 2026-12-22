@@ -62,10 +62,12 @@ Write the answers down as you go. "Fine" is an answer.
 ### 3. Measure (5 minutes)
 
 1. Quit the app: click its sign beside the clock with the right button, then **Quit**. Close games and calls.
-2. Start **Measure this PC.cmd**. It plays and records nothing. It writes `This PC.txt` beside itself.
+2. Start **Measure this PC.cmd** and wait a few minutes. It plays and records nothing. It writes `This PC.txt` beside itself.
 
-- [ ] Keep `This PC.txt`. It is the most important result of the hour: it holds the time that each kind of network
-      took on this processor and this graphics card, and what was refused and why.
+- [ ] Keep `This PC.txt`. It is the most important result of the hour. Under "the voice" stands what the app itself found
+      out: the time that each kind of network took, what it chose, and what it refused and why. Under "the graphics
+      card" stands a line for each size, for example `card, 8_6: half of the blocks under ... ms, 19 of 20 under ... ms, of 80 ms`,
+      and whether the card's numbers are those of the processor.
 - [ ] In the app, Settings, Quality: *write down what stands beside Fastest, Balanced and Best.*
 
 ### 4. Hear yourself (10 minutes)

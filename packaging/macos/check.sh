@@ -33,6 +33,7 @@ check "name: $NAME" is "$(value CFBundleDisplayName)" "$NAME"
 check "identifier: $ID" is "$(value CFBundleIdentifier)" "$ID"
 check "version: $version" is "$(value CFBundleShortVersionString)" "$version"
 check "says why it needs the microphone" test -n "$(value NSMicrophoneUsageDescription)"
+check "gives large memory back at once" is "$(value LSEnvironment.MallocLargeCache)" 0
 check "never the default for sound files" is "$(value CFBundleDocumentTypes.0.LSHandlerRank)" Alternate
 
 program="$inside/MacOS/$(value CFBundleExecutable)"

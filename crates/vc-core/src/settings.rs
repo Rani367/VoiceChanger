@@ -3,7 +3,7 @@
 use crate::{
     chain::Cleanup,
     keys::Hotkeys,
-    state::{Choice, Export, Pad, Preset, Size, TakeId, Tuning, Volumes},
+    state::{Choice, Export, Pad, Preset, Size, TakeId, Tuning, Volumes, Way},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -28,6 +28,8 @@ pub struct Settings {
     pub quality: Option<Quality>,
     /// Computing time of Fastest, Balanced and Best on this computer, in percent of real time.
     pub loads: Option<[u32; 3]>,
+    /// Steps of more time that the voice needed last time, beside the programs that usually run.
+    pub step: usize,
     pub cleanup: Cleanup,
     /// What the automatic level found for each microphone, dB. A good start next time.
     pub gains: BTreeMap<String, f32>,
@@ -41,5 +43,6 @@ pub struct Settings {
     pub volumes: Volumes,
     pub hotkeys: Hotkeys,
     pub export: Export,
+    pub way: Way,
     pub size: Size,
 }

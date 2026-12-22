@@ -11,14 +11,16 @@ use std::{
     },
     time::Instant,
 };
-use vc_voice::{LiveEngine, Params, Quality, VoiceId};
+use vc_voice::{LiveEngine, Params, Quality, Voice};
 
 /// Which engine a path contains: what must be equal for it to be used again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spec {
     pub quality: Quality,
-    /// Block sizes above the usual one.
+    /// Steps above the usual delay, for a computer that falls behind.
     pub step: usize,
+    /// What was known about the computer and the user when it was built: grows with everything new.
+    pub round: u32,
 }
 
 /// What the control thread reads about the engine that runs.
@@ -48,7 +50,12 @@ const END: usize = 240;
 pub struct Path {
     engine: Box<dyn LiveEngine>,
     pub spec: Spec,
-    pub voice: VoiceId,
+    pub voice: Arc<Voice>,
+    /// The engine can change its voice while it speaks, and its delay.
+    pub agile: bool,
+    pub elastic: bool,
+    /// It computes on threads of its own.
+    pub aside: bool,
     health: Arc<EngineHealth>,
     /// Collects one engine block.
     x: Vec<f32>,
@@ -71,12 +78,14 @@ fn gcd(a: usize, b: usize) -> usize {
 
 impl Path {
     /// `engine` is warmed up and has its voice.
-    pub fn new(engine: Box<dyn LiveEngine>, spec: Spec, voice: VoiceId, hop: usize, health: Arc<EngineHealth>) -> Self {
+    pub fn new(mut engine: Box<dyn LiveEngine>, spec: Spec, voice: Arc<Voice>, hop: usize, health: Arc<EngineHealth>) -> Self {
+        // One that can do it says so for the voice and the step that it has already.
+        let (agile, elastic, aside) = (engine.change_voice(&voice).is_some(), engine.change_step(spec.step), engine.load().is_some());
         let n = engine.block();
         let head = n - gcd(n, hop);
         let missed = engine.misses();
         let mut p = Self {
-            engine, spec, voice, health, x: Vec::with_capacity(n), y: vec![0.0; n], out: VecDeque::with_capacity(2 * n + 2 * hop), head,
+            engine, spec, voice, agile, elastic, aside, health, x: Vec::with_capacity(n), y: vec![0.0; n], out: VecDeque::with_capacity(2 * n + 2 * hop), head,
             last: 0.0, missed, failed: Arc::default(),
         };
         p.restart();
@@ -85,6 +94,23 @@ impl Path {
 
     pub fn into_engine(self) -> Option<Box<dyn LiveEngine>> {
         (!self.failed.load(Relaxed)).then_some(self.engine)
+    }
+    /// Another voice in the running engine. Gives back the one that is no longer needed, and the samples until the new
+    /// one is heard; without that number nothing has changed.
+    pub fn change(&mut self, voice: Arc<Voice>, p: Params) -> (Arc<Voice>, Option<usize>) {
+        let speaks = if self.failed.load(Relaxed) { None } else { self.engine.change_voice(&voice) };
+        let Some(lag) = speaks else { return (voice, None) };
+        self.engine.set_params(p);
+        // Part of the engine's next block has been collected already.
+        (std::mem::replace(&mut self.voice, voice), Some((self.head + lag).saturating_sub(self.x.len())))
+    }
+    /// Another delay for the running engine. False: that step needs another engine.
+    pub fn change_step(&mut self, step: usize) -> bool {
+        let done = !self.failed.load(Relaxed) && self.engine.change_step(step);
+        if done {
+            self.spec.step = step;
+        }
+        done
     }
     pub fn set_params(&mut self, p: Params) {
         if !self.failed.load(Relaxed) {
@@ -110,7 +136,6 @@ impl Path {
         }
         let missed = self.engine.misses();
         self.health.misses.fetch_add(missed.saturating_sub(self.missed), Relaxed);
-        MISSES.fetch_add(missed.saturating_sub(self.missed), Relaxed);
         self.missed = missed;
         if !fine {
             self.failed.store(true, Relaxed);
@@ -148,5 +173,3 @@ impl Stage for Path {
         self.restart();
     }
 }
-
-pub static MISSES: AtomicU64 = AtomicU64::new(0);

@@ -129,7 +129,7 @@ fn every_notice_and_its_button() {
             live(b)
         }, "Switch microphone", |b| b.state().devices.microphone != Choice::Device { uid: "Buds".into(), name: "Buds".into() }),
         ("NoVoice", |b, _| b.send(Command::Power(true)), "Show voices", |b| b.shell.view.place == Place::Voices),
-        ("ModelDamaged", |b, _| { b.knobs.fail.store(true, Relaxed); live(b); b.finish_jobs(); b.run(0.6) }, "Install again", |b| b.platform.did.borrow().iter().any(|d| matches!(d, Did::Reveal(_)))),
+        ("ModelDamaged", |b, _| { b.knobs.fail.store(true, Relaxed); b.send(Command::SetQuality(Some(vc_voice::Quality::Fastest))); live(b); b.finish_jobs(); b.run(0.6) }, "Install again", |b| b.platform.did.borrow().iter().any(|d| matches!(d, Did::Reveal(_)))),
         ("EngineCrashed", |b, _| {
             live(b);
             // Three times in a row: now the core waits for somebody to try again.

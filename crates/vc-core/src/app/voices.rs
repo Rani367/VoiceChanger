@@ -5,15 +5,15 @@ use crate::{
     chain::Character,
     coach::{Hint, Report},
     codec,
-    jobs::JobError,
+    jobs::{Job, JobError},
     level::RATE,
     library::{self, Personal, Query, Sort},
     notice::Problem,
     phrases, pitch,
-    state::{CloneStage, Cloning, Preset, ReadFor, Sound, Tuning, Whose},
+    state::{CloneStage, Cloning, Preset, ReadFor, Sound, Tuning, Way, Whose},
     store,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{ops::ControlFlow, path::PathBuf, sync::Arc};
 use vc_dsp::resample::convert;
 use vc_voice::{Kind, PitchRange, Presents, Provenance, Traits, Voice, VoiceId, VoiceInfo};
 
@@ -36,6 +36,15 @@ pub(super) struct CloneRun {
     consent: Vec<f32>,
     pitch: Option<PitchRange>,
     phrase: String,
+    /// The voice is being made. A number of its own, because it can be stopped and made again.
+    making: Option<(u64, Job)>,
+}
+
+impl CloneRun {
+    /// Computes for up to a minute, so nobody should forget to stop it.
+    pub fn stop(&mut self) {
+        self.making.take().into_iter().for_each(|(_, job)| job.cancel());
+    }
 }
 
 impl App {
@@ -239,7 +248,7 @@ impl App {
                     let id = v.info.id.clone();
                     app.cancel_drafts();
                     app.draft.1 = Some(Arc::new(v));
-                    app.preview(id);
+                    app.preview(id, Way::AsLive);
                 }
                 Err(e) => app.raise(Problem::CannotDo(format!("These voices cannot be blended: {e}"))),
             }
@@ -293,16 +302,33 @@ impl App {
 
     pub(super) fn clone_start(&mut self, name: String, whose: Whose) {
         let phrase = phrases::consent();
-        self.clone = Some(CloneRun { id: store::random(), audio: Vec::new(), consent: Vec::new(), pitch: None, phrase: phrase.clone() });
-        self.state.cloning = Some(Cloning { name, whose, stage: CloneStage::Consent { phrase: phrase.clone() }, speech: 0.0, needed: LEAST });
+        self.clone_cancel();
+        self.clone = Some(CloneRun { id: store::random(), audio: Vec::new(), consent: Vec::new(), pitch: None, phrase: phrase.clone(), making: None });
+        self.state.cloning = Some(Cloning { name, whose, stage: CloneStage::Consent { phrase: phrase.clone() }, speech: 0.0, needed: LEAST, made: 0.0 });
         self.start_reading(ReadFor::Consent, phrase);
     }
 
     pub(super) fn clone_cancel(&mut self) {
+        self.clone.iter_mut().for_each(CloneRun::stop);
         self.clone = None;
         self.state.cloning = None;
         if self.state.reading.as_ref().is_some_and(|r| r.purpose != ReadFor::Welcome) {
             self.stop_reading();
+        }
+    }
+
+    /// The voice is not made, but everything that was read is still there.
+    pub(super) fn clone_stop(&mut self) {
+        if self.making() {
+            self.clone.iter_mut().for_each(CloneRun::stop);
+            self.stage(CloneStage::Samples);
+        }
+    }
+
+    pub(super) fn step_clone(&mut self) {
+        let done = self.clone.as_ref().and_then(|c| c.making.as_ref()).map(|(_, job)| job.progress());
+        if let (Some(p), Some(c)) = (done, &mut self.state.cloning) {
+            c.made = p;
         }
     }
 
@@ -373,7 +399,7 @@ impl App {
     pub(super) fn clone_add_file(&mut self, path: PathBuf) {
         let Some(id) = self.clone.as_ref().filter(|c| !c.consent.is_empty()).map(|c| c.id) else { return };
         let name = file_name(&path);
-        let work = move |job: &crate::jobs::Job| {
+        let work = move |job: &Job| {
             if codec::is_synthetic(&path)? {
                 return Ok(Err("This recording is already a synthetic voice."));
             }
@@ -411,9 +437,9 @@ impl App {
             Whose::Mine => "The user's own voice",
             Whose::TheirsWithConsent => "Someone who agreed in person",
         };
-        let (id, audio, consent) = (run.id, run.audio.clone(), run.consent.clone());
+        let (audio, consent) = (run.audio.clone(), run.consent.clone());
         let info = VoiceInfo {
-            id: Self::new_id("clone"), name: c.name.clone(), tagline: "Your copy".into(), about: "Made on this computer from a recording.".into(),
+            id: Self::new_id("clone"), name: c.name.clone(), tagline: "Your copy".into(), about: "Made from a recording. Close to it in converted files, and only a little like it live.".into(),
             presents: Presents::Between, accent: String::new(), kind: Kind::Cloned, pitch: PitchRange { low: 100.0, median: 130.0, high: 180.0 },
             traits: Traits { breath: 0.5, grit: 0.5, brightness: 0.5 },
             provenance: Provenance {
@@ -425,8 +451,11 @@ impl App {
         if self.state.reading.as_ref().is_some_and(|r| r.purpose != ReadFor::Welcome) {
             self.stop_reading();
         }
-        let studio = self.cfg.studio.clone();
-        let work = move |_: &crate::jobs::Job| {
+        let (studio, engines, number) = (self.cfg.studio.clone(), self.files.engines.clone(), store::random());
+        let work = move |job: &Job| {
+            // It needs as much memory as the engine for files, and all of the computer's attention.
+            let _turn = engines.turns.wait(true, job).ok_or(JobError::Cancelled)?;
+            engines.clear();
             let mut info = info;
             if let Some(p) = pitch::of(&audio) {
                 info.pitch = p;
@@ -436,12 +465,12 @@ impl App {
                     _ => Presents::Between,
                 };
             }
-            Ok(studio.clone_voice(&audio, RATE, info)?)
+            Ok(studio.clone_voice_while(&audio, RATE, info, &mut |p| if job.go_on(p) { ControlFlow::Continue(()) } else { ControlFlow::Break(()) })?)
         };
-        self.spawn("clone", work, move |app, r| {
-            if app.clone.as_ref().is_none_or(|c| c.id != id) {
-                return;
-            }
+        let job = self.spawn("clone", work, move |app, r| {
+            // Stopped, or cancelled, and perhaps there is another one by now.
+            let Some(run) = app.clone.as_mut().filter(|c| c.making.as_ref().is_some_and(|m| m.0 == number)) else { return };
+            run.making = None;
             match r {
                 Ok(v) => {
                     app.keep_voice(v, Some(consent));
@@ -450,5 +479,8 @@ impl App {
                 Err(e) => app.stage(CloneStage::Refused(e.to_string())),
             }
         });
+        if let (Some(run), Some(c)) = (&mut self.clone, &mut self.state.cloning) {
+            (run.making, c.made) = (Some((number, job)), 0.0);
+        }
     }
 }

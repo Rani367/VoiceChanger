@@ -208,6 +208,49 @@ fn the_priority_is_raised_when_sound_is_wanted() {
     assert_eq!(RAISED.load(Relaxed), 2, "once for each of its threads");
 }
 
+/// More time is a moment of silence, less time is a jump, and neither loses anything else or clicks.
+#[test]
+fn the_delay_changes_while_sound_flows() {
+    let copy: stage::Work<live::Job> = Box::new(|j| {
+        j.output.copy_from_slice(&j.input);
+        Ok(())
+    });
+    let format = Format { block: 8, look: 0, said: 1, hz: 1 };
+    let mut e = RvcLive::new(format, Meeting { wait: 5, patient: true }, || {}, vec![("copy", copy)], vec![], Controls::default(), None).unwrap();
+    e.may_wait(vec![Some(5), Some(7), Some(16), None]);
+    // Slow enough that a jump of one frame would be seen, and never the same twice.
+    let wave = |i: usize| 0.5 * (i as f32 * 0.003).sin() + 1e-6 * i as f32;
+    let (x, mut y): (Vec<f32>, Vec<f32>) = ((0..HOP48 * 300).map(wave).collect(), vec![0.0; HOP48 * 300]);
+    let mut delays = Vec::new();
+    for (i, (x, y)) in x.as_chunks::<HOP48>().0.iter().zip(y.as_chunks_mut::<HOP48>().0).enumerate() {
+        // Also twice in a row, right after the start, and to the step that is there already.
+        match i {
+            14 | 60 | 61 => assert!(e.change_step(1)),
+            101 => assert!(e.change_step(2)),
+            163 | 240 => assert!(e.change_step(0)),
+            241 => assert!(e.change_step(2)),
+            200 => assert!(!e.change_step(3) && !e.change_step(9)),
+            _ => {}
+        }
+        delays.push((e.latency() - 3 * spec::TAIL - DECIMATOR_DELAY) / HOP48);
+        e.process(x, y);
+    }
+    assert_eq!([delays[13], delays[14], delays[100], delays[101], delays[162], delays[163], delays[299]], [12, 14, 14, 23, 23, 12, 23]);
+    // Every frame is silent, or what its delay says, or a ramp between the two.
+    let (y, ramp) = (y.as_chunks::<HOP48>().0, 240);
+    let mut silent = 0;
+    for (i, y) in y.iter().enumerate() {
+        let right = |k: usize| i.checked_sub(delays[i]).map_or(0.0, |f| x[f * HOP48 + k]);
+        let there = (ramp..HOP48).all(|k| y[k] == right(k));
+        silent += (y[ramp..].iter().all(|v| *v == 0.0) && i >= delays[i]) as usize;
+        assert!(there || y[ramp..].iter().all(|v| *v == 0.0), "frame {i}");
+    }
+    assert_eq!(silent, 2 + 9 + 11, "silence of the difference and no more");
+    let steepest = y.as_flattened().windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+    assert!(steepest < 0.01, "{steepest}");
+    assert_eq!(e.misses(), 0);
+}
+
 /// Whether `f` ends within `seconds`, on a thread of its own.
 fn ends_within(seconds: u64, f: impl FnOnce() + Send + 'static) -> bool {
     let (tell, hear) = std::sync::mpsc::channel();

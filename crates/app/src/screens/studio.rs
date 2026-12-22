@@ -9,7 +9,7 @@ mod picker;
 use super::{Cx, Screen};
 use crate::{platform::Pick, words};
 use desk::Desk;
-pub use desk::folder_row;
+pub use desk::{folder_row, way_row};
 use picker::{For, Picker};
 use std::{path::PathBuf, sync::Arc};
 use vc_core::{
@@ -120,9 +120,10 @@ impl Screen for Studio {
         self.keys(ui, cx);
         self.drop(ui, cx);
         self.picker.ui(ui, cx);
-        if let Some((id, sounds)) = self.picker.result.take()
+        if let Some((id, sounds, way)) = self.picker.result.take()
             && let Some(t) = s.takes.iter().find(|t| t.id == id)
         {
+            self.desk.way = Some(way);
             self.desk.convert(cx, t, sounds)
         }
     }

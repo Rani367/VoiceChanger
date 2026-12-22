@@ -143,9 +143,14 @@ impl Singer {
 
     fn sing(&mut self) -> Result<()> {
         while self.waiting.len() >= VOCODED {
-            columns(self.waiting[..VOCODED].iter(), VOCODED, self.vocoder.input(0));
-            self.vocoder.run()?;
-            let y = &self.vocoder.output(0)[480 * MARGIN..480 * (VOCODED - MARGIN)];
+            // Out of silence the network makes -106 dBFS, for a tenth of a second of work.
+            let silent = self.waiting[..VOCODED].iter().all(|f| *f == [SILENT; MELS]);
+            if !silent {
+                columns(self.waiting[..VOCODED].iter(), VOCODED, self.vocoder.input(0));
+                self.vocoder.run()?;
+            }
+            static NOTHING: [f32; 480 * (VOCODED - 2 * MARGIN)] = [0.0; 480 * (VOCODED - 2 * MARGIN)];
+            let y = if silent { &NOTHING } else { &self.vocoder.output(0)[480 * MARGIN..480 * (VOCODED - MARGIN)] };
             if !y.iter().all(|v| v.is_finite()) {
                 return Err(VoiceError::Internal("the vocoder gave no usable sound".into()));
             }

@@ -6,12 +6,12 @@ use crate::{
 use std::sync::Arc;
 use vc_voice::{Quality, Studio, Voice, mock::MockStudio};
 
-const SPEC: Spec = Spec { quality: Quality::Balanced, step: 0 };
+const SPEC: Spec = Spec { quality: Quality::Balanced, step: 0, round: 0 };
 
 fn path(studio: &dyn Studio, voice: &Arc<Voice>, health: &Arc<EngineHealth>) -> Box<Path> {
     let mut e = studio.live(SPEC.quality).unwrap();
     e.set_voice(voice).unwrap();
-    Box::new(Path::new(e, SPEC, voice.info.id.clone(), HOP, health.clone()))
+    Box::new(Path::new(e, SPEC, voice.clone(), HOP, health.clone()))
 }
 
 fn colour() -> Box<Fx<Colour>> {
@@ -154,6 +154,46 @@ fn engine_faults_are_silent_and_smooth() {
     r.voice(&studio, 5);
     r.feed(&hum);
     assert!(share(&r.others[20_000..], ToneStudio::tone(5)) > 0.99);
+}
+
+/// A new voice in the running engine arrives without a gap, and its colour at the same moment, for engines of every
+/// block. One that the engine refuses comes back, and nothing changes.
+#[test]
+fn a_change_of_voice_and_its_colour_arrive_together() {
+    for (block, latency) in [(480, 960), (1920, 960), (2048, 700)] {
+        let studio = ToneStudio { block, latency, ..Default::default() };
+        let mut r = Rig::new();
+        r.voice(&studio, 3);
+        let hum = |n: usize| (0..HOP * n).map(|i| 0.3 * (i as f32 * 0.02).sin()).collect::<Vec<_>>();
+        r.feed(&hum(100));
+        r.link.from.try_iter().for_each(drop);
+        r.clear();
+        let (old, new) = (studio.voices()[3].clone(), studio.voices()[8].clone());
+        // The new voice is much darker. Its colour must not touch the old one.
+        let dark = || Box::new(Fx(Colour::new(chain::Shape { brightness: -1.0, ..Default::default() }, None, HOP)));
+        r.send(ToGraph::Change { voice: new.clone(), params: Default::default(), colour: Some(dark()) });
+        r.feed(&hum(100));
+        let level = |x: &[f32], i: usize| x.as_chunks::<480>().0.iter().map(|c| share(c, ToneStudio::tone(i)) * crate::level::rms(c) as f64).collect::<Vec<_>>();
+        let (before, after) = (level(&r.others, 3), level(&r.others, 8));
+        let turn = (0..100).find(|i| after[*i] > before[*i]).unwrap();
+        let late = r.link.meters.latency.load(Relaxed) as usize / HOP;
+        assert!(turn <= late + 1, "block {block}: heard after {turn}0 ms, the delay is {late}0 ms");
+        assert!(before[..turn - 1].iter().all(|l| (l / before[0] - 1.0).abs() < 0.05), "block {block}: {before:?}");
+        assert!(r.others.as_chunks::<480>().0.iter().all(|c| crate::level::rms(c) > 0.3 * crate::level::rms(&r.others[..4800])), "block {block}: a gap");
+        let given: Vec<_> = r.link.from.try_iter().collect();
+        assert!(given.iter().any(|m| matches!(m, FromGraph::Changed(v, true) if v.info.id == old.info.id)));
+        assert!(given.iter().any(|m| matches!(m, FromGraph::Colour(_))));
+
+        // Another engine's voice.
+        r.clear();
+        let mut stranger = (*old).clone();
+        stranger.data.engine = "another".into();
+        r.send(ToGraph::Change { voice: Arc::new(stranger), params: Default::default(), colour: Some(colour()) });
+        r.feed(&hum(100));
+        let given: Vec<_> = r.link.from.try_iter().collect();
+        assert!(matches!(&given[..], [FromGraph::Changed(v, false), FromGraph::Colour(_)] if v.data.engine == "another"));
+        assert!(share(&r.others[4800..], ToneStudio::tone(8)) > 0.99);
+    }
 }
 
 /// Mute is for others: the user can still try the voice. Sounds stay audible and push it back.

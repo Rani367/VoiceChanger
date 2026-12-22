@@ -4,7 +4,7 @@ use super::{Cx, ROW};
 use crate::words;
 use vc_core::{
     AppAction, Command, State,
-    state::{FileItem, Progress as Work},
+    state::{FileItem, Progress as Work, Way},
 };
 use vc_ui::{input::Cursor, prelude::*};
 
@@ -126,7 +126,7 @@ fn item(ui: &mut Ui, cx: &mut Cx, cell: &Cell, f: &FileItem) {
     });
     let chip = cx.art.chip(ui, cx.gfx, &f.sound.voice, 32.0);
     ui.add(chip);
-    let voice = words::name_of(cx.state, &f.sound.voice);
+    let voice = words::name_of(cx.state, &f.sound.voice) + if f.way == Way::AsLive { " as live" } else { "" };
     let kind = f.format.extension().to_uppercase();
     let (line, ink) = match &f.progress {
         Work::Waiting => (format!("{voice}, {kind}. Waiting"), t.soft),

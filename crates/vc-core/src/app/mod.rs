@@ -6,6 +6,7 @@ mod devices;
 mod files;
 mod live;
 mod shortcuts;
+mod strain;
 mod takes;
 mod voices;
 
@@ -19,7 +20,7 @@ use crate::{
     notice::{self, Notices, Part, Problem},
     pitch,
     settings::{self, Settings},
-    state::{Light, Pad, Silent, State, Tuning},
+    state::{Light, Pad, Silent, State, Tuning, Way},
     store::{Recovery, Versioned},
 };
 use std::{collections::BTreeMap, sync::Arc, sync::mpsc::Sender};
@@ -97,13 +98,15 @@ impl App {
         st.own_pitch = s.own_pitch;
         st.cleanup = s.cleanup;
         st.quality.automatic = s.quality.is_none();
-        st.quality.now = s.quality.unwrap_or_default();
+        st.quality.now = s.quality.unwrap_or(live::UNMEASURED);
+        // It goes back by itself where it is not needed any more. Every engine has two steps.
+        st.live.step = s.step.min(2);
         st.library.favourites = s.favourites.into();
         st.library.recents = s.recents.into();
         st.presets = s.presets.into();
         st.characters = chain::characters().into();
         st.board.volumes = s.volumes;
-        st.export = s.export;
+        (st.export, st.way) = (s.export, s.way);
         st.size = s.size;
         st.hotkeys = Arc::new(s.hotkeys);
         (st.devices.microphone, st.devices.headphones) = (s.microphone, s.headphones);
@@ -111,12 +114,8 @@ impl App {
         if let Some(v) = s.voice {
             self.choose(v, false);
         }
-        if self.state.first_run {
-            // The welcome converts a sentence at once.
-            let (studio, engines) = (self.cfg.studio.clone(), self.files.engines.clone());
-            self.spawn("warm up", move |_| engines.warm(&*studio), |_, _| ());
-        }
         self.set_loads(s.loads);
+        self.test_later();
         self.load_pads(s.pads);
         self.load_takes();
         self.look_at_devices();
@@ -127,9 +126,9 @@ impl App {
         Settings {
             welcomed: !st.first_run, first_take: self.takes.first.clone(), own_pitch: st.own_pitch, voice: st.sound.as_ref().map(|s| s.voice.clone()),
             tunings: self.tunings.clone(), favourites: st.library.favourites.to_vec(), recents: st.library.recents.to_vec(), presets: st.presets.to_vec(),
-            quality: (!st.quality.automatic).then_some(st.quality.now), loads: st.quality.loads, cleanup: st.cleanup, gains: self.live.gains.clone(),
+            quality: (!st.quality.automatic).then_some(st.quality.now), loads: st.quality.loads, step: st.live.step, cleanup: st.cleanup, gains: self.live.gains.clone(),
             microphone: st.devices.microphone.clone(), headphones: st.devices.headphones.clone(), cable: self.devices.cable.clone(),
-            private: self.devices.private.clone(), pads: st.board.pads.to_vec(), volumes: st.board.volumes, hotkeys: (*st.hotkeys).clone(), export: st.export.clone(), size: st.size,
+            private: self.devices.private.clone(), pads: st.board.pads.to_vec(), volumes: st.board.volumes, hotkeys: (*st.hotkeys).clone(), export: st.export.clone(), way: st.way, size: st.size,
         }
     }
 
@@ -177,7 +176,8 @@ impl App {
                 self.refresh_library();
             }
             Favourite(v, on) => self.favourite(v, on),
-            Preview(v) => self.preview(v),
+            Preview(v) => self.preview(v, Way::AsLive),
+            PreviewAs(v, way) => self.preview(v, way),
             Blend { parts, name } => self.blend(parts, name),
             TryBlend(parts) => self.try_blend(parts),
             RenameVoice(v, name) => self.rename_voice(v, name),
@@ -187,6 +187,7 @@ impl App {
             CloneMore => self.clone_more(),
             CloneAddFile(p) => self.clone_add_file(p),
             CloneFinish => self.clone_finish(),
+            CloneStop => self.clone_stop(),
             CloneCancel => self.clone_cancel(),
 
             ReadLine => self.read_line(),
@@ -195,7 +196,7 @@ impl App {
             Record(on) => self.record(on),
             SaveLast30 => self.save_last_30(),
             AddTake(p) => self.add_take(p),
-            Revoice(t, s) => _ = self.revoice(&t, s),
+            Revoice(t, s) => _ = self.revoice(&t, s, self.state.way),
             CancelVersion(t, i) => self.cancel_version(&t, i),
             DeleteVersion(t, i) => self.delete_version(&t, i),
             TrimTake(t, part) => self.trim_take(&t, part),
@@ -213,6 +214,7 @@ impl App {
             RetryFile(id) => self.retry_file(id),
             ForgetFile(id) => self.forget_file(id),
             SetExport(e) => self.state.export = e,
+            SetWay(w) => self.state.way = w,
             SetSize(x) => self.state.size = x,
 
             AddPad(p) => self.add_pad(p),
@@ -297,7 +299,9 @@ impl App {
     fn delete_all(&self) {
         let ours = |p: &std::path::Path| {
             let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            ["takes", "trash", "sounds", "voices"].contains(&name.as_str()) || name.starts_with("settings.") && (name.ends_with(".json") || name.ends_with(".tmp"))
+            // Also what an interrupted save has left behind.
+            let file = |n: &str, end: &str| name.starts_with(n) && (name.ends_with(end) || name.ends_with(".tmp"));
+            ["takes", "trash", "sounds", "voices"].contains(&name.as_str()) || file("settings.", ".json") || file("speaker.", ".wav")
         };
         for p in std::fs::read_dir(&self.cfg.data).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| ours(p)) {
             let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
@@ -315,6 +319,7 @@ impl App {
         self.step_live();
         self.step_takes();
         self.step_files();
+        self.step_clone();
         self.step_board();
         self.notices.expire(self.now);
         self.publish();
@@ -395,6 +400,7 @@ impl App {
         self.live.shut_down();
         self.takes.shut_down();
         self.files.shut_down();
+        self.clone.iter_mut().for_each(voices::CloneRun::stop);
         if self.erase {
             std::mem::take(&mut self.unfinished).wait();
             return self.delete_all();

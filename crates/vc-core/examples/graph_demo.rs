@@ -26,7 +26,7 @@ fn main() {
     let path = || {
         let mut e = studio.live(Quality::Balanced).ok()?;
         e.set_voice(&voice).ok()?;
-        Some(Box::new(Path::new(e, Spec { quality: Quality::Balanced, step: 0 }, voice.info.id.clone(), HOP, Arc::default())))
+        Some(Box::new(Path::new(e, Spec { quality: Quality::Balanced, step: 0, round: 0 }, voice.clone(), HOP, Arc::default())))
     };
     let colour = |c: Option<&str>| {
         let c = c.map(|id| Character { id: id.into(), amount: 0.8 });

@@ -400,6 +400,7 @@ fn a_crash_during_an_exchange() {
     let mut survived = 0;
     for steps in 0..8 {
         let mut r = Rig::new();
+        r.knobs.rigid.store(true, Relaxed);
         r.say(hum(60));
         r.go_live(3);
         r.run(0.02 * (steps / 4) as f64);
@@ -420,6 +421,51 @@ fn a_crash_during_an_exchange() {
         survived += s.live.silent.is_none() as usize;
     }
     assert!(survived > 0, "the leaving engine was never hit");
+}
+
+/// An engine that changes its voice itself crashes around such a change: silence, then another engine with the voice
+/// that was chosen last, and the state says all the time what others hear.
+#[test]
+fn a_crash_during_a_change_of_voice() {
+    for steps in 0..8 {
+        let mut r = Rig::new();
+        r.say(hum(60));
+        r.go_live(3);
+        r.run(0.02 * (steps / 4) as f64);
+        r.send(Choose(voice(8)));
+        r.run(0.02 * (steps % 4) as f64);
+        r.knobs.panic.store(true, Relaxed);
+        r.run(0.1);
+        r.send(Choose(voice(5)));
+        r.until("back", |s| s.live.voice == Some(voice(5)) && s.live.silent.is_none() && s.live.loading.is_none());
+        r.run(0.5);
+        r.forget();
+        r.run(0.3);
+        assert_eq!(who(&r.others()), Some(5), "after {steps} steps");
+    }
+}
+
+/// Another quality is on its way when the user picks another voice: the engine that speaks takes it at once, and the
+/// next one has it too.
+#[test]
+fn a_voice_does_not_wait_for_a_quality() {
+    let mut r = Rig::new();
+    r.say(hum(60));
+    r.go_live(3);
+    r.settle();
+    r.knobs.hold(true);
+    r.send(SetQuality(Some(Quality::Fastest)));
+    r.run(0.2);
+    r.send(Choose(voice(8)));
+    r.run(0.4);
+    r.forget();
+    r.run(0.3);
+    assert_eq!((r.state().live.voice.clone(), who(&r.others())), (Some(voice(8)), Some(8)));
+    r.knobs.hold(false);
+    r.until("exchanged", |s| s.live.loading.is_none());
+    r.run(0.5);
+    let x = r.others();
+    assert_eq!((who(&x[x.len() - 9600..]), longest_silence(&x) < 0.002), (Some(8), true));
 }
 
 /// The voice that speaks was deleted, and the next one cannot be loaded: the deleted one is not chosen

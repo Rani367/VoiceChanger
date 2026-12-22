@@ -264,7 +264,7 @@ fn everywhere(ui: &mut Ui, cx: &mut Cx) {
             let mut i = QUALITIES.iter().position(|x| *x == q.now).unwrap_or(1);
             ui.with(El::row().w_full().h(20.0).between(), |ui| {
                 ui.add(El::text("Quality", type_::LABEL));
-                if q.automatic && (q.measuring || q.loads.is_some()) {
+                if q.automatic && !q.failed {
                     ui.add(El::text("Picked for this computer", type_::SMALL).color(t.soft));
                 } else if Button::new("Pick for me").kind(Kind::Plain).flush_end().height(24.0).show(ui).clicked() {
                     cx.send(Command::SetQuality(None))

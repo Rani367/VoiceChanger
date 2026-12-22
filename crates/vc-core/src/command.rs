@@ -5,7 +5,7 @@ use crate::{
     codec::Format,
     keys::{Binding, HotAction},
     library::Query,
-    state::{Choice, Export, Side, Size, Sound, TakeId, Volumes, Whose},
+    state::{Choice, Export, Side, Size, Sound, TakeId, Volumes, Way, Whose},
 };
 use std::path::PathBuf;
 use vc_voice::{Quality, VoiceId};
@@ -50,6 +50,8 @@ pub enum Command {
     Favourite(VoiceId, bool),
     /// Plays the user's first take in this voice.
     Preview(VoiceId),
+    /// The same in one of the two ways. [`Command::Preview`] sounds as live, because a voice is chosen for that.
+    PreviewAs(VoiceId, Way),
     Blend { parts: Vec<(VoiceId, f32)>, name: String },
     /// Plays the user's first take in a blend that nobody has kept yet. The next one replaces it, going on at
     /// the same place; an empty list forgets it. See [`crate::library::is_draft`].
@@ -64,6 +66,8 @@ pub enum Command {
     CloneMore,
     CloneAddFile(PathBuf),
     CloneFinish,
+    /// Stops making the voice. What was read stays, so it can be made again.
+    CloneStop,
     CloneCancel,
 
     // ---- first run, takes and player ----
@@ -98,6 +102,8 @@ pub enum Command {
     /// Removes an entry from the list, never the file.
     ForgetFile(u32),
     SetExport(Export),
+    /// For everything that is converted from now on.
+    SetWay(Way),
 
     // ---- soundboard ----
     AddPad(PathBuf),

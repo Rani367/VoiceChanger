@@ -66,6 +66,16 @@ pub struct Sound {
     pub tuning: Tuning,
 }
 
+/// How a recording gets its new voice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Way {
+    /// [`vc_voice::Studio::file`]: sounds most like a real person, at the voice's own pitch.
+    #[default]
+    Natural,
+    /// [`vc_voice::Studio::file_as_live`]: what others hear live, without the hurry.
+    AsLive,
+}
+
 /// Adjustments to a voice, remembered for every voice separately.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -136,6 +146,8 @@ pub struct State {
     pub files: List<FileItem>,
     /// Where converted files and exports go, and as what.
     pub export: Export,
+    /// How takes and files are converted from now on.
+    pub way: Way,
     pub size: Size,
     pub board: Board,
     pub cloning: Option<Cloning>,
@@ -229,8 +241,10 @@ pub struct QualityChoice {
     pub now: Quality,
     /// Chosen by measuring this computer.
     pub automatic: bool,
-    /// That is going on now. If it fails there are no `loads` afterwards.
+    /// That is going on now.
     pub measuring: bool,
+    /// It was tried and gave no answer. Otherwise no `loads` mean that it waits for a quiet moment.
+    pub failed: bool,
     /// Computing time in percent of real time, by quality (Fastest, Balanced, Best), once measured.
     pub loads: Option<[u32; 3]>,
 }
@@ -384,6 +398,9 @@ pub struct Version {
     /// Converted while recording, not afterwards at best quality.
     #[serde(default)]
     pub live: bool,
+    /// How it was converted afterwards.
+    #[serde(default)]
+    pub way: Way,
     #[serde(skip, default = "ready")]
     pub progress: Progress,
 }
@@ -424,6 +441,7 @@ pub struct FileItem {
     pub id: u32,
     pub source: PathBuf,
     pub sound: Sound,
+    pub way: Way,
     pub format: Format,
     pub progress: Progress,
     pub result: Option<PathBuf>,
@@ -524,6 +542,8 @@ pub struct Cloning {
     /// Usable speech so far, and the least that is needed, in seconds.
     pub speech: f32,
     pub needed: f32,
+    /// While it is made: 0..1 in steps of a hundredth. It takes up to a minute.
+    pub made: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]

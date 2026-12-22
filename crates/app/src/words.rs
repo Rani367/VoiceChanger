@@ -6,7 +6,7 @@ use vc_core::{
     Fix, Notice, Part, Problem, State,
     chain::Cleanup,
     library::{Height, Sort, Tone},
-    state::{Blocked, Hear, Light, MicSetup, Silent, Size},
+    state::{Blocked, Hear, Light, MicSetup, Silent, Size, Way},
 };
 use vc_voice::{Kind, PitchRange, Presents, Quality, VoiceId};
 
@@ -236,6 +236,19 @@ pub fn cleanup(c: Cleanup) -> (&'static str, &'static str) {
     }
 }
 
+/// The two ways to convert a recording: the name, and what to expect.
+pub fn way(w: Way) -> (&'static str, &'static str) {
+    match w {
+        Way::Natural => ("Most natural", "Sounds most like a real person, and a little different from your live voice."),
+        Way::AsLive => ("Like my live voice", "Sounds the way others hear you when you speak live."),
+    }
+}
+/// Raised by this many semitones, a natural file scored lower than one made like the live voice.
+pub const FAR_UP: f32 = 6.0;
+
+/// How close the copy of a person comes. Measured, see `docs/engines/README.md`: live copies go 35 to 50 % of the way.
+pub const COPIES: &str = "Converted files come close to the person. Live, a copy only leans towards them, about halfway at best.";
+
 /// How large the interface is: its name, and how much larger than usual.
 pub fn size(s: Size) -> (&'static str, f32) {
     match s {
@@ -361,6 +374,17 @@ pub(crate) mod tests {
             let (label, _) = p.fix();
             assert!((2..=24).contains(&label.len()), "{label}");
         }
+    }
+
+    #[test]
+    fn what_to_expect_of_files_and_copies() {
+        for w in [Way::Natural, Way::AsLive] {
+            let (name, line) = way(w);
+            plain(name);
+            plain(line);
+            assert!(name.len() <= 20 && line.len() <= 80 && line.ends_with('.'), "{line}");
+        }
+        plain(COPIES);
     }
 
     #[test]

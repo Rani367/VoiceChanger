@@ -125,6 +125,8 @@ pub struct Meeting {
 pub struct RvcLive {
     format: Format,
     meeting: Meeting,
+    /// [`Meeting::wait`] for the steps of [`crate::Studio::live_larger`] that need no other networks.
+    steps: Vec<Option<usize>>,
     chain: Chain<Job>,
     controls: Controls,
     /// The user's own speech, heard before the first sound.
@@ -138,6 +140,8 @@ pub struct RvcLive {
     at: usize,
     number: usize,
     clock: usize,
+    /// Frames of the stream that were due already. When the engine gets more time, they are not played again.
+    played: usize,
     stream: u32,
     restart: bool,
     /// The last frame was missing, so the next one fades in.
@@ -161,17 +165,25 @@ impl RvcLive {
     pub(super) fn new(format: Format, meeting: Meeting, on_thread: fn(), stages: Vec<(&str, Work<Job>)>, devices: Vec<(&'static str, Device)>, controls: Controls, speech: Option<Arc<[f32]>>) -> Result<Self> {
         let mut e = Self {
             chain: Chain::new(on_thread, stages)?,
-            controls, speech, ready: Vec::new(), filling: None, playing: None, under_way: 0, at: 0, number: 0, clock: 0, stream: 0,
-            restart: true, dry: false, last: 0.0, misses: 0, load: 0.0, times: Times::default(), threshold: 0.0, devices, device_failed: None, format, meeting,
+            controls, speech, ready: Vec::new(), filling: None, playing: None, under_way: 0, at: 0, number: 0, clock: 0, played: 0, stream: 0,
+            restart: true, dry: false, last: 0.0, misses: 0, load: 0.0, times: Times::default(), threshold: 0.0, devices, device_failed: None, format, meeting, steps: Vec::new(),
         };
-        // One is filled and one is played while the others are under way.
-        e.ready = (0..e.most_under_way() + 2).map(|_| Job::new(&format)).collect();
+        e.may_wait(Vec::new());
         Ok(e)
     }
 
+    /// Before the first sound: [`Meeting::wait`] of each step that [`LiveEngine::change_step`] can be asked for. `None`
+    /// needs another engine.
+    pub fn may_wait(&mut self, steps: Vec<Option<usize>>) {
+        self.steps = steps;
+        let longest = self.steps.iter().flatten().fold(self.meeting.wait, |a, b| a.max(*b));
+        // One is filled and one is played while the others are under way.
+        self.ready.resize_with(self.most_under_way(longest) + 2, || Job::new(&self.format));
+    }
+
     /// One more than can be on time, so that a single slow block does not cost its successor.
-    fn most_under_way(&self) -> usize {
-        self.meeting.wait.div_ceil(self.format.block).max(1) + 1
+    fn most_under_way(&self, wait: usize) -> usize {
+        wait.div_ceil(self.format.block).max(1) + 1
     }
 
     pub fn format(&self) -> &Format {
@@ -216,10 +228,11 @@ impl RvcLive {
     }
 
     fn hand_over(&mut self) -> Result<()> {
+        let most = self.most_under_way(self.meeting.wait);
         // Blocks of an earlier stream may still be under way.
-        while self.playing.is_none() && self.under_way >= self.most_under_way() && self.fetch(self.meeting.patient)? {}
+        while self.playing.is_none() && self.under_way >= most && self.fetch(self.meeting.patient)? {}
         // Too many under way: this block is lost, because later ones would only be later.
-        if self.under_way < self.most_under_way() && let Some(mut job) = self.filling.take() {
+        if self.under_way < most && let Some(mut job) = self.filling.take() {
             job.controls = self.controls;
             (job.restart, job.keep) = (std::mem::take(&mut self.restart), false);
             (job.stream, job.number, job.started) = (self.stream, self.number, Instant::now());
@@ -233,23 +246,37 @@ impl RvcLive {
         Ok(())
     }
 
+    /// The last sample dies away instead of cutting the wave.
+    fn fall_silent(&mut self, output: &mut [f32]) {
+        output[..RAMP].iter_mut().enumerate().for_each(|(i, y)| *y = self.last * (1.0 - i as f32 / RAMP as f32));
+        (self.dry, self.last) = (true, 0.0);
+    }
+
     fn play(&mut self, output: &mut [f32]) -> Result<()> {
-        let Some(at) = self.clock.checked_sub(self.format.block - 1 + self.meeting.wait) else { return Ok(()) };
+        let due = self.clock.checked_sub(self.format.block - 1 + self.meeting.wait);
+        let Some(at) = due.filter(|at| *at >= self.played) else {
+            // Before the first sound there is nothing to end.
+            if self.played > 0 {
+                self.fall_silent(output);
+            }
+            return Ok(());
+        };
+        let jump = at > self.played;
+        self.played = at + 1;
         let (number, frame) = (at / self.format.block, at % self.format.block);
         while self.playing.as_ref().is_none_or(|p| p.number < number) && self.under_way > 0 && self.fetch(self.meeting.patient)? {}
         match self.playing.as_ref().filter(|p| p.number == number) {
             Some(p) => {
                 output.copy_from_slice(&p.output[frame * HOP48..][..HOP48]);
-                if std::mem::take(&mut self.dry) {
-                    output[..RAMP].iter_mut().enumerate().for_each(|(i, y)| *y *= i as f32 / RAMP as f32);
+                if std::mem::take(&mut self.dry) || jump {
+                    let share = |i| i as f32 / RAMP as f32;
+                    output[..RAMP].iter_mut().enumerate().for_each(|(i, y)| *y = *y * share(i) + self.last * (1.0 - share(i)));
                 }
                 self.last = output[HOP48 - 1];
             }
             None => {
                 self.misses += (frame == 0 || !self.dry) as u64;
-                // The last sample dies away instead of cutting the wave.
-                output[..RAMP].iter_mut().enumerate().for_each(|(i, y)| *y = self.last * (1.0 - i as f32 / RAMP as f32));
-                (self.dry, self.last) = (true, 0.0);
+                self.fall_silent(output);
             }
         }
         Ok(())
@@ -382,6 +409,11 @@ impl LiveEngine for RvcLive {
         self.controls.voice.copy_from_slice(super::vector_of(voice)?);
         Some(HOP48 * (self.format.block - 1 + self.meeting.wait - self.at))
     }
+    fn change_step(&mut self, step: usize) -> bool {
+        let Some(Some(wait)) = self.steps.get(step) else { return false };
+        self.meeting.wait = *wait;
+        true
+    }
     fn set_params(&mut self, p: Params) {
         self.controls.melody = Melody::of(p);
     }
@@ -398,7 +430,7 @@ impl LiveEngine for RvcLive {
         // What is still under way belongs to the old stream and is thrown away when it arrives.
         self.stream = self.stream.wrapping_add(1);
         self.ready.extend(self.playing.take());
-        (self.at, self.number, self.clock, self.restart, self.dry, self.last) = (0, 0, 0, true, false, 0.0);
+        (self.at, self.number, self.clock, self.played, self.restart, self.dry, self.last) = (0, 0, 0, 0, true, false, 0.0);
     }
 
     fn load(&self) -> Option<f32> {

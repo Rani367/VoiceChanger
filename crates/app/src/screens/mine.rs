@@ -3,13 +3,16 @@
 use super::{
     Cx, Screen,
     blend::{Blend, Kept},
-    clone::Copy,
+    clone::{Copy, honest},
     flow::{self, Form, pearl},
-    voices::{Act, Card, is_escape, pitch_line, play, sentence},
+    voices::{Act, Card, Heard, is_escape, pitch_line, play, sentence},
 };
 use crate::words;
 use std::sync::Arc;
-use vc_core::{Command, Problem};
+use vc_core::{
+    Command, Problem, State,
+    state::{Progress as Work, Side, Way},
+};
 use vc_ui::{
     input::{Cursor, NamedKey as K},
     prelude::*,
@@ -54,6 +57,8 @@ struct Flight {
     before: Vec<VoiceId>,
     said: u64,
     form: Form,
+    /// The voice is the copy of a person: its page opens when it has landed, and says how close it comes.
+    copy: bool,
     /// Its card has been drawn, so it knows where to go.
     aimed: bool,
     landed: bool,
@@ -79,12 +84,57 @@ impl Mine {
     fn back(&mut self, cx: &Cx) {
         match self.room {
             Room::Blend => self.blend.away(cx),
-            // While it is being made there is nothing to stop.
+            // Also one that is being made: nobody should wonder later where it comes from.
             Room::Copy => cx.send(Command::CloneCancel),
             Room::Shelf => {}
         }
         self.room = Room::Shelf
     }
+}
+
+/// Whether the user's own sentence is being played, or prepared, in this voice and this way.
+fn heard(s: &State, id: &VoiceId, way: Way) -> Option<Heard> {
+    let sample = s.library.sample.as_ref()?;
+    let take = s.takes.iter().find(|t| t.id == *sample)?;
+    let mine = |i: usize| take.versions.get(i).filter(|v| v.sound.voice == *id && v.way == way);
+    if s.player.playing && s.player.take.as_ref() == Some(sample) && matches!(s.player.side, Side::Version(i) if mine(i).is_some()) {
+        return Some(Heard::Playing);
+    }
+    (0..take.versions.len()).filter_map(mine).find_map(|v| match v.progress {
+        Work::Waiting => Some(Heard::Preparing(0.0)),
+        Work::Working(x) => Some(Heard::Preparing(x)),
+        _ => None,
+    })
+}
+
+/// A copy is one person in files and another one live, so both can be heard.
+fn both_ways(ui: &mut Ui, cx: &mut Cx, id: &VoiceId) -> bool {
+    let mut asks = false;
+    ui.with(El::row().key("both").w_full().gap(9.0), |ui| {
+        for (way, label) in [(Way::Natural, "Hear it in a file"), (Way::AsLive, "Hear it live")] {
+            let now = heard(cx.state, id, way);
+            ui.with(El::row().key(label).grow(1.0), |ui| {
+                let (words, icon) = match now {
+                    Some(Heard::Playing) => ("Stop", icon::STOP),
+                    Some(Heard::Preparing(_)) => ("One moment", icon::PLAY),
+                    None => (label, icon::PLAY),
+                };
+                if !Button::new(words).key("go").icon(icon).wide().show(ui).clicked() {
+                    return;
+                }
+                match now {
+                    _ if cx.state.library.sample.is_none() => {
+                        cx.open(super::Dialog::Read);
+                        asks = true
+                    }
+                    Some(Heard::Playing) => cx.send(Command::Pause),
+                    Some(Heard::Preparing(_)) => {}
+                    None => cx.send(Command::PreviewAs(id.clone(), way)),
+                }
+            });
+        }
+    });
+    asks
 }
 
 fn made_here(cx: &Cx) -> Vec<Arc<Voice>> {
@@ -123,13 +173,13 @@ impl Screen for Mine {
                         if let Some(Kept { name, form }) = self.blend.ui(ui, cx, area, k) {
                             let before = made_here(cx).iter().map(|v| v.info.id.clone()).collect();
                             let said = cx.state.notices.iter().map(|n| n.id).max().unwrap_or(0);
-                            self.flight = Some(Flight { voice: None, name, before, said, form, aimed: false, landed: false });
+                            self.flight = Some(Flight { voice: None, name, before, said, form, copy: false, aimed: false, landed: false });
                             self.room = Room::Shelf;
                         }
                     }
                     Room::Copy => {
                         if let Some((voice, form)) = self.copy.ui(ui, cx, area, k) {
-                            self.flight = Some(Flight { voice: Some(voice), name: String::new(), before: Vec::new(), said: 0, form, aimed: false, landed: false });
+                            self.flight = Some(Flight { voice: Some(voice), name: String::new(), before: Vec::new(), said: 0, form, copy: true, aimed: false, landed: false });
                             self.room = Room::Shelf
                         }
                     }
@@ -290,7 +340,10 @@ impl Mine {
         f.form.show(!f.landed);
         flow::paint(ui, "flight", cx.art.shaders, vec![f.form.blob()], 1.0);
         if f.form.is_gone() {
-            self.flight = None
+            let new = self.flight.take().filter(|f| f.copy).and_then(|f| f.voice);
+            if let Some(v) = new.filter(|_| self.room == Room::Shelf && !cx.covered) {
+                self.show(cx, v)
+            }
         } else if !f.aimed {
             ui.wake_in(0.1)
         }
@@ -332,9 +385,16 @@ impl Mine {
                 });
             });
             pitch_line(ui, v.info.pitch, s.own_pitch);
-            ui.add(El::text(format!("{} {}.", sentence(&v.info.about), words::compared(v.info.pitch, s.own_pitch)), type_::BODY.wrap()).color(t.soft));
+            let copy = v.info.kind == Origin::Cloned;
+            // How close it comes follows below, in more words than its card has.
+            let about = if copy { "Made on this computer from a recording.".into() } else { sentence(&v.info.about) };
+            ui.add(El::text(format!("{about} {}.", words::compared(v.info.pitch, s.own_pitch)), type_::BODY.wrap()).color(t.soft));
+            if copy {
+                honest(ui);
+                *close |= both_ways(ui, cx, &id)
+            }
             let p = &v.info.provenance;
-            ui.scroll_y(El::col().key("facts").w_full().max_h((ui.size.y - 440.0).clamp(90.0, 230.0)).gap(6.0).pads([0.0, 0.0, 14.0, 0.0]).fade_edges([0.0, 0.0, 14.0, 0.0]), |ui| {
+            ui.scroll_y(El::col().key("facts").w_full().max_h((ui.size.y - if copy { 540.0 } else { 440.0 }).clamp(if copy { 60.0 } else { 90.0 }, 230.0)).gap(6.0).pads([0.0, 0.0, 14.0, 0.0]).fade_edges([0.0, 0.0, 14.0, 0.0]), |ui| {
                 for (k, text) in [("Source", &p.source), ("Consent", &p.consent), ("Licence", &p.license), ("Credit", &p.attribution)] {
                     if text.trim().is_empty() {
                         continue;
@@ -348,7 +408,7 @@ impl Mine {
             ui.with(El::row().w_full().gap(9.0).pads([6.0, 0.0, 0.0, 0.0]), |ui| {
                 self.sure = Button::new("Delete").kind(Kind::Plain).flush_start().show(ui).clicked();
                 ui.add(El::spacer());
-                if Button::new("Listen").icon(icon::PLAY).show(ui).clicked() {
+                if !copy && Button::new("Listen").icon(icon::PLAY).show(ui).clicked() {
                     play(cx, &id);
                     *close |= s.library.sample.is_none()
                 }

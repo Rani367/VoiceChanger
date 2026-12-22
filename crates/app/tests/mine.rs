@@ -241,7 +241,9 @@ fn copying_a_voice() {
     let mut b = mine();
     b.click("Copy a voice");
     b.run(0.8);
-    assert!(b.sees("Converted files come closest to the recording. Live, the voice is similar, but not the same person."));
+    // What to expect is said before the work, and again on the page of the new voice.
+    let honest = voice_changer::words::COPIES;
+    assert!(b.sees(honest));
     b.click("Name of the voice");
     for _ in 0..12 {
         b.key(NamedKey::Backspace);
@@ -298,16 +300,36 @@ fn copying_a_voice() {
     assert!(b.sees("not a recording.wav cannot be used"), "{:?}", b.names());
     assert_eq!(b.state().cloning.as_ref().unwrap().speech, now);
 
+    // It takes a while, shows how far it is, and can be stopped without losing what was read.
+    b.knobs.slow.store(true, std::sync::atomic::Ordering::Relaxed);
+    b.click("Make the voice");
+    b.until("begun", |s| s.cloning.as_ref().is_some_and(|c| c.made > 0.0));
+    b.run(1.0);
+    assert!(b.sees("Making Attic") && b.sees("Making the voice"));
+    b.click("Stop");
+    b.until("stopped", |s| s.cloning.as_ref().is_some_and(|c| c.stage == CloneStage::Samples));
+    b.finish_jobs();
+    b.run(1.0);
+    assert_eq!((made(&b), b.state().cloning.as_ref().unwrap().speech), (0, now));
+    b.knobs.slow.store(false, std::sync::atomic::Ordering::Relaxed);
+
     b.click("Make the voice");
     b.until("made", |s| s.cloning.is_none());
-    b.run(2.0);
+    b.run(3.0);
+    assert!(b.sees("A copy you made") && b.sees(honest), "{:?}", b.names());
+    // Both sides of it can be heard, but first there has to be a sentence.
+    b.click("Hear it in a file");
+    b.run(0.8);
+    assert!(b.sees("Hear yourself in every voice") && !b.sees("A copy you made"));
+    b.click("Not now");
+    b.run(0.8);
     assert_eq!((b.shell.view.mine.room(), made(&b)), (Room::Shelf, 1));
     assert!(b.sees("Attic, Your copy"), "{:?}", b.names());
     // Where it comes from stays with it.
     b.h.ui.set_focus(None);
     b.text("i");
     b.run(0.8);
-    assert!(b.sees("A copy you made"));
+    assert!(b.sees("A copy you made") && b.sees(honest));
     let consent = b.state().library.voices.last().unwrap().info.provenance.consent.clone();
     assert!(consent.contains("I agree"));
     b.click("Delete");

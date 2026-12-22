@@ -75,9 +75,12 @@ fn engine(q: Quality, wait: usize, patient: bool) -> RvcLive {
     let rvc = RVC.as_ref().unwrap();
     let mut e = rvc.live_with(&Plan { wait, ..rvc.guess(q) }, Options { gate: Threshold::Fixed(-60.0), patient, ..Options::default() }).unwrap();
     e.set_voice(&voice(80)).unwrap();
+    e.may_wait(vec![Some(wait), Some(wait + 4)]);
     e
 }
 
+/// 10 ms.
+const HOP: usize = 480;
 const QUALITIES: [Quality; 3] = [Quality::Fastest, Quality::Balanced, Quality::Best];
 
 fn run(e: &mut RvcLive, x: &[f32]) -> Vec<f32> {
@@ -108,6 +111,15 @@ fn nothing_is_allocated_after_warm_up() {
             if i == 60 {
                 e.set_voice(&b).unwrap();
                 e.set_params(Params { semitones: 5.0, expression: 0.5 });
+            }
+            if i == 70 {
+                assert!(e.change_step(1));
+            }
+            if i == 90 {
+                assert!(e.change_step(0));
+            }
+            if i == 80 {
+                assert!(e.change_voice(&a).is_some());
             }
             if i == 100 {
                 e.reset();
@@ -299,6 +311,29 @@ fn changing_voice_pitch_and_expression_does_not_click() {
     }
 }
 
+/// A voice that changes while sound flows is heard from the sample on that the engine names, and not before.
+#[test]
+fn a_change_of_voice_is_heard_when_it_says() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    if no_models() {
+        return;
+    }
+    let (x, other) = (speech(), voice(50));
+    for (q, wait) in [(Quality::Best, 5), (Quality::Balanced, 0), (Quality::Best, 0)] {
+        let same = run(&mut engine(q, wait, true), &x);
+        // At the start of a block, in the middle, and just before the end.
+        for at in [32, 35, 39] {
+            let mut e = engine(q, wait, true);
+            let mut y = run(&mut e, &x[..at * HOP]);
+            let lag = e.change_voice(&other).unwrap();
+            y.extend(run(&mut e, &x[at * HOP..]));
+            let first = same.iter().zip(&y).position(|(a, b)| a != b).unwrap();
+            println!("{q:?}, wait {wait}: changed at {at}, heard after {} ms, as said: {} ms", (first - at * HOP) as f32 / 48.0, lag as f32 / 48.0);
+            assert!(lag <= e.latency() && (at * HOP + lag..at * HOP + lag + HOP).contains(&first));
+        }
+    }
+}
+
 #[test]
 fn a_voice_of_another_engine_is_refused() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
@@ -307,4 +342,5 @@ fn a_voice_of_another_engine_is_refused() {
     }
     let mut e = engine(Quality::Best, 0, true);
     assert!(matches!(e.set_voice(&MockStudio::default().voices()[0]), Err(VoiceError::Unsupported(_))));
+    assert!(e.change_voice(&MockStudio::default().voices()[0]).is_none());
 }

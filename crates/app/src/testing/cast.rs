@@ -120,8 +120,14 @@ impl Studio for ShowStudio {
     fn file(&self) -> Result<Box<dyn FileEngine>> {
         self.engines.file()
     }
+    fn file_as_live(&self) -> Result<Box<dyn FileEngine>> {
+        self.engines.file_as_live()
+    }
     fn clone_voice(&self, audio: &[f32], rate: u32, info: VoiceInfo) -> Result<Voice> {
         self.engines.clone_voice(audio, rate, info)
+    }
+    fn clone_voice_while(&self, audio: &[f32], rate: u32, info: VoiceInfo, progress: &mut dyn FnMut(f32) -> std::ops::ControlFlow<()>) -> Result<Voice> {
+        self.engines.clone_voice_while(audio, rate, info, progress)
     }
     fn blend(&self, parts: &[(Arc<Voice>, f32)], info: VoiceInfo) -> Result<Voice> {
         self.engines.blend(parts, info)

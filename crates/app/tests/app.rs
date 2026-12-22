@@ -495,9 +495,10 @@ fn trouble_has_a_way_out() {
     b.run(0.8);
     assert!(b.sees("Headphones disconnected"));
 
-    // The engine does not start.
+    // The engine does not start. One for the usual quality was ready before anybody asked.
     let mut b = bench();
     b.knobs.fail.store(true, Relaxed);
+    b.send(Command::SetQuality(Some(vc_voice::Quality::Fastest)));
     choose(&mut b, "Saoirse");
     b.click("Start");
     b.run(1.5);
@@ -626,10 +627,11 @@ fn three_lights() {
     assert!(b.sees("Pick it in your app"));
 }
 
-/// Loading a second voice while the first one speaks.
+/// Loading a second voice while the first one speaks, with an engine that cannot change its voice.
 #[test]
 fn others_hear_the_old_voice_until_the_new_one_is_ready() {
     let mut b = live("Saoirse");
+    b.knobs.rigid.store(true, Relaxed);
     b.knobs.hold(true);
     b.send(Command::SetQuality(Some(vc_voice::Quality::Best)));
     b.click("Juno, Bold");

@@ -3,7 +3,8 @@
 How Windows becomes a first-class platform next to macOS: virtual microphone, testing without a PC,
 inference, app integration, and what cannot be equal. Written 22 December 2026.
 
-**Nothing in this plan has run on Windows.** This was reading and writing only. The interface and the audio
+**This is the plan as it was written, before anything had run on Windows.** What runs there now is in [platform.md](platform.md),
+and what a PC has to show in [windows-first-hour.md](windows-first-hour.md). It was reading and writing only. The interface and the audio
 backend for Windows have their own documents and are covered here only where they touch these topics.
 
 How to read the claims:

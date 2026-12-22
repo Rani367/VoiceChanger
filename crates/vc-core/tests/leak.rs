@@ -199,14 +199,26 @@ fn devices_and_permissions() {
 /// Many of these at once, in random order and with random pauses.
 #[test]
 fn chaos() {
+    chaos_with(false, 77);
+}
+
+/// The same with engines that have to be exchanged for every voice.
+#[test]
+fn chaos_with_exchanges() {
+    chaos_with(true, 78);
+}
+
+fn chaos_with(rigid: bool, seed: u64) {
     let mut w = Watch::new();
+    w.rig.knobs.rigid.store(rigid, Relaxed);
+    w.rig.knobs.elastic.store(!rigid, Relaxed);
     w.rig.go_live(0);
-    let mut rng = Rng::new(77);
+    let mut rng = Rng::new(seed);
     let sim = w.rig.sim.clone();
     let knobs = Arc::clone(&w.rig.knobs);
     let mut plugged = true;
     for k in 0..150 {
-        let what = (rng.uniform() * 14.0) as usize;
+        let what = (rng.uniform() * 15.0) as usize;
         let i = (rng.uniform() * 12.0) as usize;
         match what {
             0..=2 => w.rig.send(Choose(voice(i))),
@@ -223,6 +235,7 @@ fn chaos() {
             }
             11 => w.rig.send(Compare(false)),
             12 => w.rig.send(Record(i.is_multiple_of(2))),
+            13 => _ = knobs.late.fetch_add(1, Relaxed),
             _ => w.rig.send(SetCleanup([Cleanup::Off, Cleanup::Pauses, Cleanup::Off, Cleanup::Strong][i % 4])),
         }
         let pause = 0.02 + 0.5 * rng.uniform() * rng.uniform();

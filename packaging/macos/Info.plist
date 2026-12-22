@@ -29,6 +29,13 @@
 	<string>@VERSION@</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.music</string>
+	<!-- Large pieces of memory go back to the system as soon as they are free. Without this the system keeps gigabytes
+	     for the app after files were converted, and up to 6 GB while it converts them. docs/engines/README.md -->
+	<key>LSEnvironment</key>
+	<dict>
+		<key>MallocLargeCache</key>
+		<string>0</string>
+	</dict>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSMultipleInstancesProhibited</key>

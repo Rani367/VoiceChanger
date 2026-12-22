@@ -1,8 +1,9 @@
 //! Recordings: guided reading, free recording, the last 30 seconds, converting them to voices later,
 //! and playing them. Every take is a folder with the original and its versions in step.
 
-use super::App;
+use super::{App, live};
 use crate::{
+    chain,
     codec::{self, Audio, WavWriter},
     coach::{self, Coach, Hint},
     handle::Config,
@@ -13,8 +14,8 @@ use crate::{
     library::is_draft,
     notice::Problem,
     phrases, pitch,
-    render::render,
-    state::{Player, Progress, ReadFor, Reading, Side, Sound, Take, TakeId, Tuning, Version, sane_trim},
+    render::{Order, render},
+    state::{Player, Progress, ReadFor, Reading, Side, Sound, Take, TakeId, Tuning, Version, Way, sane_trim},
     store,
 };
 use std::{
@@ -31,12 +32,11 @@ const ORIGINAL: &str = "original.wav";
 const LIVE: &str = "live.wav";
 const SOUNDS: &str = "sounds.wav";
 const NOTES: &str = "take.json";
-/// Conversions at the same time. The first of the six starter voices has to be there quickly, so
-/// they do not all share the computer.
-const RENDERS: usize = 2;
 /// "Save the last 30 seconds".
 const LAST: u64 = 30 * RATE as u64;
 const PEAKS: usize = 400;
+/// Speech of the user that engines hear in advance, at least and at most.
+const KNOWN: [usize; 2] = [3 * RATE as usize, 5 * RATE as usize];
 
 struct ReadRun {
     coach: Coach,
@@ -52,6 +52,7 @@ struct Recording {
     written: u64,
 }
 
+/// The conversion that runs: one after the other, so that the first of the six starter voices is there quickly.
 struct Render {
     take: TakeId,
     file: String,
@@ -66,7 +67,7 @@ pub(super) struct Takes {
     recording: Option<Recording>,
     /// Recordings so far.
     recorded: u64,
-    renders: Vec<Render>,
+    render: Option<Render>,
     /// Takes whose notes on disk are older than the list. One job writes them, so the newest wins.
     unsaved: Vec<TakeId>,
     /// Those that could not be written. They are tried again with the next change and when quitting.
@@ -85,7 +86,7 @@ pub(super) struct Takes {
 impl Takes {
     pub fn new(cfg: &Config, first: Option<TakeId>, meters: Arc<Meters>) -> Self {
         Self {
-            folder: cfg.data.join("takes"), trash: cfg.data.join("trash"), first, reading: None, recording: None, recorded: 0, renders: Vec::new(), unsaved: Vec::new(), failed: Vec::new(), saving: false, meters,
+            folder: cfg.data.join("takes"), trash: cfg.data.join("trash"), first, reading: None, recording: None, recorded: 0, render: None, unsaved: Vec::new(), failed: Vec::new(), saving: false, meters,
             deck: None, loading: Vec::new(), previews: Vec::new(), wanted: None,
         }
     }
@@ -93,7 +94,7 @@ impl Takes {
     pub fn shut_down(&mut self) {
         self.recording = None;
         self.deck = None;
-        self.renders.iter().for_each(|r| r.job.cancel());
+        self.render.iter().for_each(|r| r.job.cancel());
     }
     fn path(&self, id: &TakeId) -> PathBuf {
         self.folder.join(&id.0)
@@ -181,8 +182,9 @@ fn complete(folder: &Path, mut m: Measured, name: String, created: u64, versions
     Ok(t)
 }
 
-fn version(sound: Sound, file: String, live: bool, progress: Progress) -> Version {
-    Version { sound, file, live, progress }
+/// What was heard live.
+fn heard_live(sound: Sound) -> Version {
+    Version { sound, file: LIVE.into(), live: true, way: Way::AsLive, progress: Progress::Done }
 }
 
 /// Makes a folder for a new take and lets `fill` work in it. A failure without any audio leaves nothing.
@@ -202,7 +204,7 @@ fn store_tracks(folder: &Path, [original, voice, sounds]: [&[f32]; 3], name: Str
     let mut versions = Vec::new();
     if let Some(s) = sound.filter(|_| heard(voice)) {
         codec::write(&folder.join(LIVE), voice, codec::Format::Wav, true)?;
-        versions.push(version(s, LIVE.into(), true, Progress::Done));
+        versions.push(heard_live(s));
     }
     if heard(sounds) {
         codec::write(&folder.join(SOUNDS), sounds, codec::Format::Wav, false)?;
@@ -247,7 +249,7 @@ fn write_recording(folder: &Path, pieces: Receiver<[Vec<f32>; 3]>, name: String,
     }
     let mut versions = Vec::new();
     match sound.filter(|_| heard[1]) {
-        Some(s) => versions.push(version(s, LIVE.into(), true, Progress::Done)),
+        Some(s) => versions.push(heard_live(s)),
         None => std::fs::remove_file(folder.join(LIVE))?,
     }
     if !heard[2] {
@@ -318,6 +320,7 @@ impl App {
             self.state.own_pitch = Some(p);
             self.show_shift();
         }
+        self.introduce(audio.clone());
         let (folder, created, name) = (self.takes.folder.clone(), self.created(), self.next_name());
         self.start(
             "store take",
@@ -327,11 +330,39 @@ impl App {
                 if let Some(id) = app.took(r.map(|t| Take { report: Some(report), ..t })) {
                     app.takes.first = Some(id.clone());
                     for v in app.state.library.starters.clone().iter() {
-                        app.revoice(&id, Sound { voice: v.clone(), tuning: Tuning::default() });
+                        app.revoice(&id, Sound { voice: v.clone(), tuning: Tuning::default() }, Way::AsLive);
                     }
                 }
             },
         );
+    }
+
+    /// Lets the live engines know how the user speaks, now and after every start: the end of a line, as clean as the
+    /// voice gets it live. Then their first words are as good as the rest.
+    fn introduce(&mut self, line: Vec<f32>) {
+        self.live.speaker = None;
+        let (studio, file, kind) = (self.cfg.studio.clone(), self.cfg.data.join(live::SPEAKER), self.state.cleanup);
+        let work = move |_: &Job| {
+            const BLOCK: usize = 4800;
+            // Once to find the level, and once with that level from the start.
+            let mut gain = 0.0;
+            let mut x = Vec::new();
+            for _ in 0..2 {
+                x.clone_from(&line);
+                let mut clean = chain::clean(kind, gain, BLOCK);
+                chain::run_all(&mut clean, &mut x, BLOCK);
+                gain = clean.gain_db();
+            }
+            let x = &x[x.len().saturating_sub(KNOWN[1])..];
+            if x.len() < KNOWN[0] {
+                return Ok(false);
+            }
+            studio.know_speaker(x);
+            // If this fails, the next start knows less. The take that is stored at the same time tells about a full disk.
+            let _ = codec::write(&file, x, codec::Format::Wav, false);
+            Ok(true)
+        };
+        self.start("know the user", Kind::Kept, work, |app, r| app.live.round += (r == Ok(true)) as u32);
     }
 
     // ---- recording --------------------------------------------------------------------------------
@@ -550,7 +581,7 @@ impl App {
             self.takes.deck = None;
             self.state.player = Default::default();
         }
-        self.takes.renders.iter().filter(|r| r.take == id).for_each(|r| r.job.cancel());
+        self.takes.render.iter().filter(|r| r.take == id).for_each(|r| r.job.cancel());
         self.state.takes.edit(|l| l.retain(|t| t.id != id));
         let (from, to) = (self.takes.path(&id), self.takes.trash.join(&id.0));
         self.store(
@@ -586,9 +617,9 @@ impl App {
     // ---- other voices -----------------------------------------------------------------------------
 
     /// Adds a version in another voice, unless there is one, and returns its index.
-    pub(super) fn revoice(&mut self, id: &TakeId, sound: Sound) -> Option<usize> {
+    pub(super) fn revoice(&mut self, id: &TakeId, sound: Sound, way: Way) -> Option<usize> {
         let t = self.take(id)?;
-        let usable = |v: &Version| v.sound == sound && !v.live && !matches!(v.progress, Progress::Failed(_));
+        let usable = |v: &Version| v.sound == sound && v.way == way && !v.live && !matches!(v.progress, Progress::Failed(_));
         if let Some(i) = t.versions.iter().position(usable) {
             return Some(i);
         }
@@ -597,11 +628,11 @@ impl App {
             return None;
         }
         // A conversion that was given up may still be writing its file.
-        let free = |f: &String| t.versions.iter().all(|v| v.file != *f) && !self.takes.renders.iter().any(|r| r.take == *id && r.file == *f);
+        let free = |f: &String| t.versions.iter().all(|v| v.file != *f) && !self.takes.render.iter().any(|r| r.take == *id && r.file == *f);
         let file = (1..).map(|n| format!("voice-{n}.wav")).find(free)?;
         self.state.takes.edit(|l| {
             let t = Arc::make_mut(l.iter_mut().find(|t| t.id == *id)?);
-            t.versions.push(version(sound, file, false, Progress::Waiting));
+            t.versions.push(Version { sound, file, live: false, way, progress: Progress::Waiting });
             Some(t.versions.len() - 1)
         })
     }
@@ -619,7 +650,7 @@ impl App {
 
     pub(super) fn cancel_version(&mut self, id: &TakeId, i: usize) {
         let Some(v) = self.take(id).and_then(|t| t.versions.get(i)).cloned() else { return };
-        match self.takes.renders.iter().find(|r| r.take == *id && r.file == v.file) {
+        match self.takes.render.iter().find(|r| r.take == *id && r.file == v.file) {
             Some(r) => r.job.cancel(),
             // It may have finished in this moment.
             None if v.progress == Progress::Waiting => self.edit_version(id, &v.file, Progress::Failed(JobError::Cancelled.to_string())),
@@ -629,7 +660,7 @@ impl App {
 
     pub(super) fn delete_version(&mut self, id: &TakeId, i: usize) {
         let Some(file) = self.take(id).and_then(|t| t.versions.get(i)).map(|v| v.file.clone()) else { return };
-        self.takes.renders.iter().filter(|r| r.take == *id && r.file == file).for_each(|r| r.job.cancel());
+        self.takes.render.iter().filter(|r| r.take == *id && r.file == file).for_each(|r| r.job.cancel());
         self.takes.previews.retain(|f| *f != file);
         if self.takes.deck.as_ref().is_some_and(|(t, _)| t == id) {
             // Its sides are numbered like the versions.
@@ -652,12 +683,16 @@ impl App {
         }
     }
 
+    /// Whether an engine for recordings is at work.
+    pub(super) fn converting(&self) -> bool {
+        self.takes.render.is_some() || self.files.busy()
+    }
+
     fn step_renders(&mut self) {
-        let news: Vec<_> = self.takes.renders.iter().map(|r| (r.take.clone(), r.file.clone(), r.job.progress())).collect();
-        for (take, file, p) in news {
+        if let Some((take, file, p)) = self.takes.render.as_ref().map(|r| (r.take.clone(), r.file.clone(), r.job.progress())) {
             self.edit_version(&take, &file, Progress::Working(p));
         }
-        while self.takes.renders.len() < RENDERS {
+        while self.takes.render.is_none() {
             // What the user waits for comes first, then in order.
             let waiting = |t: &Arc<Take>| t.versions.iter().enumerate().filter(|(_, v)| v.progress == Progress::Waiting).map(|(i, v)| (t.id.clone(), i, v.clone())).collect::<Vec<_>>();
             let mut all: Vec<_> = self.state.takes.iter().flat_map(waiting).collect();
@@ -668,22 +703,22 @@ impl App {
                 continue;
             };
             let (studio, engines, folder, cleanup, user) = (self.cfg.studio.clone(), self.files.engines.clone(), self.takes.path(&id), self.state.cleanup, self.state.own_pitch);
-            let (sound, file, take, name) = (v.sound.clone(), v.file.clone(), id.clone(), v.file.clone());
+            let (order, file, take, name) = (Order { voice, sound: v.sound.clone(), way: v.way, cleanup, user, first: true }, v.file.clone(), id.clone(), v.file.clone());
             let job = self.spawn(
                 "convert take",
                 move |job| {
                     let original: Audio = codec::read(&folder.join(ORIGINAL), |p| job.go_on(0.05 * p))?;
-                    let y = render(&*studio, &engines, &original, &voice, &sound, cleanup, user, job)?;
+                    let y = render(&*studio, &engines, &original, &order, job)?;
                     Ok(codec::write(&folder.join(&file), &y, codec::Format::Wav, true)?)
                 },
                 move |app, r| {
-                    app.takes.renders.retain(|r| (&r.take, &r.file) != (&take, &name));
+                    app.takes.render = None;
                     app.edit_version(&take, &name, r.map_or_else(|e| Progress::Failed(e.to_string()), |()| Progress::Done));
                     app.edit_take(&take, |_| ());
                 },
             );
             self.edit_version(&id, &v.file, Progress::Working(0.0));
-            self.takes.renders.push(Render { take: id, file: v.file, job });
+            self.takes.render = Some(Render { take: id, file: v.file, job });
         }
     }
 
@@ -733,15 +768,15 @@ impl App {
 
     // ---- playing ----------------------------------------------------------------------------------
 
-    pub(super) fn preview(&mut self, voice: VoiceId) {
+    pub(super) fn preview(&mut self, voice: VoiceId, way: Way) {
         let Some(id) = self.takes.first.clone().filter(|id| self.take(id).is_some()) else {
             return self.raise(Problem::CannotDo("Record yourself once to hear voices".into()));
         };
         self.forget_previews(&id);
         let tuning = self.tunings.get(&voice).cloned().unwrap_or_default();
         let sound = Sound { voice, tuning };
-        let known = self.take(&id).is_some_and(|t| t.versions.iter().any(|v| v.sound == sound));
-        if let Some(i) = self.revoice(&id, sound) {
+        let known = self.take(&id).is_some_and(|t| t.versions.iter().any(|v| v.sound == sound && v.way == way));
+        if let Some(i) = self.revoice(&id, sound, way) {
             if !known && let Some(v) = self.take(&id).and_then(|t| t.versions.get(i)) {
                 self.takes.previews.push(v.file.clone());
             }
@@ -767,7 +802,7 @@ impl App {
         if self.take(id).is_some_and(|t| t.versions.len() + 1 >= SIDES) {
             self.takes.deck = None;
             self.state.player = Default::default();
-            self.takes.renders.iter().filter(|r| r.take == *id).for_each(|r| r.job.cancel());
+            self.takes.render.iter().filter(|r| r.take == *id).for_each(|r| r.job.cancel());
             self.edit_take(id, |t| t.versions.clear());
         }
     }
@@ -776,7 +811,7 @@ impl App {
     pub(super) fn cancel_drafts(&mut self) {
         let Some(t) = self.takes.first.as_ref().and_then(|id| self.take(id)) else { return };
         let draft = |file: &str| t.versions.iter().any(|v| v.file == file && is_draft(&v.sound.voice));
-        self.takes.renders.iter().filter(|r| r.take == t.id && draft(&r.file)).for_each(|r| r.job.cancel());
+        self.takes.render.iter().filter(|r| r.take == t.id && draft(&r.file)).for_each(|r| r.job.cancel());
     }
 
     /// Removes the first take's versions in blends that were only tried. The others move up, so the player

@@ -22,6 +22,7 @@ mod jobs;
 pub mod keys;
 pub mod level;
 pub mod library;
+mod melody;
 mod notice;
 pub mod phrases;
 pub mod pitch;
@@ -30,6 +31,7 @@ mod settings;
 pub mod state;
 pub mod store;
 pub mod testing;
+mod turns;
 
 pub use command::{Command, Fact, InstallStep, Permission};
 pub use graph::Meters;

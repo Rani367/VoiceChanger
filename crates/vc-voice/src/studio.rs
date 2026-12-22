@@ -63,15 +63,20 @@ impl NeuralStudio {
         p.networks != Networks::Graphics || (self.rvc.is_compiled(p) && !self.rvc.graphics_failed())
     }
 
-    fn open_plan(&self, q: Quality, p: &Plan) -> Result<Box<dyn LiveEngine>> {
-        let engine = if self.works(p) { self.rvc.live(p) } else { self.rvc.live(&self.plan(q)) };
-        match engine {
+    /// The engine of a step. It can go to every other step that runs the same networks with another delay.
+    fn open_step(&self, q: Quality, step: usize) -> Result<Option<rvc::RvcLive>> {
+        let steps = self.rvc.steps(&self.plan(q));
+        let Some(p) = steps.get(step) else { return Ok(None) };
+        let mut engine = match self.rvc.live(p) {
+            // The plans are other ones from now on.
             Err(_) if p.networks == Networks::Graphics => {
                 self.rvc.distrust_graphics();
-                Ok(Box::new(self.rvc.live(&self.plan(q))?))
+                return self.rvc.live(&self.plan(q)).map(Some);
             }
-            engine => Ok(Box::new(engine?)),
-        }
+            engine => engine?,
+        };
+        engine.may_wait(steps.iter().map(|s| (Plan { wait: p.wait, ..s.clone() } == *p).then_some(s.wait)).collect());
+        Ok(Some(engine))
     }
 }
 
@@ -84,21 +89,20 @@ impl Studio for NeuralStudio {
     }
 
     fn live(&self, q: Quality) -> Result<Box<dyn LiveEngine>> {
-        self.open_plan(q, &self.plan(q))
+        let engine = self.open_step(q, 0)?.ok_or_else(|| VoiceError::Internal("no plan for this quality".into()))?;
+        Ok(Box::new(engine))
     }
     fn live_larger(&self, q: Quality, step: usize) -> Result<Option<Box<dyn LiveEngine>>> {
-        let plan = self.plan(q);
-        match step {
-            0 => self.live(q).map(Some),
-            _ => self.rvc.larger(&plan).get(step - 1).map(|p| self.open_plan(q, p)).transpose(),
-        }
+        Ok(self.open_step(q, step)?.map(|e| Box::new(e) as Box<dyn LiveEngine>))
     }
 
     fn tune(&self, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Option<[f32; 3]>> {
         let found = self.rvc.tune(progress)?;
         let loads = found.loads;
-        // Files wait for nobody, so a failure here only makes them slower.
-        let _ = self.files.compile();
+        // Files wait for nobody, so a failure here only makes them slower. Somebody who speaks by now comes first.
+        if progress(0.97).is_continue() {
+            let _ = self.files.compile();
+        }
         *self.tuning() = Some(found);
         Ok(Some(loads))
     }
@@ -115,11 +119,14 @@ impl Studio for NeuralStudio {
         let plan = largest(self.plan(Quality::Best));
         // The approved networks have no such size, and nobody should wait for a compiler here.
         let plan = if plan.networks != Networks::Approved && self.works(&plan) { plan } else { largest(self.on_processor(Quality::Best)) };
-        Ok(Box::new(LiveOnFile { rvc: self.rvc.clone(), plan }))
+        Ok(Box::new(LiveOnFile { rvc: self.rvc.clone(), plan, last: None }))
     }
 
     fn clone_voice(&self, audio: &[f32], rate: u32, info: VoiceInfo) -> Result<Voice> {
         self.files.clone_voice(audio, rate, info, |_| Ok(()))
+    }
+    fn clone_voice_while(&self, audio: &[f32], rate: u32, info: VoiceInfo, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Voice> {
+        self.files.clone_voice(audio, rate, info, |p| if progress(p).is_break() { Err(VoiceError::Cancelled) } else { Ok(()) })
     }
 
     fn blend(&self, parts: &[(Arc<Voice>, f32)], info: VoiceInfo) -> Result<Voice> {
@@ -135,6 +142,9 @@ impl Studio for NeuralStudio {
 struct LiveOnFile {
     rvc: Arc<Rvc>,
     plan: Plan,
+    /// The one that made the last recording. Every recording gets a new engine, because an old one remembers its
+    /// speaker, but as long as one lives its networks stay open for the next: otherwise that takes 1.5 s.
+    last: Option<rvc::RvcLive>,
 }
 
 impl FileEngine for LiveOnFile {
@@ -148,6 +158,7 @@ impl FileEngine for LiveOnFile {
         // An hour is 700 MB, so it is not copied without need.
         let x = if rate == 48_000 { Cow::Borrowed(audio) } else { Cow::Owned(resample(audio, rate, 48_000, SHARP)) };
         let mut engine = self.rvc.live_with(&self.plan, Options { patient: true, ..Options::default() })?;
+        self.last = None;
         engine.set_voice(&Arc::new(voice.clone()))?;
         engine.set_params(params);
         // What the engine learns from the first seconds serves them as well.
@@ -157,6 +168,7 @@ impl FileEngine for LiveOnFile {
             return Err(VoiceError::Cancelled);
         }
         let y = engine.convert_all(&x, |p| progress(heard + (1.0 - heard) * p).is_continue()).ok_or(VoiceError::Cancelled)?;
+        self.last = Some(engine);
         Ok(Converted { audio: y, rate: 48_000 })
     }
 }

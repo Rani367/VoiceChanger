@@ -248,11 +248,13 @@ impl Rvc {
         Ok(engine)
     }
 
-    /// A plan that needs no measurement: right for processors with a matrix unit, careful for all others.
+    /// A plan that needs no measurement, for the time before the start-up test. A stutter in the first minute is worse
+    /// than 30 ms more delay: beside a game editor and other programs, 99 of 100 blocks took less than 75 ms on an M5,
+    /// whatever their length, and 36 ms when it was quiet.
     pub fn guess(&self, q: Quality) -> Plan {
         let size = |i: usize| self.spec.sizes_for(q)[i.min(self.spec.sizes_for(q).len() - 1)].clone();
         if crate::runtime::has_matrix_unit() {
-            return Plan { networks: Networks::Matrix, size: size(0), threads: 1, wait: 5 };
+            return Plan { networks: Networks::Matrix, size: size(0), threads: 1, wait: 8 };
         }
         let last = size(usize::MAX);
         let wait = 2 * self.spec.sizes[&last].block;

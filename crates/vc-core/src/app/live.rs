@@ -1,15 +1,16 @@
 //! The live path: power, voice exchange, "hear myself", overload, and everything that can go wrong.
 
-use super::App;
+use super::{App, strain::{Advice, Strain}};
 use crate::{
     chain::{self, Cleanup, Colour},
+    codec,
     command::Permission,
     handle::Config,
     graph::{
         FromGraph, Fx, Graph, HOP, Link, Meters, ToGraph,
         path::{EngineHealth, Path, Spec},
     },
-    jobs::{Job, JobError},
+    jobs::{Job, JobError, Kind},
     level::from_db,
     notice::Problem,
     pitch,
@@ -19,6 +20,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, VecDeque},
     ops::ControlFlow,
+    path::PathBuf,
     sync::{Arc, atomic::{AtomicBool, Ordering::*}},
     time::Instant,
 };
@@ -26,16 +28,19 @@ use vc_audio::{AudioError, Backend, Direction, Notice, PlayoutState, Route, Sess
 use vc_dsp::clean::Clean;
 use vc_voice::{Params, Quality, Studio, Voice, VoiceError, VoiceId};
 
+/// The user's own speech, in the data folder.
+pub const SPEAKER: &str = "speaker.wav";
 /// Hearing oneself: comfortable up to the first limit, with a note up to the second, then refused.
 const COMFORTABLE_MS: u32 = 50;
 const TOO_LATE_MS: u32 = 120;
-/// This many dropouts within so many seconds mean that the computer cannot keep up.
-const DROPOUTS: usize = 3;
-const DROPOUT_WINDOW: f64 = 10.0;
 /// Dropouts right after a start or an exchange are part of it.
 const SETTLE: f64 = 1.5;
-/// Below this load the old and the new engine can run together.
+/// Somebody who was heard this recently still speaks, seconds.
+const SPEECH: f64 = 1.0;
+/// Below this load the old and the new engine can run together on the audio thread.
 const ROOM_FOR_TWO: f32 = 0.42;
+/// Speech without a hiccup after which a warning is out of date, seconds.
+const FINE: f64 = 10.0;
 /// Crashes within a minute before the core stops trying.
 const CRASHES: usize = 3;
 /// The automatic match follows the user's pitch in steps of at least this, during pauses.
@@ -46,6 +51,10 @@ const PAUSE: f64 = 0.3;
 const ROUTES: [Route; 3] = [Route::Default, Route::VirtualMic, Route::Off];
 
 pub const QUALITIES: [Quality; 3] = [Quality::Fastest, Quality::Balanced, Quality::Best];
+/// Before the computer has been measured. The longest block is the least work.
+pub const UNMEASURED: Quality = Quality::Best;
+/// The computer is measured this long after the last thing that happened, seconds.
+const REST: f64 = 3.0;
 /// The best quality below this load is the automatic choice.
 const COMFORTABLE_LOAD: u32 = 45;
 
@@ -57,7 +66,7 @@ struct Cast {
 }
 
 fn cast_of(p: &Path) -> Cast {
-    Cast { voice: p.voice.clone(), spec: p.spec }
+    Cast { voice: p.voice.info.id.clone(), spec: p.spec }
 }
 
 /// The kind, and the uid of the microphone, because each needs another gain.
@@ -80,14 +89,30 @@ pub(super) struct Engine {
     playing: Option<Cast>,
     /// Whether that engine has failed.
     playing_failed: Arc<AtomicBool>,
+    /// It can change its voice while it speaks, and its delay.
+    agile: bool,
+    elastic: bool,
+    /// The voice before a change that the graph has not confirmed yet.
+    before: Option<VoiceId>,
+    /// The same for a change of the delay, and the step that this engine could not take.
+    stepping: bool,
+    refused: Option<usize>,
     /// The graph has a voice at all, so the next exchange gives one back.
     occupied: bool,
     /// Sent, and the old one has not come back yet.
     exchanging: bool,
     preparing: Option<(Cast, Job)>,
     ready: Option<Box<Path>>,
-    /// The previous engine, warm: makes the next exchange quick.
+    /// The previous engine, warm: makes the next exchange quick for engines that cannot change their voice.
     spare: Option<Box<Path>>,
+    /// Grows with everything new about the computer and the user. While nobody speaks, an engine that does not
+    /// know it is replaced.
+    pub round: u32,
+    /// The user's own speech from an earlier start, until the studio knows it.
+    pub speaker: Option<PathBuf>,
+    /// The start-up test: when it may begin, and while it runs.
+    test_at: Option<f64>,
+    test: Option<Job>,
     /// The voice that failed last, so that it is not tried again and again.
     failed: Option<Cast>,
     /// Largest step there is for this quality, once it is known.
@@ -110,7 +135,7 @@ pub(super) struct Engine {
     howled: bool,
     had_private: Option<String>,
 
-    dropouts: VecDeque<f64>,
+    strain: Strain,
     counted: u64,
     crashes: VecDeque<f64>,
     broken: bool,
@@ -145,12 +170,14 @@ fn same_blocks(a: &Tuning, b: &Tuning) -> bool {
 
 impl Engine {
     pub fn new(cfg: &Config, gains: BTreeMap<String, f32>, meters: Arc<Meters>) -> Self {
+        let health = meters.health.clone();
         let (graph, link) = build(meters);
         Self {
-            session: open(&cfg.backend, graph).ok(), backend: cfg.backend.clone(), link, health: Arc::default(), routes: ROUTES,
-            running: false, silence: false, settled: 0.0, playing: None, playing_failed: Arc::default(), occupied: false, exchanging: false, preparing: None, ready: None, spare: None, failed: None, most_steps: None,
+            session: open(&cfg.backend, graph).ok(), backend: cfg.backend.clone(), link, health, routes: ROUTES,
+            running: false, silence: false, settled: 0.0, playing: None, playing_failed: Arc::default(), agile: false, elastic: false, before: None, stepping: false, refused: None, occupied: false, exchanging: false, preparing: None, ready: None, spare: None, failed: None, most_steps: None,
+            round: 0, speaker: Some(cfg.data.join(SPEAKER)), test_at: None, test: None,
             params: Params::default(), colour: Tuning::default(), colour_busy: false, cleanup: None, clean_ready: None, clean_busy: false, gains, wants_hear: false, anyway: false, listens_to: None,
-            howled: false, had_private: None, dropouts: VecDeque::new(), counted: 0, crashes: VecDeque::new(), broken: false, denied: false, interrupted: false,
+            howled: false, had_private: None, strain: Strain::default(), counted: 0, crashes: VecDeque::new(), broken: false, denied: false, interrupted: false,
             pitch: Default::default(), profile: Default::default(), heard_to: 0, spoke: 0.0,
         }
     }
@@ -165,15 +192,20 @@ impl Engine {
     pub fn shut_down(&mut self) {
         // Fades out first.
         self.session = None;
-        if let Some((_, job)) = &self.preparing {
-            job.cancel();
-        }
+        self.preparing.iter().map(|p| &p.1).chain(&self.test).for_each(Job::cancel);
     }
     pub fn know_pitch(&mut self, r: vc_voice::PitchRange) {
         self.profile = pitch::Profile::remembered(r);
     }
     fn send(&self, m: ToGraph) -> bool {
         self.link.to.try_send(m).is_ok()
+    }
+    /// Whether the engine in the graph can go from one cast to the other by itself.
+    fn can_become(&self, from: &Cast, to: &Cast) -> bool {
+        let (a, b) = (from.spec, to.spec);
+        let step = a.step == b.step || (self.elastic && self.refused != Some(b.step));
+        let same = a.quality == b.quality && a.round == b.round;
+        same && step && (from.voice == to.voice || self.agile) && !self.playing_failed.load(Relaxed)
     }
 }
 
@@ -200,18 +232,26 @@ fn prepare(studio: &dyn Studio, spare: Option<Box<Path>>, cast: &Cast, voice: &A
     engine.reset();
     engine.set_voice(voice)?;
     engine.set_params(params);
-    Ok(Some(Box::new(Path::new(engine, cast.spec, cast.voice.clone(), HOP, health))))
+    Ok(Some(Box::new(Path::new(engine, cast.spec, voice.clone(), HOP, health))))
 }
 
-/// Percent of real time that each quality needs on this computer.
-fn measure(studio: &dyn Studio, voice: &Arc<Voice>, job: &Job) -> Result<[u32; 3], JobError> {
-    let mut go_on = |share| if job.go_on(share) { ControlFlow::Continue(()) } else { ControlFlow::Break(()) };
+/// Percent of real time that each quality needs on this computer, and whether new engines will be other ones. The
+/// progress of the job stays 0 as long as an earlier answer is good enough.
+fn measure(studio: &dyn Studio, voice: &Arc<Voice>, known: Option<[u32; 3]>, job: &Job) -> Result<([u32; 3], bool), JobError> {
+    let mut begun = false;
+    let mut go_on = |share: f32| {
+        begun = true;
+        if job.go_on(share.max(0.02)) { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+    };
     if let Some(loads) = studio.tune(&mut go_on)? {
-        return Ok(loads.map(|l| (100.0 * l).ceil() as u32));
+        return Ok((loads.map(|l| (100.0 * l).ceil() as u32), begun));
+    }
+    if let Some(known) = known {
+        return Ok((known, false));
     }
     let mut loads = [0; 3];
     for (i, q) in QUALITIES.into_iter().enumerate() {
-        if !job.go_on(i as f32 / 3.0) {
+        if !job.go_on(0.1 + i as f32 / 3.0) {
             return Err(JobError::Cancelled);
         }
         let mut e = studio.live(q)?;
@@ -232,7 +272,7 @@ fn measure(studio: &dyn Studio, voice: &Arc<Voice>, job: &Job) -> Result<[u32; 3
         times.sort_by(f64::total_cmp);
         loads[i] = (100.0 * times[9] * 48_000.0 / n as f64).ceil() as u32;
     }
-    Ok(loads)
+    Ok((loads, false))
 }
 
 /// The best one that leaves room for other programs, otherwise the lightest.
@@ -276,7 +316,7 @@ impl App {
             (self.live.broken, self.live.failed) = (false, None);
             self.notices.clear(|p| matches!(p, Problem::EngineCrashed | Problem::VoiceFailed { .. }));
         }
-        self.live.dropouts.clear();
+        self.live.strain.start_over();
     }
 
     /// Without permission nothing opens until the app reports that it was given.
@@ -300,43 +340,78 @@ impl App {
 
     pub(super) fn less_delay(&mut self) {
         self.state.live.step = self.state.live.step.saturating_sub(1);
-        self.live.dropouts.clear();
+        self.live.strain.went_back();
         self.notices.clear(|p| matches!(p, Problem::Overloaded | Problem::TooSlow { .. }));
     }
 
     pub(super) fn set_quality(&mut self, q: Option<Quality>) {
         self.state.quality.automatic = q.is_none();
-        (self.state.live.step, self.live.most_steps) = (0, None);
+        (self.state.live.step, self.live.most_steps, self.live.strain) = (0, None, Strain::default());
         self.notices.clear(|p| matches!(p, Problem::Overloaded | Problem::TooSlow { .. }));
         match q {
             Some(q) => self.state.quality.now = q,
             None => {
                 self.state.quality.loads = None;
-                self.set_loads(None);
+                self.live.test_at = Some(self.now);
             }
         }
     }
 
-    /// Uses what is known about this computer, or finds out.
+    /// Uses what an earlier start has found out about this computer. The test still comes, once: the studio knows
+    /// whether its answer was good enough.
     pub(super) fn set_loads(&mut self, loads: Option<[u32; 3]>) {
         self.state.quality.loads = loads;
-        if !self.state.quality.automatic {
+        if let Some(l) = loads.filter(|_| self.state.quality.automatic) {
+            self.state.quality.now = best_quality(l);
+        }
+    }
+
+    pub(super) fn test_later(&mut self) {
+        self.live.test_at = Some(self.now + REST);
+    }
+
+    /// The start-up test. It has the computer for itself, or its answer would be wrong, and a voice would stutter: it
+    /// begins when nothing else is going on, and stops as soon as somebody wants to speak.
+    fn step_test(&mut self) {
+        let wanted = self.live.running || self.live.preparing.is_some();
+        self.state.quality.measuring = false;
+        if wanted {
+            self.live.test_at = self.live.test_at.map(|t| t.max(self.now + REST));
+        }
+        if let Some(job) = &self.live.test {
+            if wanted {
+                job.cancel();
+            } else {
+                self.state.quality.measuring = job.progress() > 0.0;
+            }
             return;
         }
-        let Some(l) = loads else {
-            let Some(voice) = self.state.library.voices.first().cloned() else { return };
-            let studio = self.cfg.studio.clone();
-            self.state.quality.measuring = true;
-            self.spawn("measure", move |job| measure(&*studio, &voice, job), |app, r| {
-                app.state.quality.measuring = false;
-                // A failure shows up again when a voice is loaded, with a name.
-                if let Ok(l) = r {
-                    app.set_loads(Some(l));
-                }
-            });
+        if wanted || self.running > 0 || self.live.test_at.is_none_or(|t| self.now < t) {
             return;
-        };
-        self.state.quality.now = best_quality(l);
+        }
+        let Some(voice) = self.state.library.voices.first().cloned() else { return };
+        self.live.test_at = None;
+        self.state.quality.failed = false;
+        let (studio, known) = (self.cfg.studio.clone(), self.state.quality.loads);
+        // Quitting waits until the test has stopped, which takes a moment only: a program that ends in the middle of it
+        // looks like one that a driver took down.
+        let job = self.start("measure", Kind::Kept, move |job| measure(&*studio, &voice, known, job), |app, r| {
+            let stopped = app.live.test.take().is_some_and(|j| j.is_cancelled());
+            match r {
+                Ok((loads, new)) => {
+                    if new {
+                        // The steps begin somewhere else now.
+                        app.live.round += 1;
+                        (app.state.live.step, app.live.most_steps) = (0, None);
+                    }
+                    app.set_loads(Some(loads));
+                }
+                Err(_) if stopped => app.test_later(),
+                // The reason shows up again when a voice is loaded, with a name.
+                Err(_) => app.state.quality.failed = true,
+            }
+        });
+        self.live.test = Some(job);
     }
 
     /// Forgets that a device was refused. The session tries again by itself.
@@ -352,8 +427,10 @@ impl App {
         self.watch_devices();
         self.listen_to_graph();
         self.exchange_voice();
+        self.remember_speaker();
         self.exchange_clean();
         self.exchange_colour();
+        self.step_test();
         self.judge_hearing();
         self.route();
         self.set_controls();
@@ -397,7 +474,7 @@ impl App {
         e.session = open(&e.backend, graph).ok();
         e.link = link;
         e.routes = ROUTES;
-        (e.playing, e.occupied, e.exchanging, e.colour_busy, e.clean_busy) = (None, false, false, false, false);
+        (e.playing, e.before, e.stepping, e.occupied, e.exchanging, e.colour_busy, e.clean_busy) = (None, None, false, false, false, false, false);
         (e.colour, e.cleanup, e.heard_to) = (Tuning::default(), None, 0);
         self.board.graph_lost();
         if was_running {
@@ -420,9 +497,24 @@ impl App {
                 FromGraph::Path(p) => {
                     self.live.exchanging = false;
                     self.live.settled = self.now;
-                    // They happened with the engine that has just left.
-                    self.live.dropouts.clear();
+                    // What was missing was missing from the engine that has just left.
+                    self.live.strain.start_over();
                     self.keep_or_free(p);
+                }
+                FromGraph::Changed(_, done) => {
+                    let before = self.live.before.take();
+                    if !done && let (Some(p), Some(v)) = (&mut self.live.playing, before) {
+                        // Not this voice, or not any more. An exchange of engines will show what is wrong with it.
+                        (p.voice, self.live.agile) = (v, false);
+                    }
+                }
+                FromGraph::Stepped(step, done) => {
+                    self.live.stepping = false;
+                    self.live.strain.start_over();
+                    match &mut self.live.playing {
+                        Some(p) if done => p.spec.step = step,
+                        _ => self.live.refused = Some(step),
+                    }
                 }
                 FromGraph::Clean(f) => {
                     self.live.clean_busy = false;
@@ -442,10 +534,10 @@ impl App {
         }
     }
 
-    /// Keeps an engine that fits the current settings for the next exchange. Freeing one can take
-    /// long, so a job does it.
+    /// Keeps an engine that fits the current settings and cannot change its voice for the next exchange. Freeing one
+    /// can take long, so a job does it.
     fn keep_or_free(&mut self, p: Box<Path>) {
-        let old = if p.spec == self.spec() && !p.failed.load(Relaxed) { self.live.spare.replace(p) } else { Some(p) };
+        let old = if p.spec == self.spec() && !p.agile && !p.failed.load(Relaxed) { self.live.spare.replace(p) } else { Some(p) };
         if let Some(old) = old {
             let free = move |_: &Job| {
                 drop(old);
@@ -455,38 +547,56 @@ impl App {
         }
     }
 
+    /// The engine that is wanted. One that has begun to speak is not replaced because something new is known.
     fn spec(&self) -> Spec {
-        Spec { quality: self.state.quality.now, step: self.state.live.step }
+        let e = &self.live;
+        let there = e.ready.as_ref().map(|p| p.spec).or(e.playing.as_ref().map(|c| c.spec)).filter(|_| e.running);
+        Spec { quality: self.state.quality.now, step: self.state.live.step, round: there.map_or(e.round, |s| s.round) }
     }
 
+    /// Brings the voice that the user has chosen into the audio path. An engine of the same kind takes it over while it
+    /// speaks. Otherwise another engine is prepared, while the old one goes on, and the graph exchanges them: for a
+    /// new quality or step, after a fault, and for engines that cannot change their voice.
     fn exchange_voice(&mut self) {
-        let wanted = self.state.sound.as_ref().map(|s| Cast { voice: s.voice.clone(), spec: self.spec() });
-        // The user has changed their mind since it was prepared.
-        let unwanted = self.live.ready.take_if(|p| Some(cast_of(p)) != wanted);
-        // Prepared and possible: hand it over. Without input the graph sleeps, so it can wait.
-        let free = self.live.running && !self.live.exchanging && !self.live.colour_busy;
-        if free && let Some(mut path) = self.live.ready.take() {
-            let (cast, failed) = (cast_of(&path), path.failed.clone());
-            let tuning = self.state.sound.as_ref().map(|s| s.tuning.clone()).unwrap_or_default();
-            // Sliders may have moved since it was prepared.
-            let params = self.wanted_params();
-            path.set_params(params);
-            let overlap = self.live.health.load() < ROOM_FOR_TWO;
-            if self.live.send(ToGraph::Voice { path, colour: colour(&tuning), overlap }) {
-                let e = &mut self.live;
-                (e.exchanging, e.occupied, e.playing, e.playing_failed) = (e.occupied, true, Some(cast), failed);
-                (e.colour, e.colour_busy, e.params) = (tuning, true, params);
-                e.settled = self.now;
-                self.notices.clear(|p| matches!(p, Problem::EngineCrashed));
+        let chosen = self.state.sound.as_ref().map(|s| Cast { voice: s.voice.clone(), spec: self.spec() });
+        // Nobody has chosen yet: an engine with any voice makes the first start quick.
+        let any = || Some(Cast { voice: self.state.library.starters.first()?.clone(), spec: self.spec() });
+        let wanted = chosen.clone().or_else(|| any().filter(|_| !self.live.running));
+        let unwanted = self.turn_ready(wanted.as_ref());
+
+        // Without input the graph sleeps, so everything can wait.
+        let e = &self.live;
+        if e.running && !e.exchanging && !e.stepping && e.before.is_none() && let Some(c) = &chosen {
+            if e.ready.as_deref().is_some_and(|p| cast_of(p) == *c) {
+                self.hand_over();
+            } else if let Some(p) = e.playing.as_ref().filter(|_| !e.playing_failed.load(Relaxed)) {
+                // The voice does not wait for an engine of another quality.
+                if p.voice != c.voice && e.agile {
+                    self.change_voice(&c.voice);
+                } else if p != c && e.can_become(p, c) && e.send(ToGraph::Step(c.spec.step)) {
+                    self.live.stepping = true;
+                }
             }
         }
 
-        let coming = self.live.preparing.as_ref().map(|p| p.0.clone()).or_else(|| self.live.ready.as_deref().map(cast_of)).or_else(|| self.live.playing.clone());
-        let waits = !self.live.broken && (self.live.running || self.live.ready.is_none());
-        self.state.live.loading = wanted.as_ref().filter(|w| waits && self.live.playing.as_ref() != Some(w) && self.live.failed.as_ref() != Some(w)).map(|w| w.voice.clone());
-        self.state.live.voice = self.live.playing.as_ref().map(|c| c.voice.clone());
         let e = &self.live;
-        let next = wanted.filter(|c| coming.as_ref() != Some(c) && e.preparing.is_none() && e.failed.as_ref() != Some(c) && !e.broken);
+        // In the graph, or as soon as sound flows. Another delay for the same voice is nothing to wait for.
+        let there = |c: &Cast| {
+            let Some(p) = &e.playing else { return false };
+            let c = Cast { spec: Spec { round: p.spec.round, ..c.spec }, ..c.clone() };
+            *p == c || (e.can_become(p, &c) && (!e.running || p.voice == c.voice))
+        };
+        let waits = !e.broken && (e.running || e.ready.is_none());
+        self.state.live.loading = chosen.filter(|w| waits && !there(w) && e.failed.as_ref() != Some(w)).map(|w| w.voice);
+        self.state.live.voice = e.playing.as_ref().map(|c| c.voice.clone());
+
+        // On its way already, or a change that only waits for its turn.
+        let coming = |c: &Cast| match (&e.preparing, &e.ready) {
+            (Some(p), _) => p.0 == *c,
+            (_, Some(p)) => cast_of(p) == *c,
+            _ => e.playing.as_ref().is_some_and(|p| p == c || e.can_become(p, c)),
+        };
+        let next = wanted.filter(|c| !coming(c) && e.preparing.is_none() && e.failed.as_ref() != Some(c) && !e.broken);
         let Some((cast, voice)) = next.and_then(|c| self.voice(&c.voice).map(|v| (c, v))) else {
             unwanted.into_iter().for_each(|p| self.keep_or_free(p));
             return;
@@ -497,26 +607,100 @@ impl App {
         self.live.preparing = Some((key, job));
     }
 
+    /// Lets the studio know how the user spoke at an earlier start. An engine that has heard it takes three times as long
+    /// to get ready, so the first one does without, for somebody who presses Start at once, and is replaced.
+    fn remember_speaker(&mut self) {
+        let e = &mut self.live;
+        if e.preparing.is_some() || (e.ready.is_none() && e.playing.is_none()) {
+            return;
+        }
+        if let Some(file) = e.speaker.take().filter(|f| f.exists()) {
+            let studio = self.cfg.studio.clone();
+            let work = move |_: &Job| {
+                studio.know_speaker(&codec::read(&file, |_| true)?.samples);
+                Ok(())
+            };
+            self.spawn("know the user", work, |app, r| app.live.round += r.is_ok() as u32);
+        }
+    }
+
+    /// The user has changed their mind since an engine was prepared: it gets the other voice, or it is given back.
+    fn turn_ready(&mut self, wanted: Option<&Cast>) -> Option<Box<Path>> {
+        self.live.ready.as_ref()?;
+        let (w, params) = (wanted?, self.wanted_params());
+        let voice = self.voice(&w.voice);
+        let p = self.live.ready.as_mut()?;
+        let fits = p.spec.quality == w.spec.quality
+            && (p.spec.step == w.spec.step || p.change_step(w.spec.step))
+            && (p.voice.info.id == w.voice || voice.is_some_and(|v| p.change(v, params).1.is_some()));
+        if fits { None } else { self.live.ready.take() }
+    }
+
+    /// Another engine for the graph, with its voice and what belongs to it.
+    fn hand_over(&mut self) {
+        // The graph crossfades one colour at a time.
+        let Some(mut path) = self.live.ready.take_if(|_| !self.live.colour_busy) else { return };
+        let (cast, failed, able) = (cast_of(&path), path.failed.clone(), (path.agile, path.elastic));
+        let tuning = self.state.sound.as_ref().map(|s| s.tuning.clone()).unwrap_or_default();
+        // Sliders may have moved since it was prepared.
+        let params = self.wanted_params();
+        path.set_params(params);
+        // On threads of their own both speak for a moment, on every computer: a block that comes late then is a shorter
+        // silence than the time in between.
+        let overlap = path.aside || self.live.health.load() < ROOM_FOR_TWO;
+        if self.live.send(ToGraph::Voice { path, colour: colour(&tuning), overlap }) {
+            let e = &mut self.live;
+            (e.exchanging, e.occupied, e.playing, e.playing_failed) = (e.occupied, true, Some(cast), failed);
+            ((e.agile, e.elastic), e.refused) = (able, None);
+            (e.colour, e.colour_busy, e.params) = (tuning, true, params);
+            e.settled = self.now;
+            self.notices.clear(|p| matches!(p, Problem::EngineCrashed));
+        }
+    }
+
+    /// Another voice for the engine that speaks: heard within its delay, without a gap.
+    fn change_voice(&mut self, id: &VoiceId) {
+        let Some(voice) = self.voice(id) else { return };
+        let tuning = self.state.sound.as_ref().map(|s| s.tuning.clone()).unwrap_or_default();
+        let same = tuning == self.live.colour;
+        if !same && self.live.colour_busy {
+            return;
+        }
+        let params = self.wanted_params();
+        if self.live.send(ToGraph::Change { voice, params, colour: (!same).then(|| colour(&tuning)) }) {
+            let e = &mut self.live;
+            e.before = e.playing.as_mut().map(|p| std::mem::replace(&mut p.voice, id.clone()));
+            (e.colour, e.colour_busy, e.params) = (tuning, e.colour_busy || !same, params);
+            self.notices.clear(|p| matches!(p, Problem::VoiceFailed { .. } | Problem::ModelDamaged(_)));
+        }
+    }
+
     fn prepared(&mut self, cast: Cast, r: Result<Option<Box<Path>>, JobError>) {
         self.live.preparing = None;
-        let wanted = self.state.sound.as_ref().is_some_and(|s| s.voice == cast.voice) && self.spec() == cast.spec;
+        // Without a choice it may be any voice.
+        let wanted = self.state.sound.as_ref().is_none_or(|s| s.voice == cast.voice) && self.spec() == cast.spec;
         match r {
             Ok(Some(path)) => {
                 self.notices.clear(|p| matches!(p, Problem::VoiceFailed { .. } | Problem::ModelDamaged(_)));
                 self.live.failed = None;
-                if wanted {
-                    self.live.ready = Some(path);
-                } else {
-                    self.keep_or_free(path);
-                }
+                // Somebody has begun to speak with the engine that was there. If this one does not fit, `turn_ready` sees it.
+                let (e, spec) = (&self.live, self.spec());
+                let late = e.running && !e.playing_failed.load(Relaxed) && e.playing.as_ref().is_some_and(|p| e.agile && p.spec == spec);
+                let old = if late { Some(path) } else { self.live.ready.replace(path) };
+                old.into_iter().for_each(|p| self.keep_or_free(p));
             }
             // No larger block: stay with the largest one.
             Ok(None) => {
                 let most = cast.spec.step.saturating_sub(1);
                 (self.live.most_steps, self.state.live.step) = (Some(most), most);
-                self.too_slow();
+                // A step from the last start may not exist any more. That is no news.
+                if self.live.running {
+                    self.too_slow();
+                }
             }
             Err(JobError::Cancelled) => {}
+            // Nobody has asked for it yet, so nobody has to hear of it.
+            Err(_) if wanted && self.state.sound.is_none() => self.live.failed = Some(cast),
             Err(e) if wanted => {
                 let name = self.voice(&cast.voice).map_or(String::new(), |v| v.info.name.clone());
                 self.raise(match e {
@@ -735,9 +919,15 @@ impl App {
             e.running = input;
             e.settled = self.now;
             if input {
-                s.start();
                 e.heard_to = e.link.tapes.original.end();
                 e.pitch = Default::default();
+                // Voice, clean-up and colour are there before the first sound.
+                self.exchange_voice();
+                self.exchange_clean();
+                self.exchange_colour();
+                if let Some(s) = &mut self.live.session {
+                    s.start();
+                }
             } else {
                 s.stop();
                 self.notices.clear(|p| matches!(p, Problem::MicDead(_) | Problem::NoMicrophone | Problem::BluetoothMic { .. } | Problem::NoVoice | Problem::MicLost { .. }));
@@ -809,40 +999,48 @@ impl App {
         let input = s.input_stream().map(|(i, _)| (i.name.clone(), i.rate));
         let dead = input.as_ref().is_some_and(|(_, rate)| zeros / rate > crate::coach::DEAD_SECONDS as f64);
         e.silence = dead;
-        let missing = input.is_none() && !e.denied && self.now - e.settled > 0.5;
+        let no_input = input.is_none() && !e.denied && self.now - e.settled > 0.5;
         let name = input.map(|i| i.0);
         self.state.devices.microphone_now.clone_from(&name);
 
         // Dropouts and dropped input.
         let count = s.engine().skips.load(Relaxed) + e.health.misses() + [Slot::VirtualMic, Slot::Monitor].map(|x| s.playout(x).underruns).iter().sum::<u64>();
-        let new = count.saturating_sub(e.counted) as usize;
-        e.counted = count;
-        if self.now - e.settled > SETTLE {
-            e.dropouts.extend(std::iter::repeat_n(self.now, new.min(DROPOUTS)));
-        }
-        while e.dropouts.front().is_some_and(|t| self.now - t > DROPOUT_WINDOW) {
-            e.dropouts.pop_front();
-        }
-        let overloaded = e.dropouts.len() >= DROPOUTS || (e.health.load() > 0.95 && self.now - e.settled > SETTLE);
+        let missing = count > std::mem::replace(&mut e.counted, count) && self.now - e.settled > SETTLE;
+        let speaks = self.now - e.spoke < SPEECH;
+        let advice = e.strain.look(self.now, missing, speaks, e.health.load());
 
         let now = self.now;
         self.notices.set(dead, Problem::MicDead(name.unwrap_or_default()), now);
-        self.notices.set(missing, Problem::NoMicrophone, now);
+        self.notices.set(no_input, Problem::NoMicrophone, now);
         if let Some(lost) = self.devices.lost.clone() {
             let using = self.state.devices.microphone_now.clone();
             self.raise(Problem::MicLost { name: lost, using });
         }
         let no_voice = self.state.sound.is_none() && self.state.live.on;
         self.notices.set(no_voice, Problem::NoVoice, now);
-        if overloaded && self.live.preparing.is_none() && self.live.ready.is_none() && !self.live.exchanging && self.live.playing.is_some() {
-            self.live.dropouts.clear();
-            self.live.settled = self.now;
-            if self.live.most_steps.is_some_and(|m| self.state.live.step >= m) {
-                self.too_slow();
-            } else {
-                self.state.live.step += 1;
-                self.raise(Problem::Overloaded);
+        if self.state.live.step == 0 && self.live.strain.calm() > FINE {
+            self.notices.clear(|p| matches!(p, Problem::Overloaded | Problem::TooSlow { .. }));
+        }
+        let e = &mut self.live;
+        if e.preparing.is_some() || e.ready.is_some() || e.exchanging || e.stepping || e.playing.is_none() {
+            return;
+        }
+        match advice {
+            Advice::More => {
+                if e.most_steps.is_some_and(|m| self.state.live.step >= m) {
+                    self.too_slow();
+                } else {
+                    self.state.live.step += 1;
+                    self.raise(Problem::Overloaded);
+                }
             }
+            Advice::Hopeless => self.too_slow(),
+            // In a pause if there is one, because the sound jumps.
+            Advice::Less if self.state.live.step > 0 && (self.now - e.spoke > PAUSE || e.strain.overdue()) => {
+                e.strain.went_back();
+                self.state.live.step -= 1;
+            }
+            _ => {}
         }
     }
 

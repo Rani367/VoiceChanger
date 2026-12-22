@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use vc_core::{
     Command, State,
     codec::Format,
-    state::{Export, Progress as Work, Side, Sound, Take, TakeId, Tuning, Version},
+    state::{Export, Progress as Work, Side, Sound, Take, TakeId, Tuning, Version, Way},
 };
 use vc_ui::{
     input::{Cursor, Key, NamedKey},
@@ -42,6 +42,8 @@ pub struct Desk {
     /// so asking twice would take the next one too.
     gone: Option<(TakeId, String, f64)>,
     export: bool,
+    /// What was just chosen, for the next [`Desk::convert`].
+    pub way: Option<Way>,
     every: bool,
     settings: Echo<Export>,
     pose: Pose,
@@ -125,7 +127,9 @@ impl Desk {
 
     /// Converts a take and plays the first of the new voices as soon as it is ready.
     pub fn convert(&mut self, cx: &Cx, t: &Take, sounds: Vec<Sound>) {
-        let made = |v: &Version, s: &Sound| v.sound == *s && !v.live && !matches!(v.progress, Work::Failed(_));
+        // The choice in the picker may still be on its way to the core.
+        let way = self.way.take().unwrap_or(cx.state.way);
+        let made = |v: &Version, s: &Sound| v.sound == *s && v.way == way && !v.live && !matches!(v.progress, Work::Failed(_));
         let first = sounds.first().map(|s| t.versions.iter().position(|v| made(v, s)).unwrap_or(t.versions.len()));
         sounds.into_iter().for_each(|s| cx.send(Command::Revoice(t.id.clone(), s)));
         if let Some(i) = first {
@@ -590,13 +594,19 @@ impl Desk {
             (_, Work::Working(x)) => format!("Converting, {:.0}%", x * 100.0),
             (None, _) => "As recorded".into(),
             (Some(v), _) if v.live => "Recorded live".into(),
-            (Some(v), _) => match &v.sound.tuning {
-                x if *x == Tuning::default() => voice.as_ref().map(|v| v.tagline.clone()).unwrap_or_default(),
-                x => match x.character.as_ref().and_then(|c| cx.state.characters.iter().find(|i| i.id == c.id)) {
-                    Some(c) => format!("With {}", c.name.to_lowercase()),
-                    None => "With your changes".into(),
-                },
-            },
+            (Some(v), _) => {
+                let x = &v.sound.tuning;
+                let with = match x.character.as_ref().and_then(|c| cx.state.characters.iter().find(|i| i.id == c.id)) {
+                    Some(c) => format!("with {}", c.name.to_lowercase()),
+                    None => "with your changes".into(),
+                };
+                match (*x == Tuning::default(), v.way) {
+                    (true, Way::Natural) => voice.as_ref().map(|v| v.tagline.clone()).unwrap_or_default(),
+                    (true, Way::AsLive) => "Like your live voice".into(),
+                    (false, Way::Natural) => with.replacen('w', "W", 1),
+                    (false, Way::AsLive) => format!("As live, {with}"),
+                }
+            }
         };
         let failed = matches!(work, Work::Failed(_));
         // The voice of the dock has the same name, so this one says what it is.
@@ -786,6 +796,23 @@ pub fn format(ui: &mut Ui, cx: &Cx, mine: &mut Echo<Export>) -> Format {
         cx.send(Command::SetExport(new));
     }
     if i == 1 { Format::Flac } else { Format::Wav }
+}
+
+/// The two ways to convert, with a line about the chosen one. The choice is remembered. `high`: some voice in it
+/// goes up so far that the natural way loses.
+pub fn way_row(ui: &mut Ui, cx: &Cx, mine: &mut Echo<Way>, high: bool) -> Way {
+    const WAYS: [Way; 2] = [Way::Natural, Way::AsLive];
+    let now = mine.get(&cx.state.way, ui.time);
+    let mut i = (now == Way::AsLive) as usize;
+    ui.with(El::col().key("way").w_full().gap(8.0), |ui| {
+        if Segmented::new("How to convert", &WAYS.map(|w| words::way(w).0)).show(ui, &mut i) {
+            mine.set(WAYS[i], ui.time);
+            cx.send(Command::SetWay(WAYS[i]));
+        }
+        let line = if high && WAYS[i] == Way::Natural { "Raised this much, \"Like my live voice\" sounds better." } else { words::way(WAYS[i]).1 };
+        ui.add(El::text(line, type_::SMALL.wrap()).color(ui.theme.soft));
+    });
+    WAYS[i]
 }
 
 /// Where exported files go, and the way to change it.

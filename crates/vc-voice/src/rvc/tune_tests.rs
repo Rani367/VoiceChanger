@@ -121,6 +121,23 @@ fn a_busy_computer_is_judged_by_its_undisturbed_blocks() {
     assert!(!m(75.0, 90.0, 260.0).fits() && m(75.0, 90.0, 260.0).plan().wait == 16);
 }
 
+/// Another program that computes all the time makes every block slower by the same amount. That is no slow computer, so
+/// the test comes again, and the best answer stays.
+#[test]
+fn an_answer_that_could_be_better_is_not_final() {
+    let spec = Spec::built_in();
+    let with = |ms| found(Fake { processor: vec![(Networks::Matrix, Outcome::Works(ms))], ..Fake::default() }).0;
+    // As measured beside another voice engine, alone, and behind a game in full screen.
+    let (busy, quiet, game) = (with(60.0), with(35.0), with(200.0));
+    assert!(!busy.is_final(&spec) && quiet.is_final(&spec) && !game.is_final(&spec));
+    assert!(busy.plan(Quality::Best).is_some() && game.plan(Quality::Best).is_none(), "half a second of delay for ever, because of one game");
+    // The same slowness on a processor without a matrix unit may well be the truth.
+    let slow = found(Fake { processor: vec![(Networks::Eight, Outcome::Works(200.0))], ..Fake::default() }).0;
+    assert!(slow.steady && slow.plan(Quality::Best).is_some());
+    assert_eq!(quiet.clone().or_lighter(Some(busy.clone())), quiet);
+    assert_eq!(busy.or_lighter(Some(quiet.clone())), quiet);
+}
+
 #[test]
 fn wrong_sound_from_the_processor_is_noticed_too() {
     let (t, _) = found(Fake { processor: vec![(Networks::Eight, Outcome::Wrong), (Networks::Plain, Outcome::Works(50.0))], ..Fake::default() });
@@ -149,13 +166,34 @@ fn a_test_can_be_stopped_and_the_device_on_trial_is_noted() {
 
 #[test]
 fn hanging_and_crashing_become_errors() {
-    let e = guarded(Duration::from_millis(50), || -> Result<()> {
+    let on = || true;
+    let e = guarded(Duration::from_millis(50), &on, |_| -> Result<()> {
         std::thread::sleep(Duration::from_secs(2));
         Ok(())
     });
     assert!(e.unwrap_err().to_string().contains("no answer"));
-    assert!(guarded(Duration::from_secs(5), || -> Result<()> { panic!("expected by this test") }).unwrap_err().to_string().contains("crashed"));
-    assert_eq!(guarded(Duration::from_secs(5), || Ok(3)), Ok(3));
+    assert!(guarded(Duration::from_secs(5), &on, |_| -> Result<()> { panic!("expected by this test") }).unwrap_err().to_string().contains("crashed"));
+    assert_eq!(guarded(Duration::from_secs(5), &on, |_| Ok(3)), Ok(3));
+}
+
+/// Somebody presses Start in the middle of a step: the test ends at once, not after the step.
+#[test]
+fn a_step_of_the_test_can_be_stopped() {
+    let (tell, hear) = mpsc::channel();
+    let asked = Cell::new(0);
+    let go_on = || {
+        asked.set(asked.get() + 1);
+        asked.get() < 3
+    };
+    let e = guarded(Duration::from_secs(60), &go_on, move |stop| {
+        while !stop.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        tell.send(()).unwrap();
+        Ok(())
+    });
+    assert_eq!((e, asked.get()), (Err(VoiceError::Cancelled), 3));
+    assert!(hear.recv_timeout(Duration::from_secs(30)).is_ok(), "the thread was not told");
 }
 
 #[test]
@@ -180,4 +218,14 @@ fn quitting_during_the_test_is_not_a_crash_but_twice_is() {
     // A note of an older version is still understood.
     let old: Stored = serde_json::from_str(r#"{"key": "a", "tuning": null, "tries": 2, "trying": "graphics", "banned": []}"#).unwrap();
     assert_eq!((old.tries, old.falls), (2, 0));
+}
+
+/// The answer would be kept for good, without the networks that were stopped.
+#[test]
+fn stopping_the_last_step_leaves_no_answer() {
+    let mut bench = Fake { processor: vec![(Networks::Matrix, Outcome::Works(35.0))], approved: Some(Outcome::Fails), ..Fake::default() };
+    let last = Cell::new(0.0);
+    find(&mut bench, &Spec::built_in(), &mut |_| {}, &mut |p| { last.set(p); ControlFlow::Continue(()) }).unwrap();
+    let after = bench.asked.iter().position(|a| a.contains("Approved")).unwrap();
+    assert!(after > 0 && last.get() > 0.9, "nobody was asked after the last step, only at {}", last.get());
 }

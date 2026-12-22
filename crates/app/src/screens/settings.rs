@@ -4,10 +4,11 @@ use super::{
     Cx, Dialog, Place, Screen,
     shortcut::Shortcuts,
     stage::loudness,
-    studio::folder_row,
+    studio::{folder_row, way_row},
 };
 use crate::{
     platform::{self, cable::OWN_MIC},
+    widgets::Echo,
     words,
 };
 use std::path::PathBuf;
@@ -15,7 +16,7 @@ use vc_core::{
     AppAction, Command, State,
     chain::Cleanup,
     keys::HotAction,
-    state::{Choice, Device, MicSetup, Size},
+    state::{Choice, Device, MicSetup, Size, Way},
 };
 use vc_ui::{input::Cursor, prelude::*};
 use vc_voice::Quality;
@@ -84,6 +85,7 @@ pub struct Settings {
     seen: u64,
     /// The loudest of the last moments, for the advice under the meter.
     loudest: f32,
+    way: Echo<Way>,
 }
 
 impl Settings {
@@ -144,7 +146,10 @@ impl Screen for Settings {
                         Section::Microphone => self.microphone(ui, cx),
                         Section::Headphones => self.headphones(ui, cx),
                         Section::Apps => self.apps(ui, cx),
-                        Section::Quality => self.quality(ui, cx),
+                        Section::Quality => {
+                            self.quality(ui, cx);
+                            self.recordings(ui, cx)
+                        }
                         Section::Shortcuts => self.shortcuts(ui, cx),
                         Section::Privacy => self.privacy(ui, cx),
                         Section::App => self.app(ui, cx),
@@ -417,7 +422,8 @@ impl Settings {
             });
             let line = match q.loads {
                 _ if !q.automatic => "Picked by you.",
-                None if !measuring => "This computer could not be measured.",
+                None if q.failed => "This computer could not be measured.",
+                None if !measuring => "This computer is measured as soon as it has a quiet moment.",
                 _ => "Picked for this computer, so that other programs have room.",
             };
             row(ui, "auto", line, "", |ui| {
@@ -431,6 +437,15 @@ impl Settings {
                 rule(ui, "line");
                 note(ui, format!("Right now your voice arrives {ms} ms after you speak. That is {}.", words::delay(ms)));
             }
+        });
+    }
+
+    fn recordings(&mut self, ui: &mut Ui, cx: &mut Cx) {
+        card(ui, "recordings", |ui| {
+            ui.with(El::col().key("ways").w_full().gap(9.0), |ui| {
+                ui.add(El::text("Takes and files that you convert", type_::LABEL));
+                way_row(ui, cx, &mut self.way, false);
+            });
         });
     }
 

@@ -173,7 +173,9 @@ mod tests {
     #[test]
     fn has_every_voice_that_passed_and_the_blends() {
         let blends = all().iter().filter(|e| e.parts.len() > 1).count();
-        assert_eq!((all().len(), blends), (115, 12));
+        assert_eq!((all().len(), blends), (114, 12));
+        // Measured and left out: p300 (docs/engines/DECISION.md) and p253, Linen (docs/engines/README.md).
+        assert!(all().iter().all(|e| e.parts.iter().all(|p| p.speaker != "p253" && p.speaker != "p300")));
         let ids: HashSet<_> = all().iter().map(|e| &e.info.id).collect();
         assert_eq!(ids.len(), all().len());
         for e in all() {

@@ -2,6 +2,7 @@
 //! output cannot be mistaken for its input.
 
 use std::{
+    collections::VecDeque,
     f64::consts::TAU,
     ops::ControlFlow,
     sync::{
@@ -55,10 +56,24 @@ pub struct Knobs {
     pub not_a_number: AtomicBool,
     /// The live engine converts nothing: it stays silent, as the contract asks after a fault.
     pub mute: AtomicBool,
+    /// The live engine cannot change its voice while it speaks, so engines have to be exchanged.
+    pub rigid: AtomicBool,
+    /// The live engine can take more time while it speaks: 40 ms for every step.
+    pub elastic: AtomicBool,
+    /// Blocks that the live engine did not have ready in time.
+    pub late: AtomicU64,
+    /// The live engine computes on threads of its own and says that they are so busy, percent. 0: it does not.
+    pub load: AtomicU64,
     /// Loading a live engine fails.
     pub fail: AtomicBool,
-    /// Converting a file takes as long as this is set.
+    /// Converting a file, or making a voice from a recording, takes as long as this is set.
     pub slow: AtomicBool,
+    /// Engines for files that exist now: natural ones, and those that sound as live.
+    pub files: [AtomicUsize; 2],
+    /// Conversions and new voices that are being computed now, and the most there ever were at once.
+    pub busy: [AtomicUsize; 2],
+    /// Which engine converted last, as in `files`, and what it was asked for.
+    pub asked: Mutex<Option<(usize, Params)>>,
     /// Computing time of every live block, microseconds.
     pub spin_us: AtomicU64,
     /// Block of the live engine that processed audio last.
@@ -78,8 +93,21 @@ impl Knobs {
         *self.held.lock().unwrap() = on;
         self.released.notify_all();
     }
+    /// Counts for as long as the result lives.
+    fn work(self: &Arc<Self>) -> Busy {
+        self.busy[1].fetch_max(self.busy[0].fetch_add(1, Relaxed) + 1, Relaxed);
+        Busy(self.clone())
+    }
     fn wait(&self) {
         drop(self.released.wait_while(self.held.lock().unwrap(), |held| *held));
+    }
+}
+
+struct Busy(Arc<Knobs>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.busy[0].fetch_sub(1, Relaxed);
     }
 }
 
@@ -104,18 +132,20 @@ impl ToneStudio {
     }
 }
 
+fn tone(v: &Voice) -> Option<f64> {
+    v.data.vectors.first().filter(|_| v.data.engine == "tone")?.first().map(|hz| *hz as f64)
+}
 fn tone_of(v: &Voice) -> Result<f64> {
-    match (v.data.engine.as_str(), v.data.vectors.first().and_then(|x| x.first())) {
-        ("tone", Some(hz)) => Ok(*hz as f64),
-        _ => Err(VoiceError::Unsupported(v.info.name.clone())),
-    }
+    tone(v).ok_or_else(|| VoiceError::Unsupported(v.info.name.clone()))
 }
 
 struct Tone {
     knobs: Arc<Knobs>,
     block: usize,
-    delay: Vec<f32>,
-    at: usize,
+    /// Latency without the steps.
+    usual: usize,
+    delay: VecDeque<f32>,
+    last: f32,
     envelope: f32,
     phase: f64,
     hz: f64,
@@ -126,11 +156,21 @@ impl Tone {
         self.envelope += (x.abs() - self.envelope) * 0.002;
         self.phase = (self.phase + self.hz / 48_000.0).fract();
         let y = self.envelope * (TAU * self.phase).sin() as f32;
-        let out = std::mem::replace(&mut self.delay[self.at], y);
-        self.at = (self.at + 1) % self.delay.len();
-        out
+        self.delay.push_back(y);
+        self.last = self.delay.pop_front().unwrap_or(0.0);
+        self.last
+    }
+
+    fn new(knobs: Arc<Knobs>, block: usize, latency: usize) -> Self {
+        let mut delay = VecDeque::with_capacity(latency + 2 * STEP + 1);
+        delay.resize(latency, 0.0);
+        Self { knobs, block, usual: latency, delay, last: 0.0, envelope: 0.0, phase: 0.0, hz: 0.0 }
     }
 }
+
+/// What a step of an elastic engine adds, samples, and the length of its ramps.
+const STEP: usize = 1920;
+const RAMP: usize = 240;
 
 impl LiveEngine for Tone {
     fn block(&self) -> usize {
@@ -145,6 +185,31 @@ impl LiveEngine for Tone {
     fn set_voice(&mut self, voice: &Arc<Voice>) -> Result<()> {
         self.hz = tone_of(voice)?;
         Ok(())
+    }
+    /// The sound that is under way keeps the old voice.
+    fn change_voice(&mut self, voice: &Arc<Voice>) -> Option<usize> {
+        self.hz = tone(voice).filter(|_| !self.knobs.rigid.load(Relaxed))?;
+        Some(self.delay.len())
+    }
+    fn change_step(&mut self, step: usize) -> bool {
+        if step > 2 || !self.knobs.elastic.load(Relaxed) {
+            return false;
+        }
+        let (now, then) = (self.delay.len(), self.usual + step * STEP);
+        (now..then).for_each(|_| self.delay.push_front(0.0));
+        self.delay.drain(..now.saturating_sub(then));
+        let (more, share) = (then.saturating_sub(now), |i: usize| i as f32 / RAMP as f32);
+        if now != then {
+            (0..RAMP).for_each(|i| self.delay[more + i] *= share(i));
+            (0..RAMP).for_each(|i| self.delay[i] += self.last * (1.0 - share(i)));
+        }
+        true
+    }
+    fn misses(&self) -> u64 {
+        self.knobs.late.load(Relaxed)
+    }
+    fn load(&self) -> Option<f32> {
+        Some(self.knobs.load.load(Relaxed) as f32 / 100.0).filter(|l| *l > 0.0)
     }
     fn set_params(&mut self, _: Params) {}
     fn process(&mut self, input: &[f32], output: &mut [f32]) {
@@ -165,13 +230,34 @@ impl LiveEngine for Tone {
         }
     }
     fn reset(&mut self) {
-        self.delay.fill(0.0);
-        self.envelope = 0.0;
+        self.delay.iter_mut().for_each(|y| *y = 0.0);
+        (self.envelope, self.last) = (0.0, 0.0);
     }
 }
 
-impl FileEngine for Tone {
-    fn convert(&mut self, audio: &[f32], rate: u32, voice: &Voice, _: Params, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Converted> {
+/// The same for recordings. `kind` is its place in [`Knobs::files`].
+struct Filing {
+    tone: Tone,
+    knobs: Arc<Knobs>,
+    kind: usize,
+}
+
+impl Drop for Filing {
+    fn drop(&mut self) {
+        self.knobs.files[self.kind].fetch_sub(1, Relaxed);
+    }
+}
+
+impl FileEngine for Filing {
+    fn convert(&mut self, audio: &[f32], rate: u32, voice: &Voice, params: Params, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Converted> {
+        *self.knobs.asked.lock().unwrap() = Some((self.kind, params));
+        let _busy = self.knobs.work();
+        self.tone.convert(audio, rate, voice, progress)
+    }
+}
+
+impl Tone {
+    fn convert(&mut self, audio: &[f32], rate: u32, voice: &Voice, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Converted> {
         self.hz = tone_of(voice)?;
         let mut out = Vec::with_capacity(audio.len());
         for part in audio.chunks(rate.max(1) as usize) {
@@ -184,6 +270,14 @@ impl FileEngine for Tone {
             }
         }
         Ok(Converted { audio: out, rate })
+    }
+}
+
+impl ToneStudio {
+    fn filing(&self, kind: usize) -> Box<Filing> {
+        self.knobs.files[kind].fetch_add(1, Relaxed);
+        let tone = Tone::new(self.knobs.clone(), 0, 0);
+        Box::new(Filing { tone, knobs: self.knobs.clone(), kind })
     }
 }
 
@@ -207,13 +301,33 @@ impl Studio for ToneStudio {
             return Ok(None);
         }
         self.knobs.built.fetch_add(1, Relaxed);
-        Ok(Some(Box::new(Tone { knobs: self.knobs.clone(), block: self.block * (step + 1), delay: vec![0.0; self.latency.max(1)], at: 0, envelope: 0.0, phase: 0.0, hz: 0.0 })))
+        if self.knobs.elastic.load(Relaxed) {
+            let mut e = Tone::new(self.knobs.clone(), self.block, self.latency);
+            e.change_step(step);
+            return Ok(Some(Box::new(e)));
+        }
+        Ok(Some(Box::new(Tone::new(self.knobs.clone(), self.block * (step + 1), self.latency))))
     }
     fn file(&self) -> Result<Box<dyn FileEngine>> {
-        Ok(Box::new(Tone { knobs: self.knobs.clone(), block: 0, delay: vec![0.0], at: 0, envelope: 0.0, phase: 0.0, hz: 0.0 }))
+        Ok(self.filing(0))
+    }
+    fn file_as_live(&self) -> Result<Box<dyn FileEngine>> {
+        Ok(self.filing(1))
     }
     fn clone_voice(&self, audio: &[f32], rate: u32, info: VoiceInfo) -> Result<Voice> {
         MockStudio::default().clone_voice(audio, rate, info).map(|v| Voice { data: VoiceData { engine: "tone".into(), vectors: vec![vec![2500.0].into()] }, ..v })
+    }
+    fn clone_voice_while(&self, audio: &[f32], rate: u32, info: VoiceInfo, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Voice> {
+        let _busy = self.knobs.work();
+        for done in [0.25, 0.5] {
+            if progress(done).is_break() {
+                return Err(VoiceError::Cancelled);
+            }
+            while self.knobs.slow.load(Relaxed) && progress(done).is_continue() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        self.clone_voice(audio, rate, info)
     }
     fn blend(&self, parts: &[(Arc<Voice>, f32)], info: VoiceInfo) -> Result<Voice> {
         let sum: f32 = parts.iter().map(|p| p.1).sum();

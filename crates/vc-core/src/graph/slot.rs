@@ -81,6 +81,9 @@ impl<S: Stage> Slot<S> {
         let next = self.next.as_ref().filter(|n| self.overlap && n.lead == 0);
         next.or(self.now.as_ref()).map_or(0, |p| p.stage.latency())
     }
+    pub fn now_mut(&mut self) -> Option<&mut S> {
+        self.now.as_mut().map(|p| &mut *p.stage)
+    }
     pub fn now(&self) -> Option<&S> {
         self.now.as_ref().map(|p| &*p.stage)
     }
