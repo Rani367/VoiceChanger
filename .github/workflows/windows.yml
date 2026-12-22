@@ -2,7 +2,7 @@
 name: windows
 on:
   push:
-    branches: [main, windows-dsp]
+    branches: [main]
     paths: ["crates/vc-dsp/**", ".github/workflows/windows.yml"]
   workflow_dispatch:
 concurrency:
