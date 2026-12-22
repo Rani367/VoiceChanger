@@ -125,7 +125,23 @@ jobs:
           exit $code
       - name: Tests that touch this machine
         if: always() && steps.do.outputs.tests == 'true' && steps.tests.outcome != 'skipped'
-        run: cargo test --profile ci -p voice-changer --lib -- --ignored --show-output the_real_package the_login_entry
+        run: |
+          cargo test --profile ci -p voice-changer --lib -- --ignored --show-output the_login_entry the_real_package
+          exit $LASTEXITCODE
+      - name: VB-CABLE with its own setup
+        if: always() && steps.do.outputs.tests == 'true' && steps.tests.outcome != 'skipped'
+        continue-on-error: true # this machine is a server, for which the driver was not made
+        timeout-minutes: 6
+        run: |
+          # Without its window, which only a machine for tests may ask for. The app leaves the button to the user.
+          $setup = "$env:TEMP\dev.voicechanger.app-cable\VBCABLE_Setup_x64.exe"
+          $p = Start-Process $setup -ArgumentList '-i', '-h' -PassThru; $null = $p.Handle
+          "setup ended: $($p.WaitForExit(120000)), code $($p.ExitCode)"
+          Start-Sleep 5
+          Get-PnpDevice -Class AudioEndpoint, MEDIA -ErrorAction SilentlyContinue | Format-Table Status, Class, FriendlyName -AutoSize
+          Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall' | Get-ItemProperty | Where-Object { "$($_.PSChildName) $($_.DisplayName)" -match 'VB' -and "$($_.Publisher) $($_.UninstallString)" -match 'VB' } | Format-List PSChildName, DisplayName, DisplayVersion, Publisher, UninstallString
+          cargo test --profile ci -p voice-changer --lib -- --ignored --show-output an_installed_cable
+          exit $LASTEXITCODE
 
       # ---- the graph for graphics cards ----
       - name: The voice on the software adapter

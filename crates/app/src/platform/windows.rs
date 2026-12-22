@@ -1,5 +1,6 @@
-//! Windows. The same functions as in macos.rs. **Compiled and linted on a Mac, never run.** Everything
-//! that could be separated from Windows' own calls is in cable.rs and setup.rs, with tests.
+//! Windows. The same functions as in macos.rs. Everything that could be separated from Windows' own calls is in
+//! cable.rs and setup.rs, with tests on every system. The tests here run on GitHub's Windows machines
+//! (`.github/workflows/windows-app.yml`); docs/platform.md says what nobody has tried yet.
 
 use super::{
     FOLDER, Folders, ID, Look, NAME, Outlet, Page, Window, cable, logs,
@@ -96,6 +97,7 @@ fn open_door(out: &Arc<Outlet>) {
 unsafe extern "system" fn door(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let quit = || {
         if let Some(out) = DOOR.get() {
+            log::info!("asked to end, by the installer or because the computer shuts down");
             out.window(Window::Quit)
         }
     };
@@ -370,12 +372,14 @@ fn publisher(path: &Path, file: &File) -> Option<String> {
     }
 }
 
-/// VB-CABLE is in the list of installed programs.
-fn is_registered() -> bool {
-    [r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"].iter().any(|path| {
-        let Ok(list) = LOCAL_MACHINE.open(path) else { return false };
-        let Ok(keys) = list.keys() else { return false };
-        keys.into_iter().any(|k| cable::is_installed_entry(&k, &list.open(&k).and_then(|e| e.get_string("DisplayName")).unwrap_or_default()))
+/// The entry of VB-CABLE in the list of installed programs: its setup, if the entry names it.
+fn registered() -> Option<Option<PathBuf>> {
+    [r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"].iter().find_map(|path| {
+        let list = LOCAL_MACHINE.open(path).ok()?;
+        list.keys().ok()?.find_map(|k| {
+            let get = |name: &str| list.open(&k).and_then(|e| e.get_string(name)).unwrap_or_default();
+            cable::is_installed_entry(&k, &get("DisplayName")).then(|| cable::setup_in(&get("UninstallString")))
+        })
     })
 }
 
@@ -404,6 +408,24 @@ impl Installer {
         setup.map(|f| folder.join(f)).ok_or_else(|| failed("This package does not contain the setup of VB-CABLE."))
     }
 
+    /// Starts the setup if it is genuine, and waits until the microphone is there, or gone, or the setup is closed.
+    fn run(&mut self, setup: &Path, step: &mut dyn FnMut(Step), there: bool) -> Result<(), Stop> {
+        // While this is open, nobody can exchange the file between the check and the start.
+        let held = OpenOptions::new().read(true).share_mode(1).open(setup).map_err(|_| Stop::Failed("The setup of VB-CABLE cannot be read.".into()))?;
+        match publisher(setup, &held) {
+            Some(name) if cable::is_genuine(&name) => {}
+            Some(name) => return Err(Stop::Failed(format!("This file is from {name}, not from VB-Audio. It was not started. Get VB-CABLE from its page and install it there."))),
+            None => return Err(Stop::Failed("Windows cannot confirm that this file is from VB-Audio. It was not started. Get VB-CABLE from its page and install it there.".into())),
+        }
+        step(Step::YourTurn);
+        let process = self.start(setup)?;
+        // The microphone may come or go while the setup still shows its last message.
+        // SAFETY: the handle is ours and closed once.
+        while !process.is_invalid() && unsafe { WaitForSingleObject(process, 1000) } != WAIT_OBJECT_0 && self.present() != there {}
+        let _ = unsafe { CloseHandle(process) };
+        Ok(())
+    }
+
     /// Starts it as administrator. Windows asks the user and shows the publisher once more.
     fn start(&self, setup: &Path) -> Result<HANDLE, Stop> {
         let (file, folder) = (wide(setup), wide(setup.parent().unwrap_or(setup)));
@@ -427,27 +449,18 @@ impl System for Installer {
     fn install(&mut self, step: &mut dyn FnMut(Step)) -> Result<(), Stop> {
         let setup = self.setup(step)?;
         step(Step::Check);
-        // While this is open, nobody can exchange the file between the check and the start.
-        let held = OpenOptions::new().read(true).share_mode(1).open(&setup).map_err(|_| Stop::Failed("The setup of VB-CABLE cannot be read.".into()))?;
-        match publisher(&setup, &held) {
-            Some(name) if cable::is_genuine(&name) => {}
-            Some(name) => return Err(Stop::Failed(format!("This file is from {name}, not from VB-Audio. It was not started. Get VB-CABLE from its page and install it there."))),
-            None => return Err(Stop::Failed("Windows cannot confirm that this file is from VB-Audio. It was not started. Get VB-CABLE from its page and install it there.".into())),
-        }
-        step(Step::YourTurn);
-        let process = self.start(&setup)?;
-        // The new microphone may be there while the setup still shows its last message.
-        // SAFETY: the handle is ours and closed once.
-        while !process.is_invalid() && unsafe { WaitForSingleObject(process, 1000) } != WAIT_OBJECT_0 && !self.present() {}
-        let _ = unsafe { CloseHandle(process) };
-        if self.present() || is_registered() {
+        self.run(&setup, step, true)?;
+        if self.present() || registered().is_some() {
             Ok(())
         } else {
             Err(Stop::Failed("VB-CABLE is not installed yet. Choose \"Install Driver\" in its setup window.".into()))
         }
     }
-    /// Its own entry in the list of apps removes it. The core sees when the device is gone.
+    /// Its own setup removes it, too. The core sees when the device is gone.
     fn remove(&mut self) -> Result<(), Stop> {
+        if let Some(Some(setup)) = registered() && setup.is_file() {
+            return self.run(&setup, &mut |_| {}, false);
+        }
         match opener::open("ms-settings:appsfeatures") {
             Ok(()) => Err(Stop::Cancelled),
             Err(_) => Err(Stop::Failed("Remove VB-CABLE in Settings, under Apps.".into())),
@@ -536,6 +549,16 @@ mod tests {
         let name = publisher(&setup, &File::open(&setup).unwrap());
         println!("{} is signed by {name:?}", setup.file_name().unwrap().to_string_lossy());
         assert!(cable::is_genuine(&name.expect("a signature that Windows trusts")));
+    }
+
+    /// After its own setup has run: the app must see it, and know how to remove it.
+    #[test]
+    #[ignore = "wants a computer with VB-CABLE"]
+    fn an_installed_cable_is_known() {
+        let mut installer = Installer { backend: Arc::new(vc_audio::NativeBackend::new()), driver: None, package: None };
+        println!("in the list of apps: {:?}; seen as a device: {}; defaults {:?}", registered(), installer.present(), installer.defaults());
+        let setup = registered().expect("an entry in the list of apps").expect("the setup in that entry");
+        assert!(setup.is_file() && cable::is_genuine(&publisher(&setup, &File::open(&setup).unwrap()).unwrap()));
     }
 
     #[test]

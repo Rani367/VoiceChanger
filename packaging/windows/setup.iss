@@ -162,7 +162,7 @@ Type: dirifempty; Name: "{localappdata}\{#Folder}"
 procedure Quit;
 var
   Door: HWND;
-  Tries: Integer;
+  Tries, Code: Integer;
 begin
   Door := FindWindowByClassName('{#Id}');
   if Door = 0 then
@@ -173,6 +173,9 @@ begin
       break;
     Sleep(100);
   end;
+  { It hangs. Half of its files would stay. }
+  if FindWindowByClassName('{#Id}') <> 0 then
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#Exe}', '', SW_HIDE, ewWaitUntilTerminated, Code);
   { Its files are free a moment after its windows are gone. }
   Sleep(500);
 end;

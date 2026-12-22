@@ -94,6 +94,18 @@ pub fn is_installed_entry(key: &str, name: &str) -> bool {
     is(key) || is(name)
 }
 
+/// The setup of VB-CABLE in the command that Windows keeps for removing it: a path, perhaps in quotes, perhaps with options.
+pub fn setup_in(command: &str) -> Option<PathBuf> {
+    let command = command.trim();
+    let path = match command.strip_prefix('"') {
+        Some(rest) => rest.split('"').next()?,
+        None => &command[..command.to_ascii_lowercase().find(".exe")? + 4],
+    };
+    let name = path.rsplit(['\\', '/']).next()?;
+    setup_among([name], false)?;
+    Some(path.into())
+}
+
 /// What Windows' switches for the microphone add up to: the whole computer, this user, this user's
 /// desktop programs. Not documented; everybody reads them, and Settings writes them.
 pub fn microphone_allowed(switches: [Option<&str>; 3]) -> vc_core::Permission {
@@ -162,6 +174,17 @@ mod tests {
         assert!(!is_cable("Speakers (Realtek(R) Audio)"));
         assert!(is_installed_entry("VB:VBCABLE {87459874-1236-4469}", "") && is_installed_entry("x", "VBCABLE, The Virtual Audio Cable"));
         assert!(!is_installed_entry("VB:VBHIFI {87459874-1236-4469}", "VB-Audio Hi-Fi Cable"));
+    }
+
+    #[test]
+    fn the_setup_that_removes_it() {
+        let path = Some(PathBuf::from(r"C:\Program Files\VB\CABLE\VBCABLE_Setup_x64.exe"));
+        for command in [r"C:\Program Files\VB\CABLE\VBCABLE_Setup_x64.exe", r#""C:\Program Files\VB\CABLE\VBCABLE_Setup_x64.exe" -u"#, r"C:\Program Files\VB\CABLE\VBCABLE_Setup_x64.exe -u "] {
+            assert_eq!(setup_in(command), path, "{command}");
+        }
+        for other in ["", "\"", r"MsiExec.exe /X{87459874}", r#"C:\Windows\System32\cmd.exe /c "VBCABLE_Setup_x64.exe""#] {
+            assert_eq!(setup_in(other), None, "{other}");
+        }
     }
 
     #[test]

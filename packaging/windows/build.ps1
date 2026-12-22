@@ -89,8 +89,8 @@ foreach ($dll in $needs -match '^(msvcp|vcruntime|concrt|vcomp)') {
 # ---- the voices: exactly the files that the list names, each with the right content ----
 $list = Get-Content -Raw "$Models\manifest.json" | ConvertFrom-Json
 $random = $list.about -like 'STAND-IN*'
-if ($random) { $Label = 'test-build-random-voices' }
-elseif (-not $list.folders) { throw "$Models\manifest.json names no files." }
+if ($random -and -not $Beside) { $Label = 'test-build-random-voices' }
+if (-not $list.folders) { throw "$Models\manifest.json names no files." }
 # The program refuses files that are not on its own list, so an older or newer folder would be of no use.
 if (-not $random) {
     $known = Get-ChildItem "$root\crates\vc-voice\src\*\engine.json" | ForEach-Object { [regex]::Matches((Get-Content -Raw $_), '"sha256": *"([0-9a-f]{64})"') } | ForEach-Object { $_.Groups[1].Value }
@@ -116,7 +116,7 @@ if (-not $Beside) {
 # ---- the installer ----
 $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
 $how = "/DArch=$arch", "/DBinDir=$release", "/DParts=$parts", "/DLabel=$Label", "/O$out"
-$how += if ($Beside) { "/DVoiceBytes=$($list.bytes)" } else { "/DModels=$staged" }
+if (-not $Beside) { $how += "/DModels=$staged" } elseif (-not $random) { $how += "/DVoiceBytes=$($list.bytes)" }
 & $iscc /Qp @how "$PSScriptRoot\setup.iss"
 if ($LASTEXITCODE -ne 0) { throw 'The installer was not built.' }
 if ($Tools) {

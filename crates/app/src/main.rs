@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         title: platform::NAME.into(), size: (1180.0, 760.0), min_size: (820.0, 560.0), hidden: platform::in_background,
         quiet: std::env::args().any(|a| a == "--quiet"), ..Default::default()
     };
-    app::run(options, VoiceArt::new, move |shaders, _, waker| {
+    let ended = app::run(options, VoiceArt::new, move |shaders, _, waker| {
         let backend = Arc::new(vc_audio::NativeBackend::new());
         let wake = waker.clone();
         let core = Arc::new(Core::start(Config {
@@ -48,5 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let exports = begun.folders.exports.clone();
         let platform = begun.start(backend, send, waker);
         Shell::new(core, shaders, Rc::new(platform)).hides_with(move || hide.hide()).exports_to(exports)
-    })
+    });
+    log::info!("ends");
+    ended
 }

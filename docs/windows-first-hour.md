@@ -77,6 +77,8 @@ Write the answers down as you go. "Fine" is an answer.
 
 - [ ] Did Windows ask for the microphone, or say no? If the app says that it is blocked, does its button open
       the right page?
+- [ ] In Windows, Settings, Privacy and security, Microphone, switch off "Let desktop apps access your microphone" while the
+      voice is on, and on again. Does the app say what is wrong, and go on afterwards?
 - [ ] The delay in milliseconds for Fastest, Balanced and Best.
 - [ ] Crackles, gaps, or a voice that suddenly goes away? *With which voice, after how long?*
 - [ ] Does it sound as good as on the Mac? Which voice is worst?

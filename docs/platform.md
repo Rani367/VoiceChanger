@@ -13,8 +13,9 @@ both, `fake::Fake` in tests.
 - Not done: nothing was installed, no administrator command ran, no permission was asked for, no app
   listened to the microphone.
 
-The Windows side is compiled and linted for `x86_64-pc-windows-msvc` and has **never run**. No compiler has
-read the installer script, and no PowerShell the build script. What to try by hand is at the end.
+The Windows side runs on GitHub's machines (Windows Server 2025, `.github/workflows/windows-app.yml`): all tests, the
+installer, the installed app at rest and in sight, and its removal. No PC with a sound card, a graphics card and a
+person has seen it. That hour is planned in [windows-first-hour.md](windows-first-hour.md).
 
 ## Using it
 
@@ -127,11 +128,14 @@ new app and asks for the microphone again. To avoid that, make a certificate onc
 Certificate Assistant, Create a Certificate, type Code Signing) and build with `SIGN_ID="its name"`. Giving
 the app to others needs a paid Developer ID and notarisation.
 
-**Windows.** `packaging/windows/build.ps1` builds the program, collects exactly the model files the engines
-ask for, and calls Inno Setup. Without models, as in the CI draft, the installer is built too, but
-`--self-test` then rightly says that the voices are missing. The installer works for one user without administrator, keeps takes unless
+**Windows.** GitHub builds a small installer that takes the voices from a folder beside it, and
+`packaging/windows/kit.sh` on the Mac puts both into one folder for the PC. `packaging/windows/build.ps1` does the building,
+also on a PC, there with the voices inside if you like. It refuses a library that reports to Microsoft and models that
+are not on the list, and adds Microsoft's C++ runtime, which a new PC may lack. `packaging/windows/check.ps1` is the counterpart of
+`check.sh`; it installs and removes the app, so it is for test machines.
+The installer works for one user without administrator, asks a running app to end, keeps takes unless
 the user says otherwise when removing the app, and never touches VB-CABLE. SmartScreen will warn, because
-nothing is signed. ONNX Runtime with DirectML has to be provided.
+nothing is signed. GitHub never gets the voices: there, `tools/ml/pc/stand_in.py` puts random numbers in their place.
 
 The icon is one voice form that carries every pitch, drawn by `packaging/icon.rs` with the app's renderer.
 
@@ -157,15 +161,6 @@ The icon is one voice form that carries every pitch, drawn by `packaging/icon.rs
    its own restart question.
 10. Remove the microphone in the app; it disappears from the list of devices.
 
-### On a Windows PC, once there is one
+### On a Windows PC
 
-1. `build.ps1`, then the installer. Is the name right in Settings, Apps? Is the icon sharp in the taskbar
-   at 125 and 150 %? Does the text look sharp when the window moves between two displays?
-2. "Load and open setup": does the signature check accept Pack46? If not, note the name in the message and
-   add it to `cable::is_genuine`. Does the device appear without a restart? Did the default devices change,
-   and did the app say so?
-3. Privacy switch for desktop apps off and on while the app runs.
-4. Shortcuts in a game, windowed and full screen; tray sign in all four states; minimised for ten minutes.
-5. Second start with a file, "Open with", opening at sign-in, switching that off in the Task Manager.
-6. Uninstall, once keeping and once deleting the takes. Look for leftovers in `%LOCALAPPDATA%`, `HKCU` and the
-   list of startup apps.
+[windows-first-hour.md](windows-first-hour.md), in order, with what to write down.

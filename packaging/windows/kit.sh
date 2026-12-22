@@ -16,6 +16,8 @@ models="${MODELS:-$root/models/app}"
 kit="$root/out/$NAME for Windows"
 stage="$(mktemp -d "${TMPDIR:-/tmp}/windows-kit.XXXXXX")"
 trap 'rm -rf "${stage:?}"' EXIT
+# Windows ends a line with two characters. Without them "goto" gets lost in a .cmd file.
+windows_lines() { sed $'s/$/\r/' "$1"; }
 
 # ---- the voices, each file with the right content ----
 [ -f "$models/manifest.json" ] || fail "no voices in $models; tools/ml/app/assemble.py makes them"
@@ -46,10 +48,9 @@ cp "$setup" "$stage/kit/"
 tools="$(find "$from" -type d -name windows-tools | head -n 1)"
 if [ -n "$tools" ]; then
   cp -R "$tools" "$stage/kit/tools"
-  cp "$here/measure.cmd" "$stage/kit/Measure this PC.cmd"
+  windows_lines "$here/measure.cmd" > "$stage/kit/Measure this PC.cmd"
 fi
-# Notepad on an older Windows wants both characters at the end of a line.
-sed 's/$/'$'\r''/' "$root/docs/windows-first-hour.md" > "$stage/kit/Read me first.txt"
+windows_lines "$root/docs/windows-first-hour.md" > "$stage/kit/Read me first.txt"
 
 rm -rf "${kit:?}"
 mv "$stage/kit" "$kit"

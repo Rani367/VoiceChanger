@@ -40,11 +40,19 @@ Its scores are the same or better ([below](#scores)). The first networks are sti
 - After half a second of noise at full volume the voice is 6 dB softer for about two seconds, because the input normalisation remembers four seconds. A knock of 0.1 s costs one second.
 - After 0.5 s below -60 dBFS the engine stands still and costs nothing.
 - `Studio::know_speaker` takes 3 to 5 s of the user's own speech. `warm_up` lets a new engine hear it, then every new stream starts from there. Set voice and pitch **before** `warm_up`, because the caches depend on the pitch.
-- `live_larger` adds delay step by step: half a block more time, then larger blocks, at last two blocks at once.
+- `change_voice` gives a running engine another voice: the block that is being filled is the first one that speaks with it. It says after how many samples that is heard,
+  and touches neither memory nor locks. `None` means that the caller has to exchange engines.
+- An engine that is getting ready computes at the priority of any other program. Its threads are raised with the first call of `process`, so loading one never makes another one stutter.
+- `live_larger` adds delay step by step: 20, 50 and 90 ms more time, then larger blocks, at last two blocks at once. The steps that only add time need no other engine:
+  `change_step` does them while sound flows, with one silence of the difference, or a jump back.
+- When to take a step is decided in `crates/vc-core/src/app/strain.rs`; the rule stands there in one comment.
 
 ## The start-up test
 
 `Studio::tune` runs the real engine in the background and keeps the answer in `tuning.json` in the cache folder, for this processor, system version, devices, library and models.
+
+`vc-core` runs it when nothing else goes on: after the first engine is ready, never while the microphone is open, and it ends within a few hundredths of a second when somebody presses Start.
+Until then `Rvc::guess` allows 80 ms of computing per block. Beside a game editor and other programs (load average 6, M5) `8_6` took 54 / 67 / 75 ms (p50 / p95 / p99) from hand-over to result, `4_6` 38 / 62 / 72 ms.
 
 1. **Right?** Each set of networks converts 2 s of stored speech. The sound must be near the stored one: 25 dB for 32 bits, 15 dB for 8 bits and for graphics processors. Reached here: 56 dB and more, 29 dB, 38 dB.
 2. **Fast?** The fastest right one runs for 3 s at the pace of a microphone. A tight loop would lie.
@@ -61,6 +69,7 @@ What can go wrong, and what happens. All but the third row are tested, with a si
 | No answer while somebody speaks | silence, misses, a load of at least 1; dropping the engine waits 5 s, leaves the thread behind, and the next engine runs on the processor |
 | Nothing fits | the lightest size with two blocks at once; its load above 1 tells the app to say so |
 | Other programs disturb the test | the undisturbed blocks count, an answer above 90 % does not count at all, and the test runs again at up to 6 later starts |
+| Another program computes all the time, so that every block is slower | an answer that is not what a quality asks for, or a load of 60 % and more, is tested again in the same way; the lightest answer stays |
 
 The two networks of the file engine that run on the graphics processor are compared with the processor's answer once (`Runtime::trust`) and are not used if they differ.
 

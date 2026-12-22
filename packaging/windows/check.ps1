@@ -38,6 +38,14 @@ function Run([string] $file, [string[]] $words, [int] $limit = 180, [string] $sa
     if (-not $p.WaitForExit($limit * 1000)) { $p.Kill(); return $null }
     $p.ExitCode
 }
+# Seconds until a program has ended, or nothing. What it waits for goes to the report, if the debugger of the Windows SDK is there.
+function Wait-End($p, [int] $limit = 20) {
+    $from = Get-Date
+    if ($p.WaitForExit(5000)) { return [math]::Round(((Get-Date) - $from).TotalSeconds, 1) }
+    $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+    if (Test-Path $cdb) { & $cdb -p $p.Id -pv -c '~*k; qd' 2>&1 | Out-File "$Report\waits-$(Get-Date -Format HHmmss).txt" -Encoding utf8 }
+    if ($p.WaitForExit($limit * 1000)) { return [math]::Round(((Get-Date) - $from).TotalSeconds, 1) }
+}
 function Quoted([string] $s) { '"' + $s + '"' }
 $silent = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER'
 
@@ -109,9 +117,9 @@ Check "still runs after $Seconds s in the background" (-not $app.HasExited) $(if
 if (-not $app.HasExited) {
     $used = $app.TotalProcessorTime.TotalSeconds - $last
     Check 'uses no processor at rest' ($used -lt 0.01 * $Seconds) ("{0:N3} s in {1} s; {2:N0} MB, {3} threads, {4} handles" -f $used, $Seconds, ($app.PrivateMemorySize64 / 1MB), $app.Threads.Count, $app.HandleCount)
-    $loaded = $app.Modules | Where-Object ModuleName -match '^(onnxruntime|DirectML|msvcp|vcruntime|d3d12|d3d10warp|dxcompiler|d3dcompiler)' | ForEach-Object { "$($_.ModuleName) $($_.FileVersionInfo.ProductVersion)$(if ($_.FileName -like "$dir*") { ' (ours)' })" }
+    $loaded = $app.Modules | Where-Object ModuleName -match '^(onnxruntime|DirectML|msvcp\d|vcruntime|d3d12|d3d10warp|dxcompiler|d3dcompiler)' | ForEach-Object { "$($_.ModuleName) $($_.FileVersionInfo.ProductVersion)$(if ($_.FileName -like "$dir*") { ' (ours)' })" }
     Note "    libraries: $($loaded -join ', ')"
-    $strange = $app.Modules | Where-Object ModuleName -match '^(onnxruntime|DirectML|msvcp|vcruntime)' | Where-Object FileName -notlike "$dir*" | ForEach-Object FileName
+    $strange = $app.Modules | Where-Object ModuleName -match '^(onnxruntime|DirectML|msvcp\d|vcruntime)' | Where-Object FileName -notlike "$dir*" | ForEach-Object FileName
     Check 'uses its own copies of the libraries' (-not $strange) ($strange -join ', ')
     # A second start with a file belongs to the first one.
     if ($Sound) {
@@ -124,7 +132,7 @@ Check 'opens no connection' (-not $open) (($open | ForEach-Object { "$($_.LocalA
 
 # ---- a new version over the running app ----
 $code = Run $Setup ($silent + "/LOG=$(Quoted "$Report\again.log")") 600
-$gone = $app.WaitForExit(15000)
+$gone = $app.WaitForExit(1000)
 Check 'the installer ends the running app and replaces it' ($code -eq 0 -and $gone) "end codes: installer $code, app $(if ($gone) { $app.ExitCode } else { 'still running' })"
 if (-not $gone) { $app.Kill() }
 
@@ -164,9 +172,21 @@ try {
 $app.Refresh()
 Check 'shows its window' (-not $app.HasExited -and $app.MainWindowHandle -ne 0) "$($app.MainWindowTitle)"
 taskkill /PID $app.Id | Out-Null   # asks, without force
-$gone = $app.WaitForExit(15000)
-Check 'ends when it is asked to' ($gone -and $app.ExitCode -eq 0) $(if ($gone) { "end code $($app.ExitCode)" } else { 'still running' })
-if (-not $gone) { $app.Kill() }
+$took = Wait-End $app
+Check 'ends when it is asked to' ($null -ne $took -and $took -lt 5 -and $app.ExitCode -eq 0) $(if ($null -ne $took) { "end code $($app.ExitCode) after $took s" } else { 'still running' })
+if ($null -eq $took) { $app.Kill() }
+Get-Content "$scratch\logs\log.txt" -Tail 4 | ForEach-Object { Note "    $_" }
+
+# ---- somebody quits while the computer is being measured ----
+Remove-Item "$scratch\cache" -Recurse -Force
+$app = Start-Process $exe -ArgumentList '--background', '--data', (Quoted $scratch) -PassThru
+$null = $app.Handle
+Start-Sleep 12
+taskkill /PID $app.Id | Out-Null
+$took = Wait-End $app
+Check 'ends in the middle of the start-up test' ($null -ne $took -and $took -lt 5 -and $app.ExitCode -eq 0) $(if ($null -ne $took) { "end code $($app.ExitCode) after $took s" } else { 'still running' })
+if ($null -eq $took) { $app.Kill() }
+Get-Content "$scratch\logs\log.txt" -Tail 4 | ForEach-Object { Note "    $_" }
 
 # ---- remove, also while it runs ----
 $app = Start-Process $exe -ArgumentList '--background' -PassThru   # this time in the user's real folders
@@ -177,6 +197,7 @@ $code = Run "$dir\unins000.exe" ('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART
 # It finishes in a copy of itself, after the first process has ended.
 foreach ($i in 1..40) { if (-not (Test-Path $dir)) { break }; Start-Sleep 1 }
 Check 'is removed while it runs' ($code -eq 0 -and $app.WaitForExit(1000)) "end code $code"
+Get-Content "$own\logs\log.txt" -ErrorAction SilentlyContinue | ForEach-Object { Note "    $_" }
 if (-not $app.HasExited) { $app.Kill() }
 Check 'leaves no program files' (-not (Test-Path $dir)) ((Get-ChildItem $dir -Recurse -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', ')
 $keys = 'HKCU:\Software\Classes\Applications\voice-changer.exe', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.voicechanger.app_is1' | Where-Object { Test-Path $_ }

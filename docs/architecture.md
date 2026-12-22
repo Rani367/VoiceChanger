@@ -41,8 +41,8 @@ window layer of `vc-ui`, and in `app/src/platform`. Everything else is portable 
    the judge measured stalls of 8 to 54 seconds. Engines compute on threads of their own at
    user-interactive priority (Windows: above normal, not MMCSS "Pro Audio"). `LiveEngine::process` only hands
    over a block and takes the finished one: it returns in well under a millisecond and never waits. If the
-   result is not ready it returns silence and counts a miss, so overload can be noticed and answered with a
-   larger block.
+   result is not ready it returns silence and counts a miss, so overload can be noticed and answered with more
+   time or a larger block. An engine that is getting ready computes at ordinary priority until the first `process`.
 10. Live pitch matching knows only the past: the stored profile of the user if there is one, otherwise the
     running median of the voiced frames heard so far (last 30 s). Never a statistic of a whole file.
 11. Clean-up brings speech to about -23 dBFS before it reaches an engine. Both engines were tuned there.

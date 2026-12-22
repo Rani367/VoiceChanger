@@ -297,6 +297,16 @@ impl<P, A: App> Runner<P, A> {
             let top = (size.height as f64 / k - o.size.1 as f64) * 0.5;
             place = Some(LogicalPosition::new(at.x + left.max(0.0), at.y + top.max(0.0)));
         }
+        if place.is_none()
+            && let Some(m) = event_loop.primary_monitor()
+        {
+            let room = m.size().to_logical::<f64>(m.scale_factor());
+            if let Some((size, at)) = fitting(o.size, o.min_size, (room.width, room.height)) {
+                let corner = m.position().to_logical::<f64>(m.scale_factor());
+                a = a.with_inner_size(LogicalSize::new(size.0, size.1));
+                place = Some(LogicalPosition::new(corner.x + at.0, corner.y + at.1));
+            }
+        }
         if let Some(at) = place {
             a = a.with_position(at);
         }
@@ -343,6 +353,20 @@ impl<P, A: App> Runner<P, A> {
             starved: 0.0,
         })
     }
+}
+
+/// Size and place of the first window on a display with less room than it wants, for example a laptop with 1920 x 1080 at
+/// 150 %. The system would put it there all the same, with the lowest buttons behind the taskbar. `None`: there is room.
+fn fitting(wanted: (f32, f32), min: (f32, f32), display: (f64, f64)) -> Option<((f64, f64), (f64, f64))> {
+    // For the bar of the system, below or above, and a little air on all sides.
+    const BAR: f64 = 48.0;
+    const AIR: f64 = 16.0;
+    let room = (display.0 - 2.0 * AIR, display.1 - BAR - 2.0 * AIR);
+    if f64::from(wanted.0) <= room.0 && f64::from(wanted.1) <= room.1 {
+        return None;
+    }
+    let size = (f64::from(wanted.0).min(room.0).max(min.0.into()), f64::from(wanted.1).min(room.1).max(min.1.into()));
+    Some((size, (((display.0 - size.0) * 0.5).max(0.0), ((display.1 - BAR - size.1) * 0.5).max(0.0))))
 }
 
 /// How a display is named for [`Options::display`].
@@ -771,5 +795,25 @@ impl<A: App> Live<A> {
         self.access.update_if_active(|| ui.access_tree(title));
         self.commands();
         self.app.frame_done(&info);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fitting;
+
+    #[test]
+    fn the_first_window_fits_on_small_displays() {
+        let (wanted, min) = ((1180.0, 760.0), (820.0, 560.0));
+        assert_eq!(fitting(wanted, min, (1920.0, 1080.0)), None);
+        assert_eq!(fitting(wanted, min, (1440.0, 900.0)), None);
+        // 1920 x 1080 at 150 %, the usual laptop with Windows, and 1366 x 768.
+        for display in [(1280.0, 720.0), (1366.0, 768.0), (1024.0, 768.0)] {
+            let ((w, h), (x, y)) = fitting(wanted, min, display).expect("too large");
+            assert!(x >= 0.0 && y >= 0.0 && x + w <= display.0 && y + h <= display.1 - 48.0, "{display:?}: {w} x {h} at {x}, {y}");
+            assert!(w >= 820.0 && h >= 560.0);
+        }
+        // Never smaller than the content needs, even if it does not fit.
+        assert_eq!(fitting(wanted, min, (800.0, 600.0)), Some(((820.0, 560.0), (0.0, 0.0))));
     }
 }
