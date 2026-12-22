@@ -9,7 +9,7 @@ on:
       only:
         description: Run just one part
         type: choice
-        options: ["", recovery, cable]
+        options: ["", recovery, cable, sweep]
 concurrency:
   group: windows-audio-${{ github.ref }}
   cancel-in-progress: true

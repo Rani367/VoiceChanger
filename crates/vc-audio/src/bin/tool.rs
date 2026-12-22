@@ -23,6 +23,7 @@ fn main() -> Res {
         Some("cycle") => cycle(num(1, 50.0) as usize),
         Some("watch") => watch(num(1, 60.0)),
         Some("cable") => cable(num(1, 10.0), num(2, 128.0) as u32, a.get(3)),
+        Some("cable-sweep") => cable_sweep(num(1, 12.0) as usize, num(2, 6.0)),
         #[cfg(target_os = "macos")]
         Some("vmic") => vmic(num(1, 10.0)),
         _ => {
@@ -35,6 +36,7 @@ fn main() -> Res {
                  \x20 cycle [count]                open and close two silent streams again and again\n\
                  \x20 watch [seconds]              print device events\n\
                  \x20 cable [seconds] [frames] [sink]  quiet tone through the virtual microphone or cable, measures it\n\
+                 \x20 cable-sweep [rounds] [seconds]  opens the cable again and again with each buffer size, counts breaks\n\
                  \x20 vmic [seconds]               macOS, after driver/install.sh: checks every sample through 'Voice Changer Mic'"
             );
             std::process::exit(2);
@@ -346,6 +348,28 @@ fn cable(seconds: f64, frames: u32, sink: Option<&String>) -> Res {
     }
     println!("{} breaks in {seconds} s: {:.2?}", r.breaks.len(), &r.breaks[..r.breaks.len().min(20)]);
     if r.is_clean() { Ok(()) } else { Err("the cable does not deliver the tone unharmed".into()) }
+}
+
+/// Which buffer size is safe for listeners. The sizes take turns, so a bad moment hits all alike.
+fn cable_sweep(rounds: usize, seconds: f64) -> Res {
+    let b = NativeBackend::new();
+    let c = b.cables()?.into_iter().find(|c| c.known).ok_or("no virtual microphone found")?;
+    let sizes = [128, 192, 256, 480];
+    let mut sum: [(usize, Vec<f64>, f64, f64); 4] = Default::default();
+    for _ in 0..rounds {
+        for (s, &frames) in sum.iter_mut().zip(&sizes) {
+            let r = probe::test_cable(&b, &c, seconds, frames)?;
+            s.0 += (r.latency.is_none() || !r.breaks.is_empty()) as usize;
+            s.1.extend(r.breaks);
+            s.2 += r.latency.unwrap_or(0.0) / rounds as f64;
+            s.3 = s.3.max(r.leftover);
+        }
+    }
+    println!("frames  openings with a break  breaks  time in the cable  longest leftover  when they broke (s after the start)");
+    for (s, frames) in sum.iter().zip(&sizes) {
+        println!("{frames:6} {:12} of {rounds:4} {:11} {:15.1} ms {:14.0} ms   {:.2?}", s.0, s.1.len(), s.2 * 1e3, s.3 * 1e3, &s.1[..s.1.len().min(12)]);
+    }
+    Ok(())
 }
 
 /// Numbered frames: every sample says when it was sent.

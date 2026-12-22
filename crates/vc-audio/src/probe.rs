@@ -32,6 +32,9 @@ pub struct CableReport {
     pub distortion: f64,
     /// Where the tone broke, seconds after its start. Breaks closer than 20 ms count as one.
     pub breaks: Vec<f64>,
+    /// Seconds of older sound that came out before anything was sent. Cables keep the last thing
+    /// they carried and play it to the next listener.
+    pub leftover: f64,
     pub played: StreamStats,
     pub captured: StreamStats,
     pub sink: StreamInfo,
@@ -109,10 +112,14 @@ pub fn test_cable(b: &dyn Backend, c: &Cable, seconds: f64, frames: u32) -> Resu
     r.read(origin, &mut x);
     // The tone may arrive at any volume; its loudest part tells which.
     let gain = x.iter().fold(0.0f32, |m, v| m.max(v.abs())) as f64 / LEVEL;
-    let mut report = CableReport { latency: None, gain, distortion: 0.0, breaks: Vec::new(), played, captured, sink: sink_info, mic: mic_info };
+    let mut report = CableReport { latency: None, gain, distortion: 0.0, breaks: Vec::new(), leftover: 0.0, played, captured, sink: sink_info, mic: mic_info };
     let Some(clock) = at.read().filter(|p| p.epoch == 1 && gain > 1e-3) else { return Ok(report) };
+    let loud = |v: &f32| v.abs() as f64 > 0.1 * gain * LEVEL;
+    // Nothing we sent can arrive before it was sent. Allow 5 ms for the error of both clocks.
+    let sent = (clock.pos + (t0 - 0.005 - clock.host) / clock.spf - origin as f64).clamp(0.0, x.len() as f64) as usize;
+    report.leftover = x[..sent].iter().rposition(loud).map_or(0.0, |i| (i + 1) as f64 * clock.spf);
+    let Some(onset) = x[sent..].iter().position(loud).map(|i| sent + i) else { return Ok(report) };
     // The first sample above a tenth of the level is 32 us into a sine.
-    let onset = x.iter().position(|v| v.abs() as f64 > 0.1 * gain * LEVEL).unwrap();
     let into = 0.1f64.asin() / (TAU * HZ);
     report.latency = Some(clock.host_at((origin + onset as u64) as f64) - into - t0);
     // A sine satisfies x[n] = 2cos(w) x[n-1] - x[n-2]; clicks and gaps do not.

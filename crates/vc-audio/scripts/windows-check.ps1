@@ -22,7 +22,7 @@
 param(
     [string[]] $Require = @(),
     [switch] $Disturb,
-    [ValidateSet('', 'recovery', 'cable')] [string] $Only = '',   # skip everything else
+    [ValidateSet('', 'recovery', 'cable', 'sweep')] [string] $Only = '',   # skip everything else
     [string] $Log = "windows-check.log"
 )
 
@@ -72,12 +72,13 @@ if ($haveOutput -and -not $Only) {
     Step "session, 40 ms blocks" { & $tool session 20 1920 }
     Step "open and close" { & $tool cycle 30 }
 }
-if ($haveCable -and $Only -ne 'recovery') {
+if ($haveCable -and $Only -eq 'sweep') { Step "virtual cable, many openings" { & $tool cable-sweep 15 6 } }
+if ($haveCable -and $Only -in '', 'cable') {
     # A minute each: one lost block in ten seconds is easily missed, and listeners would hear it.
     foreach ($frames in 128, 256, 480) { Step "virtual cable, $frames frames" { & $tool cable 60 $frames } }
 }
 
-if ($Disturb -and $haveOutput -and $Only -ne 'cable') {
+if ($Disturb -and $haveOutput -and $Only -in '', 'recovery') {
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     if (-not $admin) {
         "-Disturb needs an administrator" | Say
