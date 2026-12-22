@@ -78,6 +78,28 @@ pub struct Tuning {
     pub character: Option<Character>,
 }
 
+/// `x` within its limits. Sliders and files can produce anything, and one value that is not a number
+/// would silence every filter behind it for good.
+fn within(x: f32, low: f32, high: f32, otherwise: f32) -> f32 {
+    if x.is_nan() { otherwise } else { x.clamp(low, high) }
+}
+
+impl Tuning {
+    pub fn sane(mut self) -> Self {
+        let s = self.shape;
+        self.offset = within(self.offset, -24.0, 24.0, 0.0);
+        self.expression = within(self.expression, -1.0, 1.0, 0.0);
+        self.shape = Shape {
+            size: within(s.size, -1.0, 1.0, 0.0), breath: within(s.breath, 0.0, 1.0, 0.0), grit: within(s.grit, 0.0, 1.0, 0.0),
+            brightness: within(s.brightness, -1.0, 1.0, 0.0),
+        };
+        if let Some(c) = &mut self.character {
+            c.amount = within(c.amount, 0.0, 1.0, 0.0);
+        }
+        self
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     /// Grows with every published change.
@@ -104,6 +126,10 @@ pub struct State {
     pub reading: Option<Reading>,
     /// Length of the running recording, whole seconds.
     pub recording: Option<u32>,
+    /// Files on their way into the list of takes.
+    pub opening: u32,
+    /// The microphone is open because the user looks at its level.
+    pub checking: bool,
     /// Newest first.
     pub takes: List<Arc<Take>>,
     pub player: Player,
@@ -272,6 +298,8 @@ pub struct Library {
     pub recents: List<VoiceId>,
     /// Six voices for the first listening.
     pub starters: List<VoiceId>,
+    /// The take that previews play. `None`: there is nothing to hear yet.
+    pub sample: Option<TakeId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -322,6 +350,22 @@ pub struct Take {
     #[serde(skip)]
     pub report: Option<Report>,
     pub versions: Vec<Version>,
+    /// The part that is played and exported, 0..1. `None`: all of it.
+    #[serde(default)]
+    pub trim: Option<[f32; 2]>,
+}
+
+impl Take {
+    /// Seconds that are left after trimming.
+    pub fn length(&self) -> f32 {
+        self.trim.map_or(self.seconds, |[a, b]| (b - a) * self.seconds)
+    }
+}
+
+/// A part of a recording that can be used. `None` for all of it, and for what makes no sense.
+pub fn sane_trim(t: Option<[f32; 2]>) -> Option<[f32; 2]> {
+    let [a, b] = t?.map(|x| within(x, 0.0, 1.0, 0.0));
+    (b - a >= 0.002 && b - a < 0.9999).then_some([a, b])
 }
 
 fn no_id() -> TakeId {
@@ -404,6 +448,16 @@ pub struct Pad {
     /// The sound file is gone or damaged.
     #[serde(skip)]
     pub broken: bool,
+    /// Grows with every start, so that a pad that starts over can be told from one that goes on.
+    #[serde(skip)]
+    pub plays: u32,
+    /// Loudness and height of the sound, piece by piece, for drawing: see [`crate::level::contour`].
+    #[serde(skip, default = "no_contour")]
+    pub contour: Arc<[[f32; 2]]>,
+}
+
+fn no_contour() -> Arc<[[f32; 2]]> {
+    Arc::new([])
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -420,6 +474,20 @@ pub struct Volumes {
     pub me: f32,
     /// How far the voice steps back while a sound plays, in dB.
     pub duck_db: f32,
+}
+
+impl Volumes {
+    pub fn sane(self) -> Self {
+        let d = Self::default();
+        Self { others: within(self.others, 0.0, 1.0, d.others), me: within(self.me, 0.0, 1.0, d.me), duck_db: within(self.duck_db, 0.0, 60.0, d.duck_db) }
+    }
+}
+
+impl Pad {
+    pub fn sane(mut self) -> Self {
+        self.volume = within(self.volume, 0.0, 1.0, 1.0);
+        self
+    }
 }
 
 impl Default for Volumes {

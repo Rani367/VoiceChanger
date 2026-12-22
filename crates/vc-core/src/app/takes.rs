@@ -8,12 +8,13 @@ use crate::{
     handle::Config,
     deck::{Deck, SIDES, Track},
     graph::Meters,
-    jobs::{Job, JobError},
-    level::{RATE, overview, to_loudness},
+    jobs::{Job, JobError, Kind},
+    level::{RATE, overview, peak, to_loudness},
+    library::is_draft,
     notice::Problem,
     phrases, pitch,
     render::render,
-    state::{Progress, ReadFor, Reading, Side, Sound, Take, TakeId, Tuning, Version},
+    state::{Player, Progress, ReadFor, Reading, Side, Sound, Take, TakeId, Tuning, Version, sane_trim},
     store,
 };
 use std::{
@@ -23,7 +24,6 @@ use std::{
         mpsc::{Receiver, Sender, channel},
     },
 };
-use vc_audio::Direction;
 use vc_dsp::{level::FILE_LUFS, resample::convert};
 use vc_voice::VoiceId;
 
@@ -45,10 +45,11 @@ struct ReadRun {
 }
 
 struct Recording {
+    number: u64,
     /// Pieces of the three tracks for the thread that writes. Closing it ends the take.
     out: Sender<[Vec<f32>; 3]>,
     from: u64,
-    start: u64,
+    written: u64,
 }
 
 struct Render {
@@ -63,9 +64,13 @@ pub(super) struct Takes {
     pub first: Option<TakeId>,
     reading: Option<ReadRun>,
     recording: Option<Recording>,
+    /// Recordings so far.
+    recorded: u64,
     renders: Vec<Render>,
     /// Takes whose notes on disk are older than the list. One job writes them, so the newest wins.
     unsaved: Vec<TakeId>,
+    /// Those that could not be written. They are tried again with the next change and when quitting.
+    failed: Vec<TakeId>,
     saving: bool,
     meters: Arc<Meters>,
     deck: Option<(TakeId, Deck)>,
@@ -80,7 +85,7 @@ pub(super) struct Takes {
 impl Takes {
     pub fn new(cfg: &Config, first: Option<TakeId>, meters: Arc<Meters>) -> Self {
         Self {
-            folder: cfg.data.join("takes"), trash: cfg.data.join("trash"), first, reading: None, recording: None, renders: Vec::new(), unsaved: Vec::new(), saving: false, meters,
+            folder: cfg.data.join("takes"), trash: cfg.data.join("trash"), first, reading: None, recording: None, recorded: 0, renders: Vec::new(), unsaved: Vec::new(), failed: Vec::new(), saving: false, meters,
             deck: None, loading: Vec::new(), previews: Vec::new(), wanted: None,
         }
     }
@@ -105,7 +110,7 @@ pub(super) fn file_name(p: &Path) -> String {
 
 fn save(folder: &Path, t: &Take) -> Result<(), JobError> {
     // Versions that are not finished would point to files that do not exist.
-    let versions = t.versions.iter().filter(|v| v.progress == Progress::Done).cloned().collect();
+    let versions = t.versions.iter().filter(|v| v.progress == Progress::Done && !is_draft(&v.sound.voice)).cloned().collect();
     Ok(store::save_json(&folder.join(NOTES), &Take { versions, ..t.clone() })?)
 }
 
@@ -113,6 +118,7 @@ fn load(folder: &Path) -> Result<Take, JobError> {
     let mut t: Take = store::load_json(&folder.join(NOTES))?;
     t.id = TakeId(file_name(folder));
     t.versions.retain(|v| folder.join(&v.file).exists());
+    t.trim = sane_trim(t.trim);
     if !folder.join(ORIGINAL).exists() {
         return Err(codec::FileError::Missing.into());
     }
@@ -121,16 +127,55 @@ fn load(folder: &Path) -> Result<Take, JobError> {
 
 /// A recording that a crash interrupted: the audio is there, the notes are not.
 fn recover(folder: &Path) -> Result<Take, JobError> {
-    let original = codec::read(&folder.join(ORIGINAL), |_| true)?;
+    let mut m = Measured::default();
+    m.feed(&codec::read(&folder.join(ORIGINAL), |_| true)?.samples);
     let created = store::unix(std::fs::metadata(folder.join(ORIGINAL))?.modified()?);
-    complete(folder, &original.samples, "Recovered take".into(), created, Vec::new(), folder.join(SOUNDS).exists())
+    complete(folder, m, "Recovered take".into(), created, Vec::new(), folder.join(SOUNDS).exists())
 }
 
-/// Finishes a folder that contains the original: measures it and writes the notes.
-fn complete(folder: &Path, original: &[f32], name: String, created: u64, versions: Vec<Version>, sounds: bool) -> Result<Take, JobError> {
+/// What the notes say about the original. Measured on the way, because a long recording would take too
+/// long at its end, when the app may be quitting.
+#[derive(Default)]
+struct Measured {
+    len: usize,
+    pitch: pitch::Listener,
+    /// Peaks of 10 ms, and what is left for the next one.
+    peaks: Vec<f32>,
+    rest: Vec<f32>,
+}
+
+impl Measured {
+    const FRAME: usize = RATE as usize / 100;
+
+    fn feed(&mut self, x: &[f32]) {
+        self.len += x.len();
+        self.pitch.feed(x);
+        self.rest.extend_from_slice(x);
+        let whole = self.rest.len() / Self::FRAME * Self::FRAME;
+        self.peaks.extend(self.rest[..whole].chunks(Self::FRAME).map(peak));
+        self.rest.drain(..whole);
+    }
+}
+
+/// A part of a recording, 0..1, with short fades where it was cut.
+fn cut(x: &[f32], [a, b]: [f32; 2]) -> Vec<f32> {
+    let at = |f: f32| ((f as f64 * x.len() as f64) as usize).min(x.len());
+    let mut y = x[at(a)..at(b).max(at(a))].to_vec();
+    let (n, fade) = (y.len(), y.len().min(RATE as usize / 100) / 2);
+    for i in 0..fade {
+        let k = i as f32 / fade as f32;
+        y[i] *= k;
+        y[n - 1 - i] *= k;
+    }
+    y
+}
+
+/// Finishes a folder that contains the original: writes the notes.
+fn complete(folder: &Path, mut m: Measured, name: String, created: u64, versions: Vec<Version>, sounds: bool) -> Result<Take, JobError> {
+    m.peaks.push(peak(&m.rest));
     let t = Take {
-        id: TakeId(file_name(folder)), name, created, seconds: original.len() as f32 / RATE as f32,
-        pitch: pitch::of(original), overview: overview(original, PEAKS).into(), sounds, report: None, versions,
+        id: TakeId(file_name(folder)), name, created, seconds: m.len as f32 / RATE as f32,
+        pitch: m.pitch.range(), overview: overview(&m.peaks, PEAKS).into(), sounds, report: None, versions, trim: None,
     };
     save(folder, &t)?;
     Ok(t)
@@ -138,6 +183,16 @@ fn complete(folder: &Path, original: &[f32], name: String, created: u64, version
 
 fn version(sound: Sound, file: String, live: bool, progress: Progress) -> Version {
     Version { sound, file, live, progress }
+}
+
+/// Makes a folder for a new take and lets `fill` work in it. A failure without any audio leaves nothing.
+fn new_take(parent: &Path, created: u64, fill: impl FnOnce(&Path) -> Result<Take, JobError>) -> Result<Take, JobError> {
+    let folder = store::new_folder(parent, &store::stamp(created))?;
+    fill(&folder).inspect_err(|_| {
+        if !folder.join(ORIGINAL).exists() {
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+    })
 }
 
 /// Everything the notes need from tracks that are in memory.
@@ -152,26 +207,40 @@ fn store_tracks(folder: &Path, [original, voice, sounds]: [&[f32]; 3], name: Str
     if heard(sounds) {
         codec::write(&folder.join(SOUNDS), sounds, codec::Format::Wav, false)?;
     }
-    complete(folder, original, name, created, versions, heard(sounds))
+    let mut m = Measured::default();
+    m.feed(original);
+    complete(folder, m, name, created, versions, heard(sounds))
 }
 
 /// Writes a running recording to disk as it comes, so its length has no limit and a crash loses
 /// at most a second.
 fn write_recording(folder: &Path, pieces: Receiver<[Vec<f32>; 3]>, name: String, created: u64, sound: Option<Sound>) -> Result<Take, JobError> {
     let mut files = [(ORIGINAL, false), (LIVE, true), (SOUNDS, false)].map(|(f, synthetic)| WavWriter::create(&folder.join(f), synthetic));
-    let (mut heard, mut since) = ([false; 3], 0);
-    while let Ok(piece) = pieces.recv() {
-        since += piece[0].len();
-        let flush = since >= RATE as usize;
-        for ((w, x), h) in files.iter_mut().zip(&piece).zip(&mut heard) {
-            let w = w.as_mut().map_err(|e| e.clone())?;
-            w.write(x)?;
-            *h |= x.iter().any(|v| *v != 0.0);
-            if flush {
-                w.flush()?;
+    let (mut heard, mut since, mut safe, mut measured) = ([false; 3], 0, false, Measured::default());
+    let mut write = || {
+        while let Ok(piece) = pieces.recv() {
+            since += piece[0].len();
+            measured.feed(&piece[0]);
+            let flush = since >= RATE as usize;
+            for ((w, x), h) in files.iter_mut().zip(&piece).zip(&mut heard) {
+                let w = w.as_mut().map_err(|e| e.clone())?;
+                w.write(x)?;
+                *h |= x.iter().any(|v| *v != 0.0);
+                if flush {
+                    w.flush()?;
+                    safe = true;
+                }
             }
+            since = if flush { 0 } else { since };
         }
-        since = if flush { 0 } else { since };
+        // Without a microphone nothing arrives.
+        if since == 0 && !safe { Err(codec::FileError::Empty) } else { Ok(()) }
+    };
+    if let Err(e) = write() {
+        if !safe {
+            let _ = std::fs::remove_file(folder.join(ORIGINAL));
+        }
+        return Err(e.into());
     }
     for f in files {
         f?.finish()?;
@@ -184,8 +253,7 @@ fn write_recording(folder: &Path, pieces: Receiver<[Vec<f32>; 3]>, name: String,
     if !heard[2] {
         std::fs::remove_file(folder.join(SOUNDS))?;
     }
-    let original = codec::read(&folder.join(ORIGINAL), |_| true)?;
-    complete(folder, &original.samples, name, created, versions, heard[2])
+    complete(folder, measured, name, created, versions, heard[2])
 }
 
 impl App {
@@ -251,12 +319,10 @@ impl App {
             self.show_shift();
         }
         let (folder, created, name) = (self.takes.folder.clone(), self.created(), self.next_name());
-        self.spawn(
+        self.start(
             "store take",
-            move |_| {
-                let folder = store::new_folder(&folder, &store::stamp(created))?;
-                store_tracks(&folder, [&audio, &[], &[]], name, created, None)
-            },
+            Kind::Kept,
+            move |_| new_take(&folder, created, |f| store_tracks(f, [&audio, &[], &[]], name, created, None)),
             move |app, r| {
                 if let Some(id) = app.took(r.map(|t| Take { report: Some(report), ..t })) {
                     app.takes.first = Some(id.clone());
@@ -293,19 +359,20 @@ impl App {
         self.notices.clear(|p| matches!(p, Problem::RecordingFailed(_)));
         let from = self.live.link.tapes.original.end();
         let (out, pieces) = channel();
-        self.takes.recording = Some(Recording { out, from, start: from });
+        self.takes.recorded += 1;
+        let number = self.takes.recorded;
+        self.takes.recording = Some(Recording { number, out, from, written: 0 });
         self.state.recording = Some(0);
         let (folder, created, name, sound) = (self.takes.folder.clone(), self.created(), self.next_name(), self.state.sound.clone());
-        self.spawn(
+        self.start(
             "record",
-            move |_| {
-                let folder = store::new_folder(&folder, &store::stamp(created))?;
-                write_recording(&folder, pieces, name, created, sound)
-            },
-            |app, r| {
-                // Ended early: the disk is full, for example.
-                app.takes.recording = None;
-                app.state.recording = None;
+            Kind::Kept,
+            move |_| new_take(&folder, created, |f| write_recording(f, pieces, name, created, sound)),
+            move |app, r| {
+                // Still this one: it ended early, because the disk is full, for example.
+                if app.takes.recording.as_ref().is_some_and(|r| r.number == number) {
+                    app.record(false);
+                }
                 app.took(r);
             },
         );
@@ -317,7 +384,6 @@ impl App {
         let end = t.sounds.end();
         // A rebuilt graph starts new tapes.
         r.from = r.from.min(end);
-        r.start = r.start.min(r.from);
         if end == r.from {
             return;
         }
@@ -326,10 +392,11 @@ impl App {
             tape.read(r.from, &mut x);
             x
         });
+        r.written += end - r.from;
         r.from = end;
         // Fails only when the writer has given up; its message is on the way.
         let _ = r.out.send(piece);
-        self.state.recording = Some(((end - r.start) / RATE as u64) as u32);
+        self.state.recording = Some((r.written / RATE as u64) as u32);
     }
 
     pub(super) fn save_last_30(&mut self) {
@@ -347,12 +414,10 @@ impl App {
             return self.raise(Problem::CannotDo("Nothing has been said yet".into()));
         }
         let (folder, created, name, sound) = (self.takes.folder.clone(), self.created(), self.next_name(), self.state.sound.clone());
-        self.spawn(
+        self.start(
             "save last 30 s",
-            move |_| {
-                let folder = store::new_folder(&folder, &store::stamp(created))?;
-                store_tracks(&folder, [&tracks[0][from..], &tracks[1][from..], &tracks[2][from..]], name, created, sound)
-            },
+            Kind::Kept,
+            move |_| new_take(&folder, created, |f| store_tracks(f, [&tracks[0][from..], &tracks[1][from..], &tracks[2][from..]], name, created, sound)),
             |app, r| {
                 if let Some(id) = app.took(r) {
                     let path = app.takes.path(&id);
@@ -365,18 +430,22 @@ impl App {
     pub(super) fn add_take(&mut self, source: PathBuf) {
         let (folder, created) = (self.takes.folder.clone(), self.created());
         let shown = file_name(&source);
-        self.spawn(
+        self.state.opening += 1;
+        self.start(
             "import",
+            Kind::Kept,
             move |job| {
                 let a = codec::read(&source, |p| job.go_on(p))?;
                 let x = convert(&a.samples, a.rate, RATE);
-                let folder = store::new_folder(&folder, &store::stamp(created))?;
                 let name = source.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                store_tracks(&folder, [&x, &[], &[]], name, created, None)
+                new_take(&folder, created, |f| store_tracks(f, [&x, &[], &[]], name, created, None))
             },
-            move |app, r| match r {
-                Err(e) if e != JobError::Cancelled => app.raise(Problem::Unusable { name: shown, why: e.to_string() }),
-                r => _ = app.took(r),
+            move |app, r| {
+                app.state.opening -= 1;
+                match r {
+                    Err(e) if e != JobError::Cancelled => app.raise(Problem::Unusable { name: shown, why: e.to_string() }),
+                    r => _ = app.took(r),
+                }
             },
         );
     }
@@ -406,12 +475,11 @@ impl App {
         let trash = self.takes.trash.clone();
         // Listed now: a folder that appears later belongs to a new recording.
         let folders: Vec<PathBuf> = std::fs::read_dir(&self.takes.folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        // What was deleted last time could have been restored until now.
+        self.store("empty the bin", move |_| Ok(std::fs::remove_dir_all(&trash)?), |_, _| ());
         self.spawn(
             "load takes",
             move |_| {
-                // What was deleted last time could have been restored until now.
-                // Failing at that is no reason to hide the others.
-                let _ = std::fs::remove_dir_all(&trash);
                 let (mut good, mut bad) = (Vec::new(), None);
                 for folder in folders {
                     let take = if folder.join(NOTES).exists() { load(&folder) } else { recover(&folder) };
@@ -451,30 +519,33 @@ impl App {
         }
     }
 
-    /// The takes to write, with their folders.
-    fn unsaved_takes(&mut self) -> Vec<(PathBuf, Arc<Take>)> {
-        let ids = std::mem::take(&mut self.takes.unsaved);
-        ids.iter().filter_map(|id| Some((self.takes.path(id), self.take(id)?.clone()))).collect()
-    }
-
-    fn save_takes(&mut self) {
-        if self.takes.saving || self.takes.unsaved.is_empty() {
+    /// Writes the notes that have changed; the last time also those that failed before.
+    pub(super) fn save_takes(&mut self, last: bool) {
+        if self.takes.unsaved.is_empty() && !(last && !self.takes.failed.is_empty()) || self.takes.saving && !last {
             return;
         }
-        let list = self.unsaved_takes();
+        let mut ids = std::mem::take(&mut self.takes.unsaved);
+        ids.append(&mut self.takes.failed);
+        ids.sort();
+        ids.dedup();
+        let list: Vec<_> = ids.iter().filter_map(|id| Some((self.takes.path(id), self.take(id)?.clone()))).collect();
         self.takes.saving = true;
-        self.spawn("save takes", move |_| list.iter().try_for_each(|(folder, t)| save(folder, t)), |app, r| {
+        // One that fails is no reason to give up the others.
+        let work = move |_: &Job| {
+            let results: Vec<_> = list.iter().map(|(folder, t)| save(folder, t)).collect();
+            results.into_iter().collect::<Result<(), _>>()
+        };
+        self.store("save takes", work, |app, r| {
             app.takes.saving = false;
+            if r.is_err() {
+                app.takes.failed.extend(ids);
+            }
             app.saved_or(r.err());
         });
     }
 
-    /// While quitting there is no later.
-    pub(super) fn save_takes_now(&mut self) {
-        self.unsaved_takes().iter().for_each(|(folder, t)| _ = save(folder, t));
-    }
-
     pub(super) fn delete_take(&mut self, id: TakeId) {
+        let Some(take) = self.take(&id).cloned() else { return };
         if self.takes.deck.as_ref().is_some_and(|(t, _)| *t == id) {
             self.takes.deck = None;
             self.state.player = Default::default();
@@ -482,22 +553,27 @@ impl App {
         self.takes.renders.iter().filter(|r| r.take == id).for_each(|r| r.job.cancel());
         self.state.takes.edit(|l| l.retain(|t| t.id != id));
         let (from, to) = (self.takes.path(&id), self.takes.trash.join(&id.0));
-        self.spawn(
+        self.store(
             "delete take",
             move |_| {
                 std::fs::create_dir_all(to.parent().unwrap_or(&to))?;
+                // An older one with the same name can no longer be restored.
+                let _ = std::fs::remove_dir_all(&to);
                 Ok(std::fs::rename(from, to)?)
             },
             move |app, r| match r {
                 Ok(()) => app.raise(Problem::TakeDeleted(id)),
-                Err(e) => app.saved_or(Some(e)),
+                Err(e) => {
+                    app.saved_or(Some(e));
+                    app.took(Ok((*take).clone()));
+                }
             },
         );
     }
 
     pub(super) fn restore_take(&mut self, id: TakeId) {
         let (from, to) = (self.takes.trash.join(&id.0), self.takes.path(&id));
-        self.spawn(
+        self.store(
             "restore take",
             move |_| {
                 std::fs::rename(from, &to)?;
@@ -520,7 +596,9 @@ impl App {
             self.raise(Problem::CannotDo("This take has too many versions".into()));
             return None;
         }
-        let file = (1..).map(|n| format!("voice-{n}.wav")).find(|f| t.versions.iter().all(|v| v.file != *f))?;
+        // A conversion that was given up may still be writing its file.
+        let free = |f: &String| t.versions.iter().all(|v| v.file != *f) && !self.takes.renders.iter().any(|r| r.take == *id && r.file == *f);
+        let file = (1..).map(|n| format!("voice-{n}.wav")).find(free)?;
         self.state.takes.edit(|l| {
             let t = Arc::make_mut(l.iter_mut().find(|t| t.id == *id)?);
             t.versions.push(version(sound, file, false, Progress::Waiting));
@@ -540,10 +618,37 @@ impl App {
     }
 
     pub(super) fn cancel_version(&mut self, id: &TakeId, i: usize) {
-        let Some(file) = self.take(id).and_then(|t| t.versions.get(i)).map(|v| v.file.clone()) else { return };
-        match self.takes.renders.iter().find(|r| r.take == *id && r.file == file) {
+        let Some(v) = self.take(id).and_then(|t| t.versions.get(i)).cloned() else { return };
+        match self.takes.renders.iter().find(|r| r.take == *id && r.file == v.file) {
             Some(r) => r.job.cancel(),
-            None => self.edit_version(id, &file, Progress::Failed(JobError::Cancelled.to_string())),
+            // It may have finished in this moment.
+            None if v.progress == Progress::Waiting => self.edit_version(id, &v.file, Progress::Failed(JobError::Cancelled.to_string())),
+            None => {}
+        }
+    }
+
+    pub(super) fn delete_version(&mut self, id: &TakeId, i: usize) {
+        let Some(file) = self.take(id).and_then(|t| t.versions.get(i)).map(|v| v.file.clone()) else { return };
+        self.takes.renders.iter().filter(|r| r.take == *id && r.file == file).for_each(|r| r.job.cancel());
+        self.takes.previews.retain(|f| *f != file);
+        if self.takes.deck.as_ref().is_some_and(|(t, _)| t == id) {
+            // Its sides are numbered like the versions.
+            self.takes.deck = None;
+            self.state.player = Player { looping: self.state.player.looping, ..Default::default() };
+        }
+        self.edit_take(id, |t| _ = t.versions.remove(i));
+        let path = self.takes.path(id).join(file);
+        self.store("delete version", move |_| Ok(std::fs::remove_file(path)?), |_, _| ());
+    }
+
+    pub(super) fn trim_take(&mut self, id: &TakeId, part: Option<[f32; 2]>) {
+        let part = sane_trim(part);
+        if self.take(id).is_none_or(|t| t.trim == part) {
+            return;
+        }
+        self.edit_take(id, |t| t.trim = part);
+        if let Some((_, d)) = self.takes.deck.as_ref().filter(|(t, _)| t == id) {
+            d.set_range(part.unwrap_or([0.0, 1.0]));
         }
     }
 
@@ -593,19 +698,20 @@ impl App {
             }
         };
         let (folder, out, format) = (self.takes.path(id), self.export_folder(), self.state.export.format);
-        self.spawn(
+        self.start(
             "export",
+            Kind::Kept,
             move |job| {
                 let mut x = codec::read(&folder.join(file), |p| job.go_on(0.5 * p))?.samples;
                 if t.sounds {
                     let sounds = codec::read(&folder.join(SOUNDS), |_| true)?.samples;
                     x.iter_mut().zip(sounds).for_each(|(x, s)| *x += s);
                 }
+                if let Some(part) = t.trim {
+                    x = cut(&x, part);
+                }
                 to_loudness(&mut x, FILE_LUFS);
-                std::fs::create_dir_all(&out)?;
-                let path = store::free_name(&out, &name, format.extension());
-                codec::write(&path, &x, format, side != Side::Original)?;
-                Ok(path)
+                Ok(codec::export(&out, &name, &x, format, side != Side::Original)?)
             },
             |app, r| app.exported(r),
         );
@@ -666,6 +772,38 @@ impl App {
         }
     }
 
+    /// Nobody waits for these any more.
+    pub(super) fn cancel_drafts(&mut self) {
+        let Some(t) = self.takes.first.as_ref().and_then(|id| self.take(id)) else { return };
+        let draft = |file: &str| t.versions.iter().any(|v| v.file == file && is_draft(&v.sound.voice));
+        self.takes.renders.iter().filter(|r| r.take == t.id && draft(&r.file)).for_each(|r| r.job.cancel());
+    }
+
+    /// Removes the first take's versions in blends that were only tried. The others move up, so the player
+    /// starts over.
+    pub(super) fn forget_drafts(&mut self) {
+        self.cancel_drafts();
+        let Some(id) = self.takes.first.clone() else { return };
+        let gone: Vec<PathBuf> = self.take(&id).into_iter().flat_map(|t| &t.versions).filter(|v| is_draft(&v.sound.voice)).map(|v| self.takes.path(&id).join(&v.file)).collect();
+        if gone.is_empty() {
+            return;
+        }
+        if self.takes.deck.as_ref().is_some_and(|(t, _)| *t == id) {
+            (self.takes.deck, self.takes.wanted) = (None, None);
+            self.takes.loading.clear();
+            self.state.player = Default::default();
+        }
+        self.edit_take(&id, |t| t.versions.retain(|v| !is_draft(&v.sound.voice)));
+        self.store(
+            "delete drafts",
+            move |_| {
+                gone.iter().for_each(|f| _ = std::fs::remove_file(f));
+                Ok(())
+            },
+            |_, _| (),
+        );
+    }
+
     pub(super) fn play(&mut self, id: TakeId, side: Side) {
         let Some(t) = self.take(&id) else { return };
         if let Side::Version(i) = side
@@ -676,6 +814,7 @@ impl App {
         if self.takes.deck.as_ref().is_none_or(|(t, _)| *t != id) {
             let d = Deck::new(Some(self.takes.meters.clone()));
             d.set_looping(self.state.player.looping);
+            d.set_range(t.trim.unwrap_or([0.0, 1.0]));
             self.takes.deck = Some((id.clone(), d));
             self.takes.loading.clear();
         }
@@ -716,35 +855,35 @@ impl App {
             for (slot, file) in [(slot, file), (0, Some(ORIGINAL.to_owned()))] {
                 self.load_side(&id, slot, file);
             }
-            let output = self.devices.behind(&self.state.devices.headphones, Direction::Output).map(|d| d.uid.clone());
+            let output = self.devices.listening(&self.state.devices.headphones).map(|d| d.uid.clone());
             if let Some((_, d)) = &mut self.takes.deck
                 && d.has(slot)
             {
-                let played = match &output {
-                    Some(uid) => d.play(&*self.cfg.backend, uid, slot).map_err(|e| format!("The system reported: {e}.")),
-                    None => Err("There are no speakers or headphones.".into()),
-                };
+                let played = output.and_then(|uid| d.play(&*self.cfg.backend, &uid, slot).map_err(|e| format!("Sound cannot be played: {e}")));
                 self.takes.wanted = None;
                 self.state.player.side = side;
                 self.state.player.take = Some(id);
                 if let Err(why) = played {
-                    self.raise(Problem::OutputFailed(why));
+                    self.raise(Problem::CannotDo(why));
                 }
             }
         }
         if let Some((_, d)) = &mut self.takes.deck {
-            self.state.player.playing = d.playing() && d.device().is_some();
-            // The device it plays to has gone, or the default has moved: go on there.
-            let output = self.devices.behind(&self.state.devices.headphones, Direction::Output).map(|d| d.uid.clone());
-            if d.device().is_some() && d.device() != output.as_deref() {
-                d.rest(true);
-                if self.state.player.playing && let Some((id, side)) = self.state.player.take.clone().map(|t| (t, self.state.player.side)) {
-                    self.takes.wanted = Some((id, side));
-                }
-            } else if !d.playing() {
-                d.rest(false);
+            let output = self.devices.listening(&self.state.devices.headphones).ok().map(|d| d.uid.clone());
+            let went_on = d.look_after(&*self.cfg.backend, output.as_deref());
+            self.state.player.playing = d.playing();
+            if let Err(e) = went_on {
+                self.raise(Problem::CannotDo(format!("Sound cannot be played: {e}")));
             }
         }
+    }
+
+    /// All streams to this output are gone, or all there are.
+    pub(super) fn players_lost(&mut self, uid: Option<&str>) {
+        if let Some((_, d)) = self.takes.deck.as_mut().filter(|(_, d)| uid.is_none() || d.device() == uid) {
+            d.rest(true);
+        }
+        self.board.device_lost(uid);
     }
 
     fn load_side(&mut self, id: &TakeId, slot: usize, file: Option<String>) {
@@ -772,6 +911,6 @@ impl App {
         self.step_recording();
         self.step_renders();
         self.step_player();
-        self.save_takes();
+        self.save_takes(false);
     }
 }

@@ -48,8 +48,10 @@ struct Shared {
     looping: AtomicBool,
     /// Next sample at [`RATE`], as `f64` bits.
     position: AtomicU64,
-    /// Where to go next, or not a number.
+    /// Where to go next, 0..1, or not a number. It waits until there is something to play.
     seek: AtomicU64,
+    /// The part that is played, 0..1, as `f64` bits.
+    range: [AtomicU64; 2],
     /// Nothing is audible any more after the end or a pause.
     resting: AtomicBool,
     volume: AtomicU32,
@@ -66,7 +68,7 @@ impl Deck {
     pub fn new(meters: Option<Arc<Meters>>) -> Self {
         let shared = Shared {
             tracks: [const { OnceLock::new() }; SIDES], side: AtomicUsize::new(0), playing: AtomicBool::new(false), looping: AtomicBool::new(false),
-            position: AtomicU64::new(0), seek: AtomicU64::new(f64::NAN.to_bits()), resting: AtomicBool::new(true), volume: AtomicU32::new(1f32.to_bits()),
+            position: AtomicU64::new(0), seek: AtomicU64::new(f64::NAN.to_bits()), range: [0f64, 1.0].map(|x| AtomicU64::new(x.to_bits())), resting: AtomicBool::new(true), volume: AtomicU32::new(1f32.to_bits()),
         };
         Self { shared: Arc::new(shared), meters, stream: None }
     }
@@ -81,7 +83,7 @@ impl Deck {
         }
     }
 
-    /// Plays `side` through the device `uid`, from where the last side was.
+    /// Plays `side` through the device `uid`, from where the last side was. After an error it is paused.
     pub fn play(&mut self, backend: &dyn Backend, uid: &str, side: usize) -> Result<(), AudioError> {
         self.shared.side.store(side, Relaxed);
         self.shared.resting.store(false, Relaxed);
@@ -90,25 +92,46 @@ impl Deck {
             self.stream = None;
             let (shared, meters) = (self.shared.clone(), self.meters.clone());
             let cfg = StreamConfig { uid: uid.into(), buffer_frames: 256, channel: 0 };
-            self.stream = Some(backend.open_output(&cfg, Box::new(move |info| Box::new(Source::new(shared, meters, info))))?);
+            let opened = backend.open_output(&cfg, Box::new(move |info| Box::new(Source::new(shared, meters, info))));
+            self.stream = Some(opened.inspect_err(|_| self.pause())?);
         }
         Ok(())
+    }
+
+    /// Call it regularly. Goes on through `uid` when that is another device than before, or when the
+    /// stream was lost, and gives the device back once everything has faded out.
+    pub fn look_after(&mut self, backend: &dyn Backend, uid: Option<&str>) -> Result<(), AudioError> {
+        if !self.playing() {
+            self.rest(false);
+            return Ok(());
+        }
+        if self.device() == uid && uid.is_some() {
+            return Ok(());
+        }
+        self.stream = None;
+        match uid {
+            Some(uid) => self.play(backend, uid, self.shared.side.load(Relaxed)),
+            None => {
+                self.pause();
+                Ok(())
+            }
+        }
     }
 
     pub fn pause(&self) {
         self.shared.playing.store(false, Relaxed);
     }
     pub fn seek(&self, to: f32) {
-        let len = self.shared.tracks.iter().find_map(|t| t.get()).map_or(0, |t| t.audio.len());
-        let at = to.clamp(0.0, 1.0) as f64 * len as f64;
-        if self.stream.is_none() {
-            self.shared.position.store(at.to_bits(), Relaxed);
-        } else {
-            self.shared.seek.store(at.to_bits(), Relaxed);
-        }
+        let [from, end] = self.shared.range.each_ref().map(|r| f64::from_bits(r.load(Relaxed)) as f32);
+        let to = if to.is_nan() { 0.0 } else { to }.clamp(from, end.max(from));
+        self.shared.seek.store((to.clamp(0.0, 1.0) as f64).to_bits(), Relaxed);
         if let Some(m) = &self.meters {
             m.position.store(to.clamp(0.0, 1.0).to_bits(), Relaxed);
         }
+    }
+    /// Plays only this part, 0..1.
+    pub fn set_range(&self, range: [f32; 2]) {
+        self.shared.range.iter().zip(range).for_each(|(r, x)| r.store((x as f64).to_bits(), Relaxed));
     }
     pub fn set_looping(&self, on: bool) {
         self.shared.looping.store(on, Relaxed);
@@ -174,17 +197,24 @@ impl Source {
         let s = self.shared.clone();
         let mut pos = f64::from_bits(s.position.load(Relaxed));
         let seek = f64::from_bits(s.seek.load(Relaxed));
-        if self.fade == 0.0 && !seek.is_nan() {
-            pos = seek;
+        let len = s.tracks[self.side].get().map_or(0, |t| t.audio.len()) as f64;
+        let sought = self.fade == 0.0 && !seek.is_nan();
+        if sought {
+            pos = seek * len;
             s.seek.store(f64::NAN.to_bits(), Relaxed);
         }
-        let len = s.tracks[self.side].get().map_or(0, |t| t.audio.len()) as f64;
-        if pos >= len {
-            if s.looping.load(Relaxed) && len > 0.0 {
-                pos = 0.0;
-            } else if s.playing.swap(false, Relaxed) {
-                pos = 0.0;
-                self.fade = 0.0;
+        let [from, to] = s.range.each_ref().map(|r| f64::from_bits(r.load(Relaxed)) * len);
+        if s.playing.load(Relaxed) && !(from..to).contains(&pos) {
+            let ended = pos >= to && (self.fade > 0.0 || sought || len == 0.0);
+            if ended && !(s.looping.load(Relaxed) && len > 0.0) {
+                s.playing.store(false, Relaxed);
+            }
+            if self.fade > 0.0 && (pos < from || to < len) {
+                // In the middle of a sound: it fades out before it goes to the start.
+                s.seek.store(s.range[0].load(Relaxed), Relaxed);
+            } else {
+                pos = from;
+                self.fade = if s.playing.load(Relaxed) { self.fade } else { 0.0 };
             }
         }
         let on = s.playing.load(Relaxed) && f64::from_bits(s.seek.load(Relaxed)).is_nan();
@@ -267,6 +297,34 @@ mod tests {
             let rest = x[from..].windows(3).map(|w| (w[0] - c * w[1] + w[2]).abs()).fold(0.0, f32::max);
             assert!(rest < 1e-4, "{rate}: {rest}");
         }
+    }
+
+    /// Only the chosen part is heard, and cutting into the middle of a tone makes no click.
+    #[test]
+    fn plays_a_part() {
+        let (sim, heard) = rig(48_000.0);
+        let meters = Arc::new(Meters::default());
+        let mut d = Deck::new(Some(meters.clone()));
+        d.load(0, Track::new(tone(300.0, 0.4)));
+        d.set_range([0.4, 0.6]);
+        d.play(&sim, "phones", 0).unwrap();
+        sim.sleep(Duration::from_millis(500));
+        assert!((0.48..0.52).contains(&meters.position()), "{}", meters.position());
+        sim.sleep(Duration::from_millis(700));
+        assert!(!d.playing(), "ends with the part");
+        assert!((meters.position() - 0.4).abs() < 1e-3, "ready to play it again");
+        let loud = |x: &[f32]| x.iter().filter(|v| v.abs() > 0.01).count() as f32 / 48_000.0;
+        let once = loud(&heard.lock().unwrap());
+        assert!((0.9..1.1).contains(&once), "{once} s");
+        d.seek(0.9);
+        d.seek(0.1);
+        assert!((meters.position() - 0.4).abs() < 1e-3, "nobody gets out of it");
+        d.set_looping(true);
+        d.play(&sim, "phones", 0).unwrap();
+        sim.sleep(Duration::from_millis(3300));
+        assert!(d.playing() && (0.4..=0.61).contains(&meters.position()));
+        let steepest = heard.lock().unwrap().windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(steepest < 0.02, "{steepest}");
     }
 
     #[test]

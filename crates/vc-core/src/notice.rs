@@ -132,6 +132,17 @@ impl Problem {
         }
     }
 
+    /// A condition that is looked at all the time, not an event. Closed once, it stays closed until it
+    /// was solved in between. An event is told every time it happens.
+    fn lasts(&self) -> bool {
+        use Problem::*;
+        matches!(
+            self,
+            MicDead(_) | NoMicrophone | MicLost { .. } | NoVoice | TooSlow { .. } | NoVirtualMic | InstallFailed(_) | NotLoaded | NeedsRestart | OtherCable { .. }
+                | Outdated | NobodyListens { .. } | HearNeedsHeadphones { .. }
+        )
+    }
+
     /// Seconds until news disappears by itself. `None`: stays until it is solved or dismissed.
     pub fn expires(&self) -> Option<f64> {
         use Problem::*;
@@ -211,7 +222,7 @@ impl Problem {
             Overloaded => "The delay is a little longer now, so nothing crackles.".into(),
             TooSlow { .. } => "Close heavy programs or use a lighter quality.".into(),
             EngineCrashed => "Others hear silence. Your real voice was not sent.".into(),
-            FarPitch { semitones } => format!("Moving your pitch by {:.0} semitones may sound less natural.", semitones.abs()),
+            FarPitch { .. } => "Such a big change may sound less natural.".into(),
             NoVirtualMic => "Install the virtual microphone to use your voice in calls and games.".into(),
             InstallFailed(why) => why.clone(),
             NotLoaded => "Restarting the system's audio brings it back. Sound pauses for a second.".into(),
@@ -246,7 +257,7 @@ impl Problem {
             MicNotAsked => app("Allow", AskForMicrophone),
             MicDenied | MicDead(_) => app("Open settings", OpenMicrophoneSettings),
             NoMicrophone => app("Open sound settings", OpenSoundSettings),
-            MicBusy(_) => run("Try again", Command::Power(true)),
+            MicBusy(_) => run("Try again", Command::TryAgain),
             MicIsOurs => run("Use the default", Command::Microphone(Choice::System)),
             BluetoothMic { better, .. } => run("Switch microphone", Command::Microphone(better.clone().unwrap_or_default())),
             MicLost { .. } => run("Keep this one", Command::Microphone(Choice::System)),
@@ -257,7 +268,7 @@ impl Problem {
             ModelDamaged(_) => app("Install again", Reinstall),
             Overloaded => run("Less delay", Command::LessDelay),
             TooSlow { lighter } => run("Use a lighter quality", Command::SetQuality(Some(lighter.unwrap_or(Quality::Fastest)))),
-            EngineCrashed => run("Start again", Command::Power(true)),
+            EngineCrashed => run("Start again", Command::TryAgain),
             FarPitch { .. } => app("Closer voices", ShowVoices),
             NoVirtualMic | InstallFailed(_) => app("Install", InstallVirtualMic),
             NotLoaded => app("Restart audio", RestartAudio),
@@ -266,7 +277,7 @@ impl Problem {
             Outdated => app("Update", InstallVirtualMic),
             NobodyListens { .. } => app("Show me how", ShowAppGuide),
             CableIsDefaultOutput(_) => app("Open sound settings", OpenSoundSettings),
-            OutputFailed(_) => run("Try again", Command::Power(true)),
+            OutputFailed(_) => run("Try again", Command::TryAgain),
             HeadphonesLost(_) => run("Use the default", Command::Headphones(Choice::System)),
             HearNeedsHeadphones { uid, .. } => run("These are headphones", Command::Private { uid: uid.clone(), private: true }),
             HearTooLate { .. } => run("Record", Command::Record(true)),
@@ -288,7 +299,7 @@ impl Problem {
 #[derive(Default)]
 pub(crate) struct Notices {
     entries: Vec<(Notice, f64)>,
-    /// The user has read these. They come back only after they were solved in between.
+    /// The user has read these, see [`Problem::lasts`].
     dismissed: Vec<Problem>,
     next: u64,
     pub changed: bool,
@@ -302,7 +313,7 @@ impl Notices {
         }
         let same = |p: &Problem| std::mem::discriminant(p) == std::mem::discriminant(&problem);
         match self.entries.iter_mut().find(|(n, _)| same(&n.problem)) {
-            Some((n, _)) if n.problem == problem => {}
+            Some((n, end)) if n.problem == problem => *end = until,
             Some(entry) => {
                 self.next += 1;
                 *entry = (Notice { id: self.next, problem }, until);
@@ -344,7 +355,7 @@ impl Notices {
 
     pub fn dismiss(&mut self, id: u64) {
         if let Some(n) = self.remove(id)
-            && n.problem.expires().is_none()
+            && n.problem.lasts()
         {
             self.dismissed.push(n.problem);
         }
@@ -356,9 +367,10 @@ impl Notices {
         self.changed |= self.entries.len() != before;
     }
 
-    /// Worst light of a part of the live path.
+    /// Worst light of a part of the live path. Closing a notice does not solve the problem.
     pub fn light(&self, part: Part) -> Option<Light> {
-        self.entries.iter().filter(|(n, _)| n.problem.part() == part).map(|(n, _)| n.problem.light()).max()
+        let all = self.entries.iter().map(|(n, _)| &n.problem).chain(&self.dismissed);
+        all.filter(|p| p.part() == part).map(Problem::light).max()
     }
 
     pub fn list(&self) -> Vec<Notice> {

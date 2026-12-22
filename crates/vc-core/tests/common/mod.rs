@@ -9,7 +9,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
-use vc_audio::{Backend, Direction, VIRTUAL_MIC_UID, VIRTUAL_SINK_UID, sim::*};
+use vc_audio::{sim::*, *};
 use vc_core::{
     Command, Config, Core, Fact, Manual, Permission, Problem, State,
     chain::Cleanup,
@@ -26,7 +26,7 @@ pub const PHONES: &str = "Headphones";
 pub const MARKER: f64 = 3137.0;
 pub const MARKER_LEVEL: f64 = 0.08;
 
-type Tape = Arc<Mutex<Vec<f32>>>;
+pub type Tape = Arc<Mutex<Vec<f32>>>;
 
 /// What the simulated person says, from a point in time on.
 type Said = Arc<Mutex<(f64, Vec<f32>)>>;
@@ -42,6 +42,8 @@ pub struct Rig {
     pub marker: Arc<AtomicBool>,
     /// Whether the microphone delivers exact zeros.
     pub dead: Arc<AtomicBool>,
+    /// Samples taken from any microphone so far.
+    pub listened: Arc<AtomicUsize>,
     said: Said,
     others: Tape,
     phones: Tape,
@@ -84,6 +86,14 @@ impl Rig {
 
     /// `backend` may put something between the app and the simulated hardware.
     pub fn on(dir: Arc<Scratch>, studio: Arc<dyn Studio>, knobs: Arc<Knobs>, backend: impl FnOnce(SimBackend) -> Arc<dyn Backend>) -> Self {
+        Self::with(dir, studio, knobs, backend, Core::manual)
+    }
+
+    /// `start` decides who runs the jobs.
+    pub fn with(
+        dir: Arc<Scratch>, studio: Arc<dyn Studio>, knobs: Arc<Knobs>, backend: impl FnOnce(SimBackend) -> Arc<dyn Backend>,
+        start: impl FnOnce(Config) -> (Core, Manual),
+    ) -> Self {
         let sim = SimBackend::new(5);
         sim.set_cost(Box::new(|_| 0.001));
         sim.plug(SimDevice::new(MIC, Direction::Input, 48_000.0));
@@ -97,24 +107,49 @@ impl Rig {
         });
         let wakes = Arc::new(AtomicUsize::new(0));
         let w = wakes.clone();
-        let (core, manual) = Core::manual(Config {
+        let (core, manual) = start(Config {
             backend: backend(sim.clone()), studio,
             clock: Arc::new(|| SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_000_000)),
             data: dir.path().to_path_buf(),
             wake: Arc::new(move || _ = w.fetch_add(1, Relaxed)),
         });
         let [others, phones, speakers] = tapes;
-        let r = Self { sim, core, manual, dir, knobs, wakes, marker, dead, said, others, phones, speakers };
+        let r = Self { sim, core, manual, dir, knobs, wakes, marker, dead, listened: Arc::default(), said, others, phones, speakers };
         r.connect(MIC);
         // Tests measure steady tones, which noise removal takes for noise. Those about it turn it on.
         r.send(Command::SetCleanup(Cleanup::Off));
         r
     }
 
+    /// Hardware that can fail, from the start if `missing`.
+    pub fn fragile(missing: bool) -> (Self, Faults) {
+        Self::fragile_with(Arc::new(Scratch::new("fragile")), missing, Core::manual)
+    }
+
+    pub fn fragile_with(dir: Arc<Scratch>, missing: bool, start: impl FnOnce(Config) -> (Core, Manual)) -> (Self, Faults) {
+        let faults = Faults::default();
+        faults.missing.store(missing, Relaxed);
+        let (studio, f) = (ToneStudio::default(), faults.clone());
+        let knobs = studio.knobs.clone();
+        let r = Self::with(dir, Arc::new(studio), knobs, |sim| Arc::new(Fragile { sim, faults: f }), start);
+        r.sim.plug(sink());
+        r.sim.plug(output(PHONES));
+        (r, faults)
+    }
+
+    /// Everything that another output plays from now on.
+    pub fn tape(&self, uid: &str) -> Tape {
+        let tape = Tape::default();
+        let t = tape.clone();
+        self.sim.listen(uid, Box::new(move |p| t.lock().unwrap().extend_from_slice(p.samples)));
+        tape
+    }
+
     /// Lets a microphone hear the room.
     pub fn connect(&self, uid: &str) {
-        let (said, marker, dead) = (self.said.clone(), self.marker.clone(), self.dead.clone());
+        let (said, marker, dead, listened) = (self.said.clone(), self.marker.clone(), self.dead.clone(), self.listened.clone());
         self.sim.set_signal(uid, Arc::new(move |t| {
+            listened.fetch_add(1, Relaxed);
             if dead.load(Relaxed) {
                 return 0.0;
             }
@@ -145,6 +180,8 @@ impl Rig {
         for _ in 0..(seconds / 0.02).round() as usize {
             self.manual.step();
             self.sim.sleep(Duration::from_millis(20));
+            // A bug of ours: on a real system the app would go on with a new thread, so say it here.
+            assert_eq!(self.sim.crashed_workers(), 0, "the audio thread panicked");
         }
     }
 
@@ -226,6 +263,69 @@ impl Rig {
     }
 }
 
+/// Hardware whose audio worker can die, and that can be missing altogether.
+#[derive(Clone, Default)]
+pub struct Faults {
+    pub dead: Arc<AtomicBool>,
+    pub missing: Arc<AtomicBool>,
+}
+
+struct Fragile {
+    sim: SimBackend,
+    faults: Faults,
+}
+
+struct FragileWorker(Box<dyn Worker>, Arc<AtomicBool>);
+
+impl Worker for FragileWorker {
+    fn waker(&self) -> Waker {
+        self.0.waker()
+    }
+    fn failed(&self) -> bool {
+        self.1.load(Relaxed) || self.0.failed()
+    }
+}
+
+impl Backend for Fragile {
+    fn now(&self) -> f64 {
+        self.sim.now()
+    }
+    fn sleep(&self, d: Duration) {
+        self.sim.sleep(d)
+    }
+    fn devices(&self) -> Result<Vec<DeviceInfo>> {
+        self.sim.devices()
+    }
+    fn device(&self, uid: &str) -> Result<DeviceInfo> {
+        self.sim.device(uid)
+    }
+    fn default_device(&self, d: Direction) -> Result<Option<String>> {
+        self.sim.default_device(d)
+    }
+    fn cables(&self) -> Result<Vec<Cable>> {
+        self.sim.cables()
+    }
+    fn open_input(&self, cfg: &StreamConfig, make: MakeInput<'_>) -> Result<Box<dyn Stream>> {
+        self.sim.open_input(cfg, make)
+    }
+    fn open_output(&self, cfg: &StreamConfig, make: MakeOutput<'_>) -> Result<Box<dyn Stream>> {
+        self.sim.open_output(cfg, make)
+    }
+    fn spawn_worker(&self, name: &str, period: f64, work: Box<dyn Work>) -> Result<Box<dyn Worker>> {
+        if self.faults.missing.load(Relaxed) {
+            return Err(AudioError::Os("audio service", -1));
+        }
+        self.faults.dead.store(false, Relaxed);
+        Ok(Box::new(FragileWorker(self.sim.spawn_worker(name, period, work)?, self.faults.dead.clone())))
+    }
+    fn events(&self) -> Result<std::sync::mpsc::Receiver<DeviceEvent>> {
+        if self.faults.missing.load(Relaxed) {
+            return Err(AudioError::Os("audio service", -1));
+        }
+        self.sim.events()
+    }
+}
+
 /// Amplitude of a frequency in a stretch of audio.
 pub fn amplitude(x: &[f32], hz: f64) -> f64 {
     let (mut re, mut im, mut sum) = (0.0, 0.0, 0.0);
@@ -248,10 +348,13 @@ pub fn who(x: &[f32]) -> Option<usize> {
 pub const WINDOW: usize = 960;
 
 /// Largest amplitude of the marker in any window. Beginnings and ends of other sounds spread over all
-/// frequencies, so only what stands out from both sides counts.
+/// frequencies, so only what stands out from its surroundings counts, and only if all three tones do:
+/// noise or speech may hit one.
 pub fn leak(x: &[f32]) -> f64 {
-    let sides = |c: &[f32]| amplitude(c, MARKER - 250.0).max(amplitude(c, MARKER + 250.0));
-    x.as_chunks::<WINDOW>().0.iter().map(|c| amplitude(c, MARKER) - 1.5 * sides(c)).fold(0.0, f64::max)
+    let around = |c: &[f32], hz: f64| [-350.0, -250.0, -150.0, 150.0, 250.0, 350.0].iter().map(|d| amplitude(c, hz + d)).fold(0.0, f64::max);
+    let stands_out = |c: &[f32], hz: f64| amplitude(c, hz) - 1.5 * around(c, hz);
+    let weakest = |c: &[f32]| [MARKER, MARKER - 1000.0, MARKER + 1000.0].iter().try_fold(f64::MAX, |least, hz| Some(stands_out(c, *hz).min(least)).filter(|l| *l > 0.0));
+    x.as_chunks::<WINDOW>().0.iter().filter(|c| c.iter().any(|v| *v != 0.0)).filter_map(|c| weakest(c)).fold(0.0, f64::max)
 }
 
 /// Somebody humming: steady, so that levels can be compared. Too steady for "hear myself", which takes

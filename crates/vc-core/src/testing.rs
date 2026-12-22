@@ -6,7 +6,7 @@ use std::{
     ops::ControlFlow,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering::*},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*},
     },
 };
 use vc_audio::sim::Rng;
@@ -59,6 +59,8 @@ pub struct Knobs {
     pub fail: AtomicBool,
     /// Converting a file takes as long as this is set.
     pub slow: AtomicBool,
+    /// Computing time of every live block, microseconds.
+    pub spin_us: AtomicU64,
     /// Block of the live engine that processed audio last.
     pub block: AtomicUsize,
     /// Live engines built so far.
@@ -144,6 +146,10 @@ impl LiveEngine for Tone {
     fn set_params(&mut self, _: Params) {}
     fn process(&mut self, input: &[f32], output: &mut [f32]) {
         self.knobs.block.store(self.block, Relaxed);
+        let started = std::time::Instant::now();
+        while (started.elapsed().as_micros() as u64) < self.knobs.spin_us.load(Relaxed) {
+            std::hint::spin_loop();
+        }
         assert!(!self.knobs.panic.swap(false, Relaxed), "the test asked for this panic");
         for (x, y) in input.iter().zip(output.iter_mut()) {
             *y = self.step(*x);

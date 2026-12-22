@@ -14,7 +14,7 @@ use vc_core::{
     coach::Hint,
     keys::{Binding, Chord, HotAction, HotMode, Hotkeys},
     level,
-    library::Query,
+    library::{Query, is_draft},
     state::{CloneStage, Export, Hear, Pad, Progress, Side, Sound, TakeId, Tuning, Volumes, Whose},
     store::Scratch,
     testing::{ToneStudio, speech},
@@ -681,4 +681,44 @@ fn own_pitch_is_remembered_as_a_range() {
     welcome(&mut r, 210.0);
     let PitchRange { low, median, high } = r.state().own_pitch.unwrap();
     assert!(low < median && median < high && (median / 210.0 - 1.0).abs() < 0.05, "{low} {median} {high}");
+}
+
+/// A blend is heard before it is kept, follows its parts, and leaves nothing behind.
+#[test]
+fn trying_a_blend() {
+    let mut r = Rig::new();
+    r.send(ReadLine);
+    r.run(0.4);
+    r.say(speech(150.0, 6.0, 0.3, 2));
+    r.until("read", |s| !s.takes.is_empty() && s.takes[0].versions.len() == 6);
+    r.settle();
+    let count = r.state().takes[0].versions.len();
+    let half = |x: f32| TryBlend(vec![(voice(1), 1.0), (voice(5), x)]);
+    let draft = |s: &vc_core::State| s.takes[0].versions.last().filter(|v| is_draft(&v.sound.voice)).cloned();
+    r.send(Loop(true));
+    r.send(half(1.0));
+    r.until("heard", |s| s.player.playing && draft(s).is_some());
+    let one = draft(&r.state()).unwrap().sound.voice;
+    r.run(1.0);
+    let at = r.core.meters().position();
+    // Another mixture goes on at the same place, and only the last of several counts.
+    r.send(half(2.0));
+    r.send(half(3.0));
+    r.until("the next one is heard", |s| draft(s).is_some_and(|v| v.sound.voice != one && v.progress == Progress::Done));
+    r.settle();
+    r.run(0.2);
+    let s = r.state();
+    assert!(s.player.playing && r.core.meters().position() > at, "{} after {at}", r.core.meters().position());
+    assert_eq!(s.takes[0].versions.iter().filter(|v| is_draft(&v.sound.voice)).count(), 2);
+    assert!(s.library.voices.iter().all(|v| !is_draft(&v.info.id)), "it is in no list");
+    r.send(TryBlend(vec![]));
+    r.run(0.1);
+    r.settle();
+    let s = r.state();
+    assert_eq!((s.takes[0].versions.len(), s.player.playing), (count, false));
+    // The other versions can still be played.
+    r.send(Play(s.takes[0].id.clone(), Side::Version(3)));
+    r.until("plays", |s| s.player.playing && s.player.side == Side::Version(3));
+    let files = std::fs::read_dir(r.dir.path().join("takes").join(&s.takes[0].id.0)).unwrap().count();
+    assert_eq!(files, count + 2, "the original, the notes and one file for every voice");
 }

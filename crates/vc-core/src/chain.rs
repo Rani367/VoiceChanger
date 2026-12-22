@@ -144,8 +144,20 @@ pub fn characters() -> Vec<CharacterInfo> {
 
 /// A whole recording, without the delay: the result has the same length and start.
 pub fn run_all(block: &mut dyn Block, x: &mut Vec<f32>, max_block: usize) {
+    run_while(block, x, max_block, |_| true);
+}
+
+/// The same for slow blocks. `go_on` gets 0..1 and may stop it, then the result is false.
+pub fn run_while(block: &mut dyn Block, x: &mut Vec<f32>, max_block: usize, mut go_on: impl FnMut(f32) -> bool) -> bool {
     let (len, late) = (x.len(), block.latency());
     x.resize(len + late, 0.0);
-    x.chunks_mut(max_block).for_each(|c| block.process(c));
+    let all = x.len() as f32;
+    for (i, c) in x.chunks_mut(max_block).enumerate() {
+        if !go_on((i * max_block) as f32 / all) {
+            return false;
+        }
+        block.process(c);
+    }
     x.drain(..late);
+    true
 }

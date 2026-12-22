@@ -14,6 +14,17 @@ const MAC: bool = cfg!(target_os = "macos");
 impl App {
     pub(super) fn edit_hotkeys(&mut self, f: impl FnOnce(&mut Hotkeys)) {
         f(Arc::make_mut(&mut self.state.hotkeys));
+        self.release_lost();
+    }
+
+    /// A key that is down while its shortcut changes may never be reported as released. Nobody must be
+    /// stuck with "speak as me".
+    fn release_lost(&mut self) {
+        let h = self.state.hotkeys.clone();
+        let lost = |a: &HotAction| !(h.enabled && h.bindings.iter().any(|b| b.action == *a && b.mode == HotMode::Hold));
+        for a in self.held.extract_if(.., |a| lost(a)).collect::<Vec<_>>() {
+            self.switch(a, true, false);
+        }
     }
 
     pub(super) fn bind(&mut self, b: Binding) {
@@ -26,6 +37,7 @@ impl App {
             };
             self.raise(Problem::ShortcutTaken { with });
         }
+        self.release_lost();
     }
 
     fn action_name(&self, a: HotAction) -> String {
@@ -43,11 +55,22 @@ impl App {
     }
 
     pub(super) fn hotkey(&mut self, action: HotAction, pressed: bool) {
-        let Some(b) = self.state.hotkeys.bindings.iter().find(|b| b.action == action).filter(|_| self.state.hotkeys.enabled) else { return };
-        let hold = b.mode == HotMode::Hold;
-        if !pressed && !hold {
+        if !pressed {
+            if let Some(i) = self.held.iter().position(|a| *a == action) {
+                self.held.remove(i);
+                self.switch(action, true, false);
+            }
             return;
         }
+        let Some(b) = self.state.hotkeys.bindings.iter().find(|b| b.action == action).filter(|_| self.state.hotkeys.enabled) else { return };
+        let hold = b.mode == HotMode::Hold;
+        if hold && !self.held.contains(&action) {
+            self.held.push(action);
+        }
+        self.switch(action, hold, true);
+    }
+
+    fn switch(&mut self, action: HotAction, hold: bool, pressed: bool) {
         let l = &self.state.live;
         // Held: on while the key is down. Pressed: the other way round from now.
         let switch = |now: bool| if hold { pressed } else { !now };

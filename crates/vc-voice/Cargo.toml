@@ -7,5 +7,28 @@ license.workspace = true
 publish.workspace = true
 description = "Voice types and neural voice engines for Voice Changer."
 
+[features]
+# Another graphics backend, for a library that contains it.
+webgpu = ["ort/webgpu"]
+
 [dependencies]
+half = "2"
+# The library is a file named at run time (see runtime.rs), so building fetches nothing. API 24 is the newest
+# that Microsoft's last DirectML build has.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24"] }
+realfft = "3"
 serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+sha2 = "0.11"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["coreml"] }
+
+[target.'cfg(windows)'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["directml"] }
+
+[dev-dependencies]
+hound = "3"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc = "0.2"

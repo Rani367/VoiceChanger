@@ -14,9 +14,12 @@ use crate::{
     command::{Command, Fact, Permission},
     handle::{Config, Msg, Published},
     graph::Meters,
+    keys::HotAction,
+    jobs::{Launch, Unfinished},
     notice::{self, Notices, Part, Problem},
+    pitch,
     settings::{self, Settings},
-    state::{Light, State, Tuning},
+    state::{Light, Pad, Silent, State, Tuning},
     store::{Recovery, Versioned},
 };
 use std::{collections::BTreeMap, sync::Arc, sync::mpsc::Sender};
@@ -28,6 +31,8 @@ const SAVE_AFTER: f64 = 0.5;
 pub(crate) struct App {
     cfg: Config,
     pub(crate) tx: Sender<Msg>,
+    pub(crate) launch: Launch,
+    pub(crate) unfinished: Unfinished,
     /// Jobs in flight.
     pub(crate) running: usize,
     /// Seconds on the backend's clock.
@@ -40,6 +45,8 @@ pub(crate) struct App {
     /// When unsaved changes were first seen. `None`: all is saved.
     unsaved: Option<f64>,
     saving: bool,
+    /// The last save did not work.
+    save_failed: bool,
     tunings: BTreeMap<VoiceId, Tuning>,
     live: live::Engine,
     devices: devices::Devices,
@@ -47,18 +54,30 @@ pub(crate) struct App {
     files: files::Files,
     board: board::Sounds,
     clone: Option<voices::CloneRun>,
+    /// The blend that is being tried, and how many were.
+    draft: (usize, Option<Arc<vc_voice::Voice>>),
+    /// Shortcuts whose keys are down and that end when they are released.
+    held: Vec<HotAction>,
+    /// When the look at the microphone's level ends by itself.
+    check_until: f64,
+    /// The user wants everything gone.
+    erase: bool,
 }
 
+/// Nobody should forget an open microphone, seconds.
+const CHECK: f64 = 60.0;
+
 impl App {
-    pub(crate) fn new(cfg: Config, tx: Sender<Msg>, published: Published, meters: Arc<Meters>) -> Self {
+    pub(crate) fn new(cfg: Config, tx: Sender<Msg>, published: Published, meters: Arc<Meters>, launch: Launch) -> Self {
         let created = std::fs::create_dir_all(&cfg.data);
         let file = Versioned::new(cfg.data.join("settings.json"), settings::VERSION);
         let (saved, recovery) = file.load::<Settings>();
+        let saved = sane(saved);
         let mut app = Self {
             now: cfg.backend.now(), live: live::Engine::new(&cfg, saved.gains.clone(), meters.clone()), devices: devices::Devices::new(&cfg, &saved),
-            takes: takes::Takes::new(&cfg, saved.first_take.clone(), meters), files: Default::default(), board: Default::default(), clone: None,
+            takes: takes::Takes::new(&cfg, saved.first_take.clone(), meters), files: Default::default(), board: Default::default(), clone: None, draft: (0, None), held: Vec::new(), check_until: 0.0, erase: false,
             tunings: saved.tunings.clone(), running: 0, state: State::default(), published, notices: Notices::default(), file, unsaved: None,
-            saving: false, saved, cfg, tx,
+            saving: false, save_failed: false, saved, cfg, tx, launch, unfinished: Default::default(),
         };
         if let Err(e) = created {
             app.raise(Problem::CannotSave { why: e.into(), folder: app.cfg.data.clone() });
@@ -125,6 +144,7 @@ impl App {
         use Command::*;
         match c {
             Power(on) => self.power(on),
+            TryAgain => self.try_again(),
             Mute(on) => self.state.live.muted = on,
             HearMyself { on, anyway } => self.hear_myself(on, anyway),
             SpeakAsMe(on) => self.speak_as_me(on),
@@ -132,8 +152,8 @@ impl App {
             LessDelay => self.less_delay(),
 
             Choose(v) => self.choose(v, true),
-            Offset(x) => self.tune(|t| t.offset = x.clamp(-24.0, 24.0)),
-            Expression(x) => self.tune(|t| t.expression = x.clamp(-1.0, 1.0)),
+            Offset(x) => self.tune(|t| t.offset = x),
+            Expression(x) => self.tune(|t| t.expression = x),
             SetShape(x) => self.tune(|t| t.shape = x),
             SetCharacter(x) => self.tune(|t| t.character = x),
             UseCharacter(id) => self.use_character(&id),
@@ -146,7 +166,10 @@ impl App {
             SavePreset(name) => self.save_preset(name),
             UsePreset(id) => self.use_preset(id),
             RenamePreset(id, name) => self.state.presets.edit(|l| l.iter_mut().filter(|p| p.id == id).for_each(|p| p.name.clone_from(&name))),
-            DeletePreset(id) => self.state.presets.edit(|l| l.retain(|p| p.id != id)),
+            DeletePreset(id) => {
+                self.state.presets.edit(|l| l.retain(|p| p.id != id));
+                self.edit_hotkeys(|h| h.unbind(HotAction::Preset(id)));
+            }
 
             Search(q) => {
                 self.state.library.query = q;
@@ -155,6 +178,7 @@ impl App {
             Favourite(v, on) => self.favourite(v, on),
             Preview(v) => self.preview(v),
             Blend { parts, name } => self.blend(parts, name),
+            TryBlend(parts) => self.try_blend(parts),
             RenameVoice(v, name) => self.rename_voice(v, name),
             DeleteVoice(v) => self.delete_voice(v),
 
@@ -172,6 +196,8 @@ impl App {
             AddTake(p) => self.add_take(p),
             Revoice(t, s) => _ = self.revoice(&t, s),
             CancelVersion(t, i) => self.cancel_version(&t, i),
+            DeleteVersion(t, i) => self.delete_version(&t, i),
+            TrimTake(t, part) => self.trim_take(&t, part),
             RenameTake(t, name) => self.edit_take(&t, |t| t.name = name),
             DeleteTake(t) => self.delete_take(t),
             RestoreTake(t) => self.restore_take(t),
@@ -192,13 +218,16 @@ impl App {
             StopPad(id) => self.stop_pads(Some(id)),
             StopSounds => self.stop_pads(None),
             EditPad { id, name, folder, volume, looped } => self.edit_pad(id, |p| {
-                (p.name, p.folder, p.volume, p.looped) = (name, folder, volume.clamp(0.0, 1.0), looped);
+                *p = Pad { name, folder, volume, looped, ..p.clone() }.sane();
             }),
             DeletePad(id) => self.delete_pad(id),
-            SetVolumes(v) => self.state.board.volumes = v,
+            RestorePad => self.restore_pad(),
+            MovePad { id, to } => self.move_pad(id, to),
+            SetVolumes(v) => self.state.board.volumes = v.sane(),
 
             Microphone(c) => self.choose_microphone(c),
             Headphones(c) => self.choose_headphones(c),
+            CheckMicrophone(on) => self.check_microphone(on),
             Private { uid, private } => self.set_private(uid, private),
             UseCable(uid) => self.use_cable(uid),
             Tell(f) => self.told(f),
@@ -208,6 +237,8 @@ impl App {
             Unbind(a) => self.edit_hotkeys(|h| h.unbind(a)),
             ResetHotkeys => self.edit_hotkeys(|h| *h = crate::keys::Hotkeys { enabled: h.enabled, ..Default::default() }),
             Hotkey { action, pressed } => self.hotkey(action, pressed),
+
+            Erase => self.erase(),
 
             Fix(id) => {
                 if let Some(n) = self.notices.remove(id)
@@ -228,12 +259,47 @@ impl App {
                     self.notices.clear(|p| matches!(p, Problem::MicNotAsked | Problem::MicDenied | Problem::MicDead(_)));
                     self.reopen();
                 }
+                // The answer to the question was no.
+                if p == Permission::Denied && self.notices.has(|p| matches!(p, Problem::MicNotAsked)) {
+                    self.notices.clear(|p| matches!(p, Problem::MicNotAsked));
+                    self.raise(Problem::MicDenied);
+                }
             }
             Fact::Driver { installed, bundled } => self.devices.driver = Some((installed, bundled)),
             Fact::Install(step) => self.devices.install = Some(step),
             Fact::Heard(h) => self.devices.heard = Some(h),
         }
         self.look_at_devices();
+    }
+
+    fn check_microphone(&mut self, on: bool) {
+        if on {
+            self.ask_for_microphone();
+        }
+        (self.state.checking, self.check_until) = (on, self.now + CHECK);
+    }
+
+    fn erase(&mut self) {
+        self.erase = true;
+        self.power(false);
+        self.check_microphone(false);
+        self.record(false);
+        self.stop_reading();
+        self.pause();
+        self.stop_pads(None);
+        // They would start the app's work again while it closes.
+        self.edit_hotkeys(|h| h.enabled = false);
+    }
+
+    /// Only what this app has made: the folder may have been chosen by hand and hold other things.
+    fn delete_all(&self) {
+        let ours = |p: &std::path::Path| {
+            let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            ["takes", "trash", "sounds", "voices"].contains(&name.as_str()) || name.starts_with("settings.") && (name.ends_with(".json") || name.ends_with(".tmp"))
+        };
+        for p in std::fs::read_dir(&self.cfg.data).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| ours(p)) {
+            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        }
     }
 
     fn raise(&mut self, p: Problem) {
@@ -243,6 +309,7 @@ impl App {
     /// Everything that needs looking after, then a new snapshot if something changed.
     pub(crate) fn step(&mut self) {
         self.now = self.cfg.backend.now();
+        self.state.checking &= self.now < self.check_until;
         self.step_live();
         self.step_takes();
         self.step_files();
@@ -264,6 +331,19 @@ impl App {
         for (part, idle) in [(Part::Microphone, self.mic_light()), (Part::Voice, self.voice_light()), (Part::Output, self.output_light())] {
             let trouble = self.notices.light(part).filter(|_| idle != Light::Dark);
             self.state.strip[part as usize] = trouble.map_or(idle, |t| t.max(idle));
+        }
+        let culprit = match self.state.live.silent {
+            Some(Silent::NoMicrophone | Silent::DeadMicrophone) => Some(Part::Microphone),
+            Some(Silent::NoVoice | Silent::Fault) => Some(Part::Voice),
+            Some(Silent::NoVirtualMic) => Some(Part::Output),
+            Some(Silent::Starting | Silent::Muted) | None => None,
+        };
+        if let Some(p) = culprit {
+            self.state.strip[p as usize] = Light::Red;
+        }
+        let sample = self.takes.first.as_ref().filter(|id| self.state.takes.iter().any(|t| t.id == **id));
+        if self.state.library.sample.as_ref() != sample {
+            self.state.library.sample = sample.cloned();
         }
         let mut slot = self.published.lock().unwrap_or_else(|e| e.into_inner());
         if **slot == self.state && self.state.revision > 0 {
@@ -288,11 +368,13 @@ impl App {
             return;
         }
         self.saving = true;
-        let (file, copy, order) = (self.file.clone(), settings.clone(), self.state.revision);
-        self.spawn("save", move |_| Ok(file.save(order, &copy)?), move |app, r| {
+        let (file, copy) = (self.file.clone(), settings.clone());
+        self.store("save", move |_| Ok(file.save(&copy)?), move |app, r| {
             app.saving = false;
-            // Not saved again until something changes: a full disk would not get better by trying.
+            // Not saved again until something changes or the app quits: a full disk would not get
+            // better by trying.
             app.saved = settings;
+            app.save_failed = r.is_err();
             app.saved_or(r.err());
         });
     }
@@ -306,15 +388,33 @@ impl App {
     }
 
     /// Fades out, closes the devices, stops the jobs and saves.
-    pub(crate) fn quit(&mut self) {
+    pub(crate) fn quit(mut self) {
         self.keep_gain();
         self.live.shut_down();
         self.takes.shut_down();
         self.files.shut_down();
-        self.save_takes_now();
-        let settings = self.remembered();
-        if settings != self.saved || self.saving {
-            let _ = self.file.save(u64::MAX, &settings);
+        if self.erase {
+            std::mem::take(&mut self.unfinished).wait();
+            return self.delete_all();
         }
+        self.save_takes(true);
+        let settings = self.remembered();
+        if settings != self.saved || self.saving || self.save_failed {
+            let file = self.file.clone();
+            self.store("save", move |_| Ok(file.save(&settings)?), |_, _| ());
+        }
+        self.unfinished.wait();
+    }
+}
+
+/// Settings may come from a damaged or edited file.
+fn sane(s: Settings) -> Settings {
+    let preset = |mut p: crate::state::Preset| {
+        p.sound.tuning = p.sound.tuning.sane();
+        p
+    };
+    Settings {
+        own_pitch: s.own_pitch.filter(pitch::sane), tunings: s.tunings.into_iter().map(|(v, t)| (v, t.sane())).collect(), presets: s.presets.into_iter().map(preset).collect(),
+        gains: s.gains.into_iter().filter(|(_, g)| g.abs() <= 60.0).collect(), pads: s.pads.into_iter().map(Pad::sane).collect(), volumes: s.volumes.sane(), ..s
     }
 }

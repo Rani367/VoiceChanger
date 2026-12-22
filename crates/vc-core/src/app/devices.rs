@@ -62,6 +62,21 @@ impl Devices {
         };
         chosen.or_else(|| self.find(self.default[d as usize].as_deref()?))
     }
+
+    /// Whether this output carries the voice to other apps.
+    fn carries_us(&self, uid: &str) -> bool {
+        self.cables.iter().any(|c| c.sink == uid || c.mic == uid) || self.cable.as_deref() == Some(uid)
+    }
+
+    /// The output that the user listens to. Never a virtual cable, even when the system plays
+    /// everything into it: others would hear the user's own recordings.
+    pub fn listening(&self, c: &Choice) -> Result<&DeviceInfo, String> {
+        match self.behind(c, Direction::Output) {
+            Some(d) if self.carries_us(&d.uid) => Err(format!("Your computer plays into {}, where others would hear this. Choose your headphones or speakers.", d.name)),
+            Some(d) => Ok(d),
+            None => Err("There are no speakers or headphones.".into()),
+        }
+    }
 }
 
 /// What the user has to do for other apps to hear the voice.
@@ -97,7 +112,15 @@ fn setup(cables: &[Cable], chosen: Option<&str>, all: &[DeviceInfo], driver: Opt
 impl App {
     /// Reacts to news from the system. Returns whether there was any.
     pub(super) fn watch_devices(&mut self) -> bool {
-        let news = self.devices.events.as_ref().is_some_and(|e| e.try_iter().count() > 0);
+        let events: Vec<_> = self.devices.events.iter().flat_map(|e| e.try_iter()).collect();
+        for e in &events {
+            match e {
+                DeviceEvent::Died(uid) | DeviceEvent::FormatChanged(uid) => self.players_lost(Some(uid)),
+                DeviceEvent::ServiceRestarted => self.players_lost(None),
+                DeviceEvent::DevicesChanged | DeviceEvent::DefaultChanged(_) => {}
+            }
+        }
+        let news = !events.is_empty();
         let waiting = matches!(self.state.setup, MicSetup::Installing | MicSetup::NotLoaded | MicSetup::NeedsRestart) && self.now - self.devices.looked > WATCH;
         if news || waiting {
             self.look_at_devices();
@@ -108,13 +131,16 @@ impl App {
     pub(super) fn look_at_devices(&mut self) {
         let b = self.cfg.backend.clone();
         let d = &mut self.devices;
+        if d.events.is_none() {
+            // The system's audio was not there when the app started.
+            d.events = b.events().ok();
+        }
         d.looked = self.now;
         d.all = b.devices().unwrap_or_default();
         d.default = [Direction::Input, Direction::Output].map(|x| b.default_device(x).ok().flatten());
         d.cables = b.cables().unwrap_or_default();
-        let carries_us = |x: &DeviceInfo| d.cables.iter().any(|c| c.sink == x.uid || c.mic == x.uid) || d.cable.as_ref() == Some(&x.uid);
         let list = |dir| {
-            let shown = d.all.iter().filter(|x| x.endpoint(dir).is_some() && !carries_us(x));
+            let shown = d.all.iter().filter(|x| x.endpoint(dir).is_some() && !d.carries_us(&x.uid));
             shown.map(|x| Device { uid: x.uid.clone(), name: x.name.clone(), transport: x.transport, private: d.is_private(x) }).collect::<Vec<_>>()
         };
         let update = |now: &mut List<Device>, new: Vec<Device>| {
@@ -148,7 +174,7 @@ impl App {
 
     pub(super) fn choose_microphone(&mut self, c: Choice) {
         if let Choice::Device { uid, .. } = &c
-            && self.devices.cables.iter().any(|x| x.mic == *uid || x.sink == *uid)
+            && self.devices.carries_us(uid)
         {
             return self.raise(Problem::MicIsOurs);
         }
@@ -180,8 +206,10 @@ impl App {
         }
     }
 
+    /// While the chosen cable is gone our own steps in, as [`setup`] says.
     pub(super) fn cable_route(&self) -> Route {
-        self.devices.cable.clone().map_or(Route::VirtualMic, Route::Uid)
+        let there = |uid: &&String| self.devices.find(uid).is_some();
+        self.devices.cable.as_ref().filter(there).map_or(Route::VirtualMic, |uid| Route::Uid(uid.clone()))
     }
 
     /// Notices about the virtual microphone. They matter only while the voice is meant to go there.

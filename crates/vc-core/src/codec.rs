@@ -1,11 +1,11 @@
 //! Audio files: anything common in, WAV and FLAC out. Files with a converted voice say so.
 
-use crate::level::RATE;
+use crate::{level::{RATE, peak}, store};
 use std::{
     fmt,
     fs::File,
     io::{self, BufWriter, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use serde::{Deserialize, Serialize};
 use symphonia::core::{
@@ -77,11 +77,19 @@ pub struct Audio {
     pub rate: u32,
 }
 
-/// Reads a file and mixes it to mono. `progress` gets 0..1 and returns false to stop.
+/// Rates that sound comes in. Others are damage, and a rate of 1 would ask for terabytes.
+const RATES: std::ops::RangeInclusive<u32> = 2_000..=768_000;
+/// As long as a WAV file of ours can be. A small damaged or malicious file could unpack without end.
+const HOURS: u64 = 6;
+/// Louder than full scale by up to this much is how some programs save; more is damage.
+const OVER: f32 = 4.0;
+
+/// Reads a file and mixes it to mono, -1 to 1. `progress` gets 0..1 and returns false to stop.
 pub fn read(path: &Path, mut progress: impl FnMut(f32) -> bool) -> Result<Audio, FileError> {
     let unreadable = |e: Error| match e {
         Error::IoError(e) if e.kind() != io::ErrorKind::UnexpectedEof => FileError::from(e),
-        e => FileError::Unreadable(e.to_string()),
+        // The decoder's own words mean nothing to people.
+        _ => FileError::Unreadable("it is another kind of file, or damaged".into()),
     };
     let mut hint = Hint::new();
     if let Some(e) = path.extension().and_then(|e| e.to_str()) {
@@ -107,12 +115,18 @@ pub fn read(path: &Path, mut progress: impl FnMut(f32) -> bool) -> Result<Audio,
         let channels = decoded.num_planes().max(1);
         if rate == 0 {
             rate = decoded.spec().rate();
+            if !RATES.contains(&rate) {
+                return Err(FileError::Unreadable(format!("its sample rate is {rate} Hz")));
+            }
         } else if rate != decoded.spec().rate() {
             return Err(FileError::Unreadable("the sample rate changes in the middle".into()));
         }
         interleaved.clear();
         decoded.copy_to_vec_interleaved(&mut interleaved);
         samples.extend(interleaved.chunks_exact(channels).map(|c| c.iter().sum::<f32>() / channels as f32));
+        if samples.len() as u64 > HOURS * 3600 * rate as u64 {
+            return Err(FileError::Unreadable(format!("it is longer than {HOURS} hours")));
+        }
         let done = frames.map_or(0.5, |n| samples.len() as f32 / n.max(1) as f32);
         if !progress(done.min(1.0)) {
             return Err(FileError::Cancelled);
@@ -120,6 +134,11 @@ pub fn read(path: &Path, mut progress: impl FnMut(f32) -> bool) -> Result<Audio,
     }
     if samples.iter().any(|x| !x.is_finite()) {
         return Err(FileError::Unreadable("it contains invalid samples".into()));
+    }
+    let peak = peak(&samples);
+    if peak > 1.0 {
+        let gain = if peak <= OVER { 1.0 / peak } else { 1.0 };
+        samples.iter_mut().for_each(|x| *x = (*x * gain).clamp(-1.0, 1.0));
     }
     if samples.is_empty() { Err(FileError::Empty) } else { Ok(Audio { samples, rate }) }
 }
@@ -198,22 +217,24 @@ impl WavWriter {
     }
 }
 
-/// Writes mono audio at [`RATE`] under a temporary name and moves it into place, so a file with the
-/// final name is always complete.
+/// Writes mono audio at [`RATE`]. A file with this name is always complete.
 pub fn write(path: &Path, x: &[f32], format: Format, synthetic: bool) -> Result<(), FileError> {
-    let part = path.with_extension("part");
-    let written = match format {
-        Format::Wav => WavWriter::create(&part, synthetic).and_then(|mut w| {
+    store::into_place(path, |part| match format {
+        Format::Wav => {
+            let mut w = WavWriter::create(part, synthetic)?;
             w.write(x)?;
             w.finish()
-        }),
-        Format::Flac => write_flac(&part, x, synthetic),
-    };
-    let moved = written.and_then(|()| Ok(std::fs::rename(&part, path)?));
-    if moved.is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
-    moved
+        }
+        Format::Flac => write_flac(part, x, synthetic),
+    })
+}
+
+/// The same into a folder, under a name that nobody else uses.
+pub fn export(folder: &Path, name: &str, x: &[f32], format: Format, synthetic: bool) -> Result<PathBuf, FileError> {
+    std::fs::create_dir_all(folder)?;
+    let path = store::free_name(folder, name, format.extension())?;
+    write(&path, x, format, synthetic).inspect_err(|_| _ = std::fs::remove_file(&path))?;
+    Ok(path)
 }
 
 fn write_flac(path: &Path, x: &[f32], synthetic: bool) -> Result<(), FileError> {
@@ -240,10 +261,16 @@ fn write_flac(path: &Path, x: &[f32], synthetic: bool) -> Result<(), FileError> 
 /// Whether the file says that its voice is synthetic. Any program can remove the note.
 pub fn is_synthetic(path: &Path) -> Result<bool, FileError> {
     use std::io::Read;
-    // Both formats keep their notes in front of the audio.
-    let mut head = Vec::new();
-    File::open(path)?.take(64 * 1024).read_to_end(&mut head)?;
-    Ok(head.windows(SYNTHETIC.len()).any(|w| w == SYNTHETIC.as_bytes()))
+    const NOTES: u64 = 64 * 1024;
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut ends = Vec::new();
+    // In front of the audio, as we write it, or behind it, as other programs do.
+    for from in [0, len.saturating_sub(NOTES)] {
+        f.seek(SeekFrom::Start(from))?;
+        (&mut f).take(NOTES).read_to_end(&mut ends)?;
+    }
+    Ok(ends.windows(SYNTHETIC.len()).any(|w| w == SYNTHETIC.as_bytes()))
 }
 
 #[cfg(test)]

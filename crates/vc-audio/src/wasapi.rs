@@ -170,6 +170,7 @@ pub struct ProAudio(HANDLE);
 
 impl ProAudio {
     fn enter(priority: AVRT_PRIORITY) -> Option<Self> {
+        crate::common::flush_tiny_numbers();
         // SAFETY: affects only the calling thread; the structure matches class and size.
         unsafe {
             // Stay off the efficiency cores even while the app is minimised.

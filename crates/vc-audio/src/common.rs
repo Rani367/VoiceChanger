@@ -62,6 +62,23 @@ pub enum WorkerPriority {
     UserInteractive,
 }
 
+/// Makes this thread treat numbers far too small to hear (below 1e-38) as zero. Filters that ring out
+/// produce them for seconds, and many processors need a hundred times as long for each.
+pub fn flush_tiny_numbers() {
+    use std::arch::asm;
+    // SAFETY: only the bits for flushing change, only in this thread, and every other rule of
+    // arithmetic stays. Rust does not promise which tiny results come out then; nobody here asks.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        asm!("mrs {v}, fpcr", "orr {v}, {v}, #0x1000000", "msr fpcr, {v}", v = out(reg) _, options(nomem, nostack));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mut v = 0u32;
+        asm!("stmxcsr [{p}]", "or dword ptr [{p}], 0x8040", "ldmxcsr [{p}]", p = in(reg) &raw mut v, options(nostack));
+    }
+}
+
 pub struct ThreadWorker {
     thread: Option<std::thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
@@ -75,6 +92,7 @@ impl ThreadWorker {
         let (stop, failed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (s, f) = (stop.clone(), failed.clone());
         let body = move || {
+            flush_tiny_numbers();
             let _priority = enter();
             let r = catch_unwind(AssertUnwindSafe(|| {
                 while !s.load(Relaxed) {
@@ -116,6 +134,18 @@ impl Drop for ThreadWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiny_numbers_become_zero() {
+        use std::hint::black_box;
+        let half = || (black_box(f32::MIN_POSITIVE) * black_box(0.5), black_box(f32::from_bits(1)) + black_box(0.0));
+        let there = std::thread::spawn(move || {
+            flush_tiny_numbers();
+            half()
+        });
+        assert_eq!(there.join().unwrap(), (0.0, 0.0));
+        assert_eq!(half(), (f32::MIN_POSITIVE / 2.0, f32::from_bits(1)), "other threads keep them");
+    }
 
     #[test]
     fn a_dead_worker_is_reported() {

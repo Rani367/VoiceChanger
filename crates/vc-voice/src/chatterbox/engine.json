@@ -1,0 +1,10 @@
+{
+  "weights": {"file": "weights.bin", "bytes": 307754496, "sha256": "20890f01bf7107f96c3256864788d9b143fc7eef377f03fe8cd52ed42f44e98e"},
+  "voices": {"file": "voices.bin", "bytes": 8574559, "sha256": "93bd03e25e87eb3de8bfb020e256315071beac54434cb2cb3ac814268ddb7ed5"},
+  "tokenizer": {"file": "tokenizer.onnx", "bytes": 83512, "sha256": "6920e2d77bbed3ebdb2b16b896525992fcdd600f41d948aef3703036e2053fe5", "device": "cpu", "threads": 2, "inputs": ["wav16", "peak"], "outputs": ["tokens"], "free": ["samples"]},
+  "timbre": {"file": "speaker.onnx", "bytes": 1239057, "sha256": "a9fde9a851242e490e1bb56ef1811d7c8d59c90b48181ce5e14053ca1133da00", "device": "cpu", "threads": 2, "inputs": ["wav16"], "outputs": ["xvector"], "free": ["samples"]},
+  "encoder": {"file": "encoder_mf.onnx", "bytes": 378434, "sha256": "6425cb8268afa910eb71d3c1ca502b098b6cbb9f14bd7cbd2f015538bd70fbdb", "device": "cpu", "threads": 2, "inputs": ["tokens", "xvector"], "outputs": ["mu", "spk"], "free": ["tokens"]},
+  "prompt": {"file": "prompt_mf.onnx", "bytes": 1397193, "sha256": "6c8b8fe00f3002436527ed8a59dc0fd412af6a06e15d302263856980aca6ddfc", "device": "cpu", "threads": 2, "inputs": ["x", "mu", "spk", "cond", "t", "r"], "outputs": ["v", "keys", "values", "conv"], "free": ["prompt"]},
+  "flow": {"file": "cached_mf.onnx", "bytes": 1511440, "sha256": "b95874bba8205f255a6966237883a10b233afadcfbd550bcd3b74ffcd1345170", "device": "gpu", "threads": 2, "inputs": ["x", "mu", "spk", "cond", "t", "r", "keys", "values", "conv"], "outputs": ["v"], "free": ["frames", "prompt"]},
+  "vocoder": {"file": "vocoder.onnx", "bytes": 299284, "sha256": "22968f50c23d7434120598445aeb66da37528a7976df81f8b7f3d67236ff545f", "device": "gpu", "threads": 2, "inputs": ["mel"], "outputs": ["wav"], "free": ["frames"]}
+}

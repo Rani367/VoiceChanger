@@ -18,7 +18,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, atomic::Ordering::*},
+    sync::{Arc, atomic::{AtomicBool, Ordering::*}},
     time::Instant,
 };
 use vc_audio::{AudioError, Backend, Direction, Notice, PlayoutState, Route, Session, SessionConfig, Slot, Transport};
@@ -40,6 +40,9 @@ const CRASHES: usize = 3;
 /// The automatic match follows the user's pitch in steps of at least this, during pauses.
 const FOLLOW: f32 = 0.5;
 const PAUSE: f64 = 0.3;
+
+/// What a new session starts with.
+const ROUTES: [Route; 3] = [Route::Default, Route::VirtualMic, Route::Off];
 
 pub const QUALITIES: [Quality; 3] = [Quality::Fastest, Quality::Balanced, Quality::Best];
 /// The best quality below this load is the automatic choice.
@@ -67,11 +70,15 @@ pub(super) struct Engine {
     routes: [Route; 3],
     /// The input is meant to be open.
     running: bool,
+    /// It is, and it delivers nothing but zeros.
+    silence: bool,
     /// When the sound last started or changed on purpose.
     settled: f64,
 
     /// What the graph contains, once it has taken in everything sent.
     playing: Option<Cast>,
+    /// Whether that engine has failed.
+    playing_failed: Arc<AtomicBool>,
     /// The graph has a voice at all, so the next exchange gives one back.
     occupied: bool,
     /// Sent, and the old one has not come back yet.
@@ -96,16 +103,19 @@ pub(super) struct Engine {
     pub gains: BTreeMap<String, f32>,
 
     pub wants_hear: bool,
+    /// The user wants to hear it in spite of the guard, through the device that was used then.
     anyway: bool,
+    listens_to: Option<String>,
     howled: bool,
     had_private: Option<String>,
 
     dropouts: VecDeque<f64>,
     counted: u64,
-    faults: u64,
     crashes: VecDeque<f64>,
     broken: bool,
     denied: bool,
+    /// The system's audio failed and switched the power off.
+    interrupted: bool,
 
     pitch: pitch::Meter,
     profile: pitch::Profile,
@@ -136,16 +146,20 @@ impl Engine {
     pub fn new(cfg: &Config, gains: BTreeMap<String, f32>, meters: Arc<Meters>) -> Self {
         let (graph, link) = build(meters);
         Self {
-            session: open(&cfg.backend, graph).ok(), backend: cfg.backend.clone(), link, health: Arc::default(), routes: [Route::Default, Route::VirtualMic, Route::Off],
-            running: false, settled: 0.0, playing: None, occupied: false, exchanging: false, preparing: None, ready: None, spare: None, failed: None, most_steps: None,
-            params: Params::default(), colour: Tuning::default(), colour_busy: false, cleanup: None, clean_ready: None, clean_busy: false, gains, wants_hear: false, anyway: false,
-            howled: false, had_private: None, dropouts: VecDeque::new(), counted: 0, faults: 0, crashes: VecDeque::new(), broken: false, denied: false,
+            session: open(&cfg.backend, graph).ok(), backend: cfg.backend.clone(), link, health: Arc::default(), routes: ROUTES,
+            running: false, silence: false, settled: 0.0, playing: None, playing_failed: Arc::default(), occupied: false, exchanging: false, preparing: None, ready: None, spare: None, failed: None, most_steps: None,
+            params: Params::default(), colour: Tuning::default(), colour_busy: false, cleanup: None, clean_ready: None, clean_busy: false, gains, wants_hear: false, anyway: false, listens_to: None,
+            howled: false, had_private: None, dropouts: VecDeque::new(), counted: 0, crashes: VecDeque::new(), broken: false, denied: false, interrupted: false,
             pitch: Default::default(), profile: Default::default(), heard_to: 0, spoke: 0.0,
         }
     }
 
     pub fn is_running(&self) -> bool {
         self.running
+    }
+    /// Sound really goes through the graph.
+    pub fn flows(&self) -> bool {
+        self.running && self.session.as_ref().is_some_and(|s| s.input_stream().is_some())
     }
     pub fn shut_down(&mut self) {
         // Fades out first.
@@ -225,16 +239,29 @@ impl App {
 
     pub(super) fn power(&mut self, on: bool) {
         self.state.live.on = on;
+        self.live.interrupted = false;
         if !on {
             // Speaking as oneself has to be asked for every time.
             self.state.live.as_me = false;
             self.state.live.comparing = false;
             return;
         }
+        self.recover();
+    }
+
+    pub(super) fn try_again(&mut self) {
+        if self.live.interrupted {
+            return self.power(true);
+        }
+        self.recover();
+    }
+
+    fn recover(&mut self) {
         self.ask_for_microphone();
         if self.live.session.is_none() {
             // The system's audio was not there when the app started.
             self.rebuild();
+            self.look_at_devices();
         }
         if self.live.broken || self.live.failed.is_some() {
             self.live.crashes.clear();
@@ -359,8 +386,10 @@ impl App {
         e.session = None;
         e.session = open(&e.backend, graph).ok();
         e.link = link;
+        e.routes = ROUTES;
         (e.playing, e.occupied, e.exchanging, e.colour_busy, e.clean_busy) = (None, false, false, false, false);
         (e.colour, e.cleanup, e.heard_to) = (Tuning::default(), None, 0);
+        self.board.graph_lost();
         if was_running {
             self.crashed();
         }
@@ -404,7 +433,7 @@ impl App {
     /// Keeps an engine that fits the current settings for the next exchange. Freeing one can take
     /// long, so a job does it.
     fn keep_or_free(&mut self, p: Box<Path>) {
-        let old = if p.spec == self.spec() { self.live.spare.replace(p) } else { Some(p) };
+        let old = if p.spec == self.spec() && !p.failed.load(Relaxed) { self.live.spare.replace(p) } else { Some(p) };
         if let Some(old) = old {
             let free = move |_: &Job| {
                 drop(old);
@@ -419,10 +448,13 @@ impl App {
     }
 
     fn exchange_voice(&mut self) {
+        let wanted = self.state.sound.as_ref().map(|s| Cast { voice: s.voice.clone(), spec: self.spec() });
+        // The user has changed their mind since it was prepared.
+        let unwanted = self.live.ready.take_if(|p| Some(cast_of(p)) != wanted);
         // Prepared and possible: hand it over. Without input the graph sleeps, so it can wait.
         let free = self.live.running && !self.live.exchanging && !self.live.colour_busy;
         if free && let Some(mut path) = self.live.ready.take() {
-            let cast = cast_of(&path);
+            let (cast, failed) = (cast_of(&path), path.failed.clone());
             let tuning = self.state.sound.as_ref().map(|s| s.tuning.clone()).unwrap_or_default();
             // Sliders may have moved since it was prepared.
             let params = self.wanted_params();
@@ -430,24 +462,24 @@ impl App {
             let overlap = self.live.health.load() < ROOM_FOR_TWO;
             if self.live.send(ToGraph::Voice { path, colour: colour(&tuning), overlap }) {
                 let e = &mut self.live;
-                (e.exchanging, e.occupied, e.playing) = (e.occupied, true, Some(cast));
+                (e.exchanging, e.occupied, e.playing, e.playing_failed) = (e.occupied, true, Some(cast), failed);
                 (e.colour, e.colour_busy, e.params) = (tuning, true, params);
                 e.settled = self.now;
                 self.notices.clear(|p| matches!(p, Problem::EngineCrashed));
             }
         }
 
-        let wanted = self.state.sound.as_ref().map(|s| Cast { voice: s.voice.clone(), spec: self.spec() });
         let coming = self.live.preparing.as_ref().map(|p| p.0.clone()).or_else(|| self.live.ready.as_deref().map(cast_of)).or_else(|| self.live.playing.clone());
-        self.state.live.loading = wanted.as_ref().filter(|w| self.live.playing.as_ref() != Some(w) && self.live.failed.as_ref() != Some(w)).map(|w| w.voice.clone());
+        let waits = !self.live.broken && (self.live.running || self.live.ready.is_none());
+        self.state.live.loading = wanted.as_ref().filter(|w| waits && self.live.playing.as_ref() != Some(w) && self.live.failed.as_ref() != Some(w)).map(|w| w.voice.clone());
         self.state.live.voice = self.live.playing.as_ref().map(|c| c.voice.clone());
-        let Some(cast) = wanted else { return };
-        if coming.as_ref() == Some(&cast) || self.live.preparing.is_some() || self.live.failed.as_ref() == Some(&cast) || self.live.broken {
+        let e = &self.live;
+        let next = wanted.filter(|c| coming.as_ref() != Some(c) && e.preparing.is_none() && e.failed.as_ref() != Some(c) && !e.broken);
+        let Some((cast, voice)) = next.and_then(|c| self.voice(&c.voice).map(|v| (c, v))) else {
+            unwanted.into_iter().for_each(|p| self.keep_or_free(p));
             return;
-        }
-        let Some(voice) = self.voice(&cast.voice) else { return };
-        // A prepared engine that is no longer wanted is as good as a spare one.
-        let spare = self.live.ready.take().or_else(|| self.live.spare.take());
+        };
+        let spare = unwanted.or_else(|| self.live.spare.take());
         let (studio, health, params, key, c) = (self.cfg.studio.clone(), self.live.health.clone(), self.wanted_params(), cast.clone(), cast.clone());
         let job = self.spawn("prepare voice", move |_| Ok(prepare(&*studio, spare, &c, &voice, params, health)?), move |app, r| app.prepared(cast, r));
         self.live.preparing = Some((key, job));
@@ -479,10 +511,17 @@ impl App {
                     JobError::Voice(VoiceError::Model(why)) => Problem::ModelDamaged(why),
                     e => Problem::VoiceFailed { voice: cast.voice.clone(), name, why: e.to_string() },
                 });
+                if cast.spec.step > 0 {
+                    // Not again at the next dropout.
+                    self.live.most_steps = Some(cast.spec.step - 1);
+                }
                 self.live.failed = Some(cast);
-                // The previous voice goes on; show it as the chosen one again.
-                if let Some(c) = self.live.playing.clone().filter(|c| c.spec == self.spec()) {
-                    self.set_sound(c.voice);
+                // The previous voice goes on as it was; show it as the chosen one again.
+                if let Some(c) = self.live.playing.clone() {
+                    (self.state.quality.now, self.state.live.step) = (c.spec.quality, c.spec.step);
+                    if self.voice(&c.voice).is_some() {
+                        self.set_sound(c.voice);
+                    }
                 }
             }
             Err(_) => {}
@@ -555,12 +594,17 @@ impl App {
         let t = &s.tuning;
         if !self.live.colour_busy {
             let old = &self.live.colour;
-            if !same_blocks(t, old) {
+            let sent = if !same_blocks(t, old) {
                 self.live.colour_busy = self.live.send(ToGraph::Colour(colour(t)));
+                self.live.colour_busy
             } else if t.shape != old.shape || t.character != old.character {
-                self.live.send(ToGraph::Adjust(t.shape, t.character.as_ref().map_or(0.0, |c| c.amount)));
+                self.live.send(ToGraph::Adjust(t.shape, t.character.as_ref().map_or(0.0, |c| c.amount)))
+            } else {
+                true
+            };
+            if sent {
+                self.live.colour = t.clone();
             }
-            self.live.colour = t.clone();
         }
         // The user's adjustments apply at once. The automatic part changes only between phrases, see
         // `follow_pitch`.
@@ -573,7 +617,12 @@ impl App {
     // ---- hearing oneself --------------------------------------------------------------------------
 
     fn judge_hearing(&mut self) {
-        let device = self.devices.behind(&self.state.devices.headphones, Direction::Output).map(|d| (d.uid.clone(), d.name.clone(), self.devices.is_private(d)));
+        let device = self.devices.listening(&self.state.devices.headphones).ok().map(|d| (d.uid.clone(), d.name.clone(), self.devices.is_private(d)));
+        let uid = device.as_ref().map(|d| d.0.clone());
+        if self.live.listens_to != uid {
+            self.live.listens_to = uid;
+            self.live.anyway = false;
+        }
         self.state.devices.headphones_now = device.as_ref().map(|d| d.1.clone());
         let private = device.as_ref().filter(|d| d.2).map(|d| d.1.clone());
         // Headphones that disappear must not hand the sound to the speakers.
@@ -588,8 +637,6 @@ impl App {
             if private.is_some() {
                 self.notices.clear(|p| matches!(p, Problem::HeadphonesLost(_) | Problem::HearNeedsHeadphones { .. }));
             }
-            // What the user allowed was about the other device.
-            self.live.anyway &= self.live.had_private.is_none() && private.is_none();
             self.live.had_private = private;
         }
         self.state.live.hear = match device {
@@ -624,12 +671,13 @@ impl App {
         let reading = self.state.reading.is_some();
         let sending = self.state.live.on && !reading;
         let allowed = !self.live.denied && !matches!(self.devices.permission, Permission::NotAsked | Permission::Denied);
-        let input = (self.state.live.on || reading || self.state.recording.is_some()) && allowed;
+        let input = (self.state.live.on || reading || self.state.recording.is_some() || self.state.checking) && allowed;
         let hears = matches!(self.state.live.hear, Hear::Checking | Hear::On | Hear::Late);
         // Pads need the headphones too. Keeping them open saves the wait at every pad.
         let monitor = !reading && (hears || (sending && !self.state.board.pads.is_empty() && self.state.board.volumes.me > 0.0));
-        let headphones = match &self.state.devices.headphones {
-            Choice::Device { uid, .. } if self.devices.find(uid).is_some() => Route::Uid(uid.clone()),
+        let headphones = match (&self.state.devices.headphones, self.devices.listening(&self.state.devices.headphones)) {
+            (_, Err(_)) => Route::Off,
+            (Choice::Device { uid, .. }, Ok(d)) if d.uid == *uid => Route::Uid(uid.clone()),
             _ => Route::Default,
         };
         let routes = [self.microphone_route(), if sending { self.cable_route() } else { Route::Off }, if monitor { headphones } else { Route::Off }];
@@ -638,14 +686,22 @@ impl App {
         if !input {
             self.keep_gain();
         }
-        let e = &mut self.live;
-        let Some(s) = &mut e.session else {
+        if self.live.session.is_none() {
             if input {
-                self.notices.raise(Problem::OutputFailed("The system's audio could not be reached.".into()), self.now);
-                self.state.live.on = false;
+                self.raise(Problem::OutputFailed("The system's audio could not be reached.".into()));
+                let was_on = self.state.live.on;
+                self.power(false);
+                self.live.interrupted = was_on;
+                // Without the system's audio neither can go on.
+                self.record(false);
+                if let Some(r) = self.state.reading.as_ref().map(|r| r.purpose) {
+                    if r == ReadFor::Welcome { self.stop_reading() } else { self.clone_cancel() }
+                }
             }
             return;
-        };
+        }
+        let e = &mut self.live;
+        let Some(s) = &mut e.session else { return };
         if input && !e.running {
             // The switches must be right before the first sound.
             let c = &e.link.controls;
@@ -729,12 +785,8 @@ impl App {
     // ---- health -----------------------------------------------------------------------------------
 
     fn watch_health(&mut self) {
-        let e = &mut self.live;
-        let faults = e.health.faults.load(Relaxed);
-        if faults != e.faults {
-            e.faults = faults;
-            // The engine is silent now. Replace it, whatever state it is in.
-            self.live.spare = None;
+        if self.live.playing.is_some() && self.live.playing_failed.load(Relaxed) {
+            // The engine is silent now. Replace it.
             self.crashed();
         }
         let e = &mut self.live;
@@ -744,6 +796,7 @@ impl App {
         let zeros = s.capture().zero_run.load(Relaxed) as f64;
         let input = s.input_stream().map(|(i, _)| (i.name.clone(), i.rate));
         let dead = input.as_ref().is_some_and(|(_, rate)| zeros / rate > crate::coach::DEAD_SECONDS as f64);
+        e.silence = dead;
         let missing = input.is_none() && !e.denied && self.now - e.settled > 0.5;
         let name = input.map(|i| i.0);
         self.state.devices.microphone_now.clone_from(&name);
@@ -793,7 +846,12 @@ impl App {
 
     fn describe(&mut self) {
         let e = &self.live;
-        let Some(s) = e.session.as_ref() else { return };
+        let Some(s) = e.session.as_ref() else {
+            let l = &mut self.state.live;
+            (l.silent, l.delay_ms, l.hear_ms, l.load) = (None, None, None, 0);
+            self.state.devices.microphone_now = None;
+            return;
+        };
         let inside = e.link.meters.latency.load(Relaxed) as f64 / 48_000.0;
         // The number wanders by fractions of a millisecond; show steady ones.
         let ms = |slot, shown: Option<u32>| {
@@ -806,25 +864,27 @@ impl App {
         let keep = |slot, old: Option<u32>| if s.output_stream(slot).is_none() || !e.running { None } else { ms(slot, old).or(old) };
         l.delay_ms = keep(Slot::VirtualMic, l.delay_ms);
         l.hear_ms = keep(Slot::Monitor, l.hear_ms);
-        let load = 100.0 * e.health.load();
-        if (load - l.load as f32).abs() > 2.0 {
+        let load = if e.running { 100.0 * e.health.load() } else { 0.0 };
+        if (load - l.load as f32).abs() > 2.0 || load == 0.0 {
             l.load = load.round() as u32;
         }
+        // The user's own voice needs no engine.
+        let needs = !l.as_me;
         l.silent = if !l.on {
             None
-        } else if e.broken || (e.playing.is_none() && e.failed.is_some()) {
+        } else if needs && (e.broken || (e.playing.is_none() && e.failed.is_some())) {
             Some(Silent::Fault)
-        } else if self.notices.has(|p| matches!(p, Problem::MicDead(_))) {
+        } else if e.silence {
             Some(Silent::DeadMicrophone)
         } else if s.input_stream().is_none() && (e.denied || self.now - e.settled > 0.5) {
             Some(Silent::NoMicrophone)
-        } else if self.state.sound.is_none() {
+        } else if needs && self.state.sound.is_none() {
             Some(Silent::NoVoice)
         } else if !matches!(self.state.setup, MicSetup::Ready { .. } | MicSetup::Outdated { .. }) {
             Some(Silent::NoVirtualMic)
         } else if l.muted {
             Some(Silent::Muted)
-        } else if e.playing.is_none() || !playing(Slot::VirtualMic) {
+        } else if (needs && e.playing.is_none()) || !playing(Slot::VirtualMic) {
             Some(Silent::Starting)
         } else {
             None

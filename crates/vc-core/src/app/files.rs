@@ -7,7 +7,6 @@ use crate::{
     notice::Problem,
     render::{Pool, render},
     state::{FileItem, Progress, Sound},
-    store,
 };
 use std::path::PathBuf;
 
@@ -96,11 +95,8 @@ impl App {
             let audio = codec::read(&f.source, |p| job.go_on(0.05 * p))?;
             // The speaker may be anybody, so without enough speech there is no pitch to assume.
             let y = render(&*studio, &engines, &audio, &voice, &f.sound, cleanup, None, job)?;
-            std::fs::create_dir_all(&out)?;
             let stem = f.source.file_stem().unwrap_or_default().to_string_lossy();
-            let path = store::free_name(&out, &format!("{stem} - {}", voice.info.name), f.format.extension());
-            codec::write(&path, &y, f.format, true)?;
-            Ok(path)
+            Ok(codec::export(&out, &format!("{stem} - {}", voice.info.name), &y, f.format, true)?)
         };
         let job = self.spawn("convert file", work, move |app, r| {
             app.files.job = None;

@@ -54,11 +54,15 @@ pub fn params(speaker: Option<PitchRange>, voice: &Voice, sound: &Sound) -> Para
 /// the recording is too short to tell.
 #[allow(clippy::too_many_arguments)]
 pub fn render(studio: &dyn Studio, pool: &Pool, audio: &Audio, voice: &Voice, sound: &Sound, cleanup: Cleanup, user: Option<PitchRange>, job: &Job) -> Result<Vec<f32>, JobError> {
+    // Every step can take minutes for a long recording, so every step can be stopped.
+    let step = |from: f32, to: f32| move |p: f32| job.go_on(from + (to - from) * p);
+    let on = |ok: bool| if ok { Ok(()) } else { Err(JobError::Cancelled) };
     let mut x = convert(&audio.samples, audio.rate, RATE);
     let len = x.len();
-    let speaker = pitch::of(&x).or(user);
-    chain::run_all(&mut chain::clean(cleanup, 0.0, BLOCK), &mut x, BLOCK);
-    let mut progress = |p: f32| if job.go_on(0.05 + 0.9 * p) { ControlFlow::Continue(()) } else { ControlFlow::Break(()) };
+    let speaker = pitch::while_on(&x, step(0.05, 0.1)).or(user);
+    on(chain::run_while(&mut chain::clean(cleanup, 0.0, BLOCK), &mut x, BLOCK, step(0.1, 0.3)))?;
+    let go_on = step(0.3, 0.9);
+    let mut progress = |p: f32| if go_on(p) { ControlFlow::Continue(()) } else { ControlFlow::Break(()) };
     let spare = pool.idle().pop();
     let mut engine = spare.map_or_else(|| studio.file(), Ok)?;
     // After an error the engine may be in any state, so it is not used again.
@@ -67,11 +71,9 @@ pub fn render(studio: &dyn Studio, pool: &Pool, audio: &Audio, voice: &Voice, so
     let mut y = convert(&made.audio, made.rate, RATE);
     // Resampling back and forth may round to one sample more or less.
     y.resize(len, 0.0);
-    chain::run_all(&mut Colour::new(sound.tuning.shape, sound.tuning.character.as_ref(), BLOCK), &mut y, BLOCK);
+    on(chain::run_while(&mut Colour::new(sound.tuning.shape, sound.tuning.character.as_ref(), BLOCK), &mut y, BLOCK, step(0.9, 0.95)))?;
     chain::run_all(&mut DeEsser::new(), &mut y, BLOCK);
     to_loudness(&mut y, FILE_LUFS);
-    if !job.go_on(1.0) {
-        return Err(JobError::Cancelled);
-    }
+    on(job.go_on(1.0))?;
     Ok(y)
 }

@@ -67,6 +67,13 @@ pub struct Query {
     pub sort: Sort,
 }
 
+pub(crate) const DRAFT: &str = "draft";
+
+/// Whether this is a blend that is only being tried. It is in no list, and gone when the app starts next.
+pub fn is_draft(id: &VoiceId) -> bool {
+    id.0.starts_with(DRAFT)
+}
+
 pub struct Personal<'a> {
     pub pitch: Option<PitchRange>,
     pub favourites: &'a [VoiceId],

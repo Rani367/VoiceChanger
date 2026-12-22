@@ -24,8 +24,13 @@ const MOST: f32 = 30.0;
 /// The recordings and the person who agreed must have about the same pitch, semitones.
 const SAME_PERSON: f32 = 5.0;
 
+/// Voices of a blend with their weights.
+type Weighted = Vec<(Arc<Voice>, f32)>;
+
 /// The part of a clone in progress that nobody needs to see.
 pub(super) struct CloneRun {
+    /// Jobs of a clone that was cancelled must not reach the next one.
+    id: u64,
     /// Speech for the voice at [`RATE`]. The consent comes first.
     audio: Vec<f32>,
     consent: Vec<f32>,
@@ -37,7 +42,7 @@ impl App {
     // ---- library ----------------------------------------------------------------------------------
 
     pub(super) fn voice(&self, id: &VoiceId) -> Option<Arc<Voice>> {
-        self.state.library.voices.iter().find(|v| v.info.id == *id).cloned()
+        self.state.library.voices.iter().chain(&self.draft.1).find(|v| v.info.id == *id).cloned()
     }
 
     fn own_voices(&self) -> PathBuf {
@@ -47,10 +52,13 @@ impl App {
     pub(super) fn load_library(&mut self) {
         let mut all = self.cfg.studio.voices().to_vec();
         for entry in std::fs::read_dir(self.own_voices()).into_iter().flatten().flatten() {
-            let path = entry.path().join("voice.json");
-            match store::load_json::<Voice>(&path) {
-                Ok(v) => all.push(Arc::new(v)),
-                Err(e) => self.raise(Problem::Unusable { name: file_name(&entry.path()), why: e.to_string() }),
+            let folder = file_name(&entry.path());
+            // A voice is deleted with its folder, so it must not name another one.
+            let own = |v: &Voice| *v.info.id.0 == *folder && Self::is_own(v) && pitch::sane(&v.info.pitch) && all.iter().all(|o| o.info.id != v.info.id);
+            match store::load_json::<Voice>(&entry.path().join("voice.json")) {
+                Ok(v) if own(&v) => all.push(Arc::new(v)),
+                Ok(_) => self.raise(Problem::Unusable { name: folder, why: "It is not a voice made in this app.".into() }),
+                Err(e) => self.raise(Problem::Unusable { name: folder, why: e.to_string() }),
             }
         }
         self.state.library.voices = all.into();
@@ -115,9 +123,7 @@ impl App {
     pub(super) fn tune(&mut self, f: impl FnOnce(&mut Tuning)) {
         let Some(s) = &mut self.state.sound else { return };
         f(&mut s.tuning);
-        if let Some(Character { amount, .. }) = &mut s.tuning.character {
-            *amount = amount.clamp(0.0, 1.0);
-        }
+        s.tuning = s.tuning.clone().sane();
         if s.tuning == Tuning::default() {
             self.tunings.remove(&s.voice);
         } else {
@@ -160,7 +166,7 @@ impl App {
         let folder = self.own_voices().join(&*v.info.id.0);
         let v = Arc::new(v);
         let copy = v.clone();
-        self.spawn(
+        self.store(
             "store voice",
             move |_| {
                 std::fs::create_dir_all(&folder)?;
@@ -175,11 +181,13 @@ impl App {
         self.refresh_library();
     }
 
-    pub(super) fn blend(&mut self, parts: Vec<(VoiceId, f32)>, name: String) {
-        let parts: Vec<(Arc<Voice>, f32)> = parts.into_iter().filter(|p| p.1 > 0.0).filter_map(|(id, w)| Some((self.voice(&id)?, w))).collect();
+    /// The voices of a blend with their weights, and what is known about the result.
+    fn mix(&mut self, parts: Vec<(VoiceId, f32)>, name: String, kind: &str) -> Option<(Weighted, VoiceInfo)> {
+        let parts: Weighted = parts.into_iter().filter(|p| p.1 > 0.0).filter_map(|(id, w)| Some((self.voice(&id)?, w))).collect();
         let sum: f32 = parts.iter().map(|p| p.1).sum();
         if parts.len() < 2 || !sum.is_finite() {
-            return self.raise(Problem::CannotDo("Pick at least two voices to blend".into()));
+            self.raise(Problem::CannotDo("Pick at least two voices to blend".into()));
+            return None;
         }
         // Pitch is heard in octaves, so it blends there.
         let mix = |f: fn(PitchRange) -> f32| parts.iter().map(|(v, w)| f(v.info.pitch).log2() * w / sum).sum::<f32>().exp2();
@@ -193,12 +201,43 @@ impl App {
             all.join("; ")
         };
         let info = VoiceInfo {
-            id: Self::new_id("blend"), name, tagline: "Your blend".into(), about: format!("A blend of {}.", names.join(" and ")),
+            id: Self::new_id(kind), name, tagline: "Your blend".into(), about: format!("A blend of {}.", names.join(" and ")),
             presents: main.filter(|_| same).map_or(Presents::Between, |m| m.presents), accent: main.map_or(String::new(), |m| m.accent.clone()), kind: Kind::Blended,
             pitch: PitchRange { low: mix(|p| p.low), median: mix(|p| p.median), high: mix(|p| p.high) },
             traits: Traits { breath: mean(|t| t.breath), grit: mean(|t| t.grit), brightness: mean(|t| t.brightness) },
             provenance: Provenance { source: every(|p| &p.source), license: every(|p| &p.license), attribution: every(|p| &p.attribution), consent: every(|p| &p.consent) },
         };
+        Some((parts, info))
+    }
+
+    /// Converts the first take to a blend that is in no list, and plays it from where the last one is.
+    pub(super) fn try_blend(&mut self, parts: Vec<(VoiceId, f32)>) {
+        self.draft.0 += 1;
+        if parts.is_empty() {
+            self.draft.1 = None;
+            return self.forget_drafts();
+        }
+        let Some((parts, info)) = self.mix(parts, String::new(), library::DRAFT) else { return };
+        let (studio, number) = (self.cfg.studio.clone(), self.draft.0);
+        self.spawn("try blend", move |_| Ok(studio.blend(&parts, info)?), move |app, r| {
+            // Only the newest one counts.
+            if app.draft.0 != number {
+                return;
+            }
+            match r {
+                Ok(v) => {
+                    let id = v.info.id.clone();
+                    app.cancel_drafts();
+                    app.draft.1 = Some(Arc::new(v));
+                    app.preview(id);
+                }
+                Err(e) => app.raise(Problem::CannotDo(format!("These voices cannot be blended: {e}"))),
+            }
+        });
+    }
+
+    pub(super) fn blend(&mut self, parts: Vec<(VoiceId, f32)>, name: String) {
+        let Some((parts, info)) = self.mix(parts, name, "blend") else { return };
         let studio = self.cfg.studio.clone();
         self.spawn("blend", move |_| Ok(studio.blend(&parts, info)?), |app, r| match r {
             Ok(v) => app.keep_voice(v, None),
@@ -237,14 +276,14 @@ impl App {
             }
         }
         let folder = self.own_voices().join(&*id.0);
-        self.spawn("delete voice", move |_| Ok(std::fs::remove_dir_all(folder)?), |app, r| app.saved_or(r.err()));
+        self.store("delete voice", move |_| Ok(std::fs::remove_dir_all(folder)?), |app, r| app.saved_or(r.err()));
     }
 
     // ---- cloning ----------------------------------------------------------------------------------
 
     pub(super) fn clone_start(&mut self, name: String, whose: Whose) {
         let phrase = phrases::consent();
-        self.clone = Some(CloneRun { audio: Vec::new(), consent: Vec::new(), pitch: None, phrase: phrase.clone() });
+        self.clone = Some(CloneRun { id: store::random(), audio: Vec::new(), consent: Vec::new(), pitch: None, phrase: phrase.clone() });
         self.state.cloning = Some(Cloning { name, whose, stage: CloneStage::Consent { phrase: phrase.clone() }, speech: 0.0, needed: LEAST });
         self.start_reading(ReadFor::Consent, phrase);
     }
@@ -257,11 +296,14 @@ impl App {
         }
     }
 
-    fn agreed(&self) -> bool {
-        self.clone.as_ref().is_some_and(|c| !c.consent.is_empty())
+    fn making(&self) -> bool {
+        self.state.cloning.as_ref().is_some_and(|c| c.stage == CloneStage::Making)
     }
 
     pub(super) fn clone_more(&mut self) {
+        if self.making() {
+            return;
+        }
         match &self.clone {
             // A refused phrase is read again, with new words.
             Some(c) if c.consent.is_empty() => {
@@ -295,13 +337,20 @@ impl App {
             return self.stage(CloneStage::Refused(why.into()));
         }
         if purpose == ReadFor::Consent {
-            run.consent.clone_from(&audio);
             run.pitch = pitch::of(&audio);
+            if run.pitch.is_none() {
+                // Other recordings could not be compared with it.
+                return self.stage(CloneStage::Refused("Read the sentence in your normal voice, not in a whisper.".into()));
+            }
+            run.consent.clone_from(&audio);
         }
         self.clone_add(audio);
     }
 
     fn clone_add(&mut self, audio: Vec<f32>) {
+        if self.making() {
+            return;
+        }
         let Some(run) = &mut self.clone else { return };
         run.audio.extend(audio);
         run.audio.truncate((MOST * RATE as f32) as usize);
@@ -312,9 +361,7 @@ impl App {
     }
 
     pub(super) fn clone_add_file(&mut self, path: PathBuf) {
-        if !self.agreed() {
-            return;
-        }
+        let Some(id) = self.clone.as_ref().filter(|c| !c.consent.is_empty()).map(|c| c.id) else { return };
         let name = file_name(&path);
         let work = move |job: &crate::jobs::Job| {
             if codec::is_synthetic(&path)? {
@@ -322,23 +369,25 @@ impl App {
             }
             let a = codec::read(&path, |p| job.go_on(p))?;
             let x = convert(&a.samples, a.rate, RATE);
-            Ok(Ok(x[crate::coach::trim(&x)].to_vec()))
+            let x = x[crate::coach::trim(&x)].to_vec();
+            let speaker = pitch::of(&x);
+            Ok(Ok((x, speaker)))
         };
         self.spawn("read sample", work, move |app, r| {
             let unusable = |app: &mut App, why: String| app.raise(Problem::Unusable { name, why });
-            let x = match r {
+            let (x, speaker) = match r {
                 Ok(Ok(x)) => x,
                 Ok(Err(why)) => return unusable(app, why.into()),
                 Err(JobError::Cancelled) => return,
                 Err(e) => return unusable(app, e.to_string()),
             };
-            let Some(consent) = app.clone.as_ref().map(|c| c.pitch) else { return };
-            match (consent, pitch::of(&x)) {
-                (_, None) => unusable(app, "It needs at least three seconds of clear speech.".into()),
-                (Some(a), Some(b)) if (12.0 * (a.median / b.median).log2()).abs() > SAME_PERSON => {
+            let Some(consent) = app.clone.as_ref().filter(|c| c.id == id).and_then(|c| c.pitch) else { return };
+            match speaker {
+                None => unusable(app, "It needs at least three seconds of clear speech.".into()),
+                Some(b) if (12.0 * (consent.median / b.median).log2()).abs() > SAME_PERSON => {
                     unusable(app, "It sounds like another person than the one who read the phrase.".into());
                 }
-                _ => app.clone_add(x),
+                Some(_) => app.clone_add(x),
             }
         });
     }
@@ -352,7 +401,7 @@ impl App {
             Whose::Mine => "The user's own voice",
             Whose::TheirsWithConsent => "Someone who agreed in person",
         };
-        let (audio, consent) = (run.audio.clone(), run.consent.clone());
+        let (id, audio, consent) = (run.id, run.audio.clone(), run.consent.clone());
         let info = VoiceInfo {
             id: Self::new_id("clone"), name: c.name.clone(), tagline: "Your clone".into(), about: "Made on this computer from a recording.".into(),
             presents: Presents::Between, accent: String::new(), kind: Kind::Cloned, pitch: PitchRange { low: 100.0, median: 130.0, high: 180.0 },
@@ -363,6 +412,9 @@ impl App {
             },
         };
         self.stage(CloneStage::Making);
+        if self.state.reading.as_ref().is_some_and(|r| r.purpose != ReadFor::Welcome) {
+            self.stop_reading();
+        }
         let studio = self.cfg.studio.clone();
         let work = move |_: &crate::jobs::Job| {
             let mut info = info;
@@ -377,7 +429,7 @@ impl App {
             Ok(studio.clone_voice(&audio, RATE, info)?)
         };
         self.spawn("clone", work, move |app, r| {
-            if app.clone.is_none() {
+            if app.clone.as_ref().is_none_or(|c| c.id != id) {
                 return;
             }
             match r {

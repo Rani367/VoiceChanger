@@ -178,68 +178,10 @@ fn a_crashed_engine_is_replaced() {
     r.until("asked for", |s| s.live.silent.is_none());
 }
 
-/// Hardware whose audio worker can die, and that can be missing altogether.
-struct Fragile {
-    sim: vc_audio::sim::SimBackend,
-    dead: Arc<AtomicBool>,
-    missing: Arc<AtomicBool>,
-}
-
-struct FragileWorker(Box<dyn Worker>, Arc<AtomicBool>);
-
-impl Worker for FragileWorker {
-    fn waker(&self) -> Waker {
-        self.0.waker()
-    }
-    fn failed(&self) -> bool {
-        self.1.load(Relaxed)
-    }
-}
-
-impl Backend for Fragile {
-    fn now(&self) -> f64 {
-        self.sim.now()
-    }
-    fn sleep(&self, d: std::time::Duration) {
-        self.sim.sleep(d)
-    }
-    fn devices(&self) -> Result<Vec<DeviceInfo>> {
-        self.sim.devices()
-    }
-    fn device(&self, uid: &str) -> Result<DeviceInfo> {
-        self.sim.device(uid)
-    }
-    fn default_device(&self, d: Direction) -> Result<Option<String>> {
-        self.sim.default_device(d)
-    }
-    fn open_input(&self, cfg: &StreamConfig, make: MakeInput<'_>) -> Result<Box<dyn Stream>> {
-        self.sim.open_input(cfg, make)
-    }
-    fn open_output(&self, cfg: &StreamConfig, make: MakeOutput<'_>) -> Result<Box<dyn Stream>> {
-        self.sim.open_output(cfg, make)
-    }
-    fn spawn_worker(&self, name: &str, period: f64, work: Box<dyn Work>) -> Result<Box<dyn Worker>> {
-        if self.missing.load(Relaxed) {
-            return Err(AudioError::Os("audio service", -1));
-        }
-        self.dead.store(false, Relaxed);
-        Ok(Box::new(FragileWorker(self.sim.spawn_worker(name, period, work)?, self.dead.clone())))
-    }
-    fn events(&self) -> Result<std::sync::mpsc::Receiver<DeviceEvent>> {
-        self.sim.events()
-    }
-}
-
 /// The audio thread itself dies, or the system's audio is not there when the app starts.
 #[test]
 fn the_audio_thread_is_replaced() {
-    let (dead, missing) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
-    let studio = ToneStudio::default();
-    let knobs = studio.knobs.clone();
-    let (d, m) = (dead.clone(), missing.clone());
-    let mut r = Rig::on(Arc::new(Scratch::new("fragile")), Arc::new(studio), knobs, |sim| Arc::new(Fragile { sim, dead: d, missing: m }));
-    r.sim.plug(sink());
-    r.sim.plug(output(PHONES));
+    let (mut r, Faults { dead, missing, .. }) = Rig::fragile(true);
     r.say(hum(60));
     r.send(Choose(voice(3)));
     r.send(Power(true));

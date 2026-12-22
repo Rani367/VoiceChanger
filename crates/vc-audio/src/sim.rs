@@ -7,6 +7,7 @@
 use crate::backend::*;
 use std::{
     collections::HashMap,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering::*},
@@ -121,6 +122,7 @@ struct SimStream {
 struct SimWorker {
     work: Option<Box<dyn Work>>,
     pending: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
     /// Start or finish of a computation.
     at: Option<(f64, bool)>,
     jitter: Jitter,
@@ -136,6 +138,7 @@ struct State {
     listeners: HashMap<String, Option<Listener>>,
     streams: Vec<SimStream>,
     workers: HashMap<u64, SimWorker>,
+    crashed: usize,
     cost: Option<Cost>,
     subscribers: Vec<Sender<DeviceEvent>>,
     next_id: u64,
@@ -273,11 +276,16 @@ impl SimBackend {
         let now = s.now;
         let mut rng = s.rng.take().unwrap();
         for w in s.workers.values_mut() {
-            if w.at.is_none() && w.pending.swap(false, Relaxed) {
+            if w.work.is_some() && w.at.is_none() && w.pending.swap(false, Relaxed) {
                 w.at = Some((now + w.jitter.draw(&mut rng), false));
             }
         }
         s.rng = Some(rng);
+    }
+
+    /// Workers whose work panicked. A test that does not expect one should look here.
+    pub fn crashed_workers(&self) -> usize {
+        self.state().crashed
     }
 
     fn run_worker(&self, id: u64) {
@@ -287,10 +295,19 @@ impl SimBackend {
             let f = w.at.take().unwrap().1;
             (w.work.take().unwrap(), f.then_some(s.now))
         };
-        if let Some(now) = finished {
-            work.publish(now);
-        }
-        let more = work.prepare();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(now) = finished {
+                work.publish(now);
+            }
+            work.prepare()
+        }));
+        // As on real systems, a worker that panicked never runs again.
+        let Ok(more) = result else {
+            let mut s = self.state();
+            s.crashed += 1;
+            s.workers.get(&id).inspect(|w| w.failed.store(true, Relaxed));
+            return;
+        };
         let mut s = self.state();
         let now = s.now;
         let cost = if more { s.cost.as_mut().map_or(0.0, |c| c(now)) } else { 0.0 };
@@ -434,6 +451,7 @@ struct WorkerHandle {
     sim: SimBackend,
     id: u64,
     pending: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
 }
 
 impl Worker for WorkerHandle {
@@ -442,7 +460,7 @@ impl Worker for WorkerHandle {
         Arc::new(move || p.store(true, Relaxed))
     }
     fn failed(&self) -> bool {
-        false
+        self.failed.load(Relaxed)
     }
 }
 
@@ -484,11 +502,11 @@ impl Backend for SimBackend {
         let mut s = self.state();
         let id = s.next_id;
         s.next_id += 1;
-        let pending = Arc::new(AtomicBool::new(false));
+        let (pending, failed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let jitter = Jitter { mean: 50e-6, spike_p: 0.0, spike_max: 0.0 };
-        s.workers.insert(id, SimWorker { work: Some(work), pending: pending.clone(), at: None, jitter });
+        s.workers.insert(id, SimWorker { work: Some(work), pending: pending.clone(), failed: failed.clone(), at: None, jitter });
         drop(s);
-        Ok(Box::new(WorkerHandle { sim: self.clone(), id, pending }))
+        Ok(Box::new(WorkerHandle { sim: self.clone(), id, pending, failed }))
     }
     fn events(&self) -> Result<Receiver<DeviceEvent>> {
         let (tx, rx) = channel();

@@ -2,7 +2,12 @@
 //!
 //! `vc-core` depends only on the types and traits here, never on a concrete engine.
 
+pub mod chatterbox;
+pub mod clone;
+pub mod library;
 pub mod mock;
+pub mod runtime;
+pub mod rvc;
 
 use serde::{Deserialize, Serialize};
 use std::{fmt, ops::ControlFlow, sync::Arc};
@@ -116,7 +121,8 @@ pub trait LiveEngine: Send {
     /// Takes effect smoothly within the next block. Must not allocate or stall noticeably.
     fn set_voice(&mut self, voice: &Arc<Voice>) -> Result<()>;
     fn set_params(&mut self, params: Params);
-    /// `output` arrives zeroed. On any internal fault leave it silent; never copy `input` to it.
+    /// `output` arrives zeroed. On any internal fault leave it silent; never copy `input` to it. An engine that
+    /// cannot go on panics: the caller drops it and builds a new one.
     fn process(&mut self, input: &[f32], output: &mut [f32]);
     fn reset(&mut self);
 }

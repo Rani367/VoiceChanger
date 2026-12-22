@@ -34,8 +34,12 @@ impl Rig {
     fn send(&self, m: ToGraph) {
         self.link.to.try_send(m).ok().unwrap();
     }
-    fn voice(&self, studio: &dyn Studio, i: usize) {
-        self.send(ToGraph::Voice { path: path(studio, &studio.voices()[i], &self.health), colour: colour(), overlap: true });
+    /// Returns the flag that says whether this engine has failed.
+    fn voice(&self, studio: &dyn Studio, i: usize) -> Arc<AtomicBool> {
+        let path = path(studio, &studio.voices()[i], &self.health);
+        let failed = path.failed.clone();
+        self.send(ToGraph::Voice { path, colour: colour(), overlap: true });
+        failed
     }
     fn feed(&mut self, x: &[f32]) {
         let (mut a, mut b) = ([0.0; HOP], [0.0; HOP]);
@@ -120,32 +124,30 @@ fn speaking_as_me_is_aligned_and_smooth() {
     assert!(voice > 0.99 && own > 0.99 && back > 0.99, "the same wave all the time: {voice} {own} {back}");
 }
 
-/// A panic and invalid numbers are short silences without clicks. After a panic the engine is not
-/// called again; after invalid numbers it goes on.
+/// After a panic or invalid numbers the engine is not called again: silence without a click, until
+/// there is another one.
 #[test]
 fn engine_faults_are_silent_and_smooth() {
     let studio = ToneStudio::default();
     let mut r = Rig::new();
-    r.voice(&studio, 3);
+    let mut failed = r.voice(&studio, 3);
     let hum: Vec<f32> = (0..48_000).map(|i| 0.3 * (i as f32 * 0.02).sin()).collect();
     r.feed(&hum);
     let steepest = |x: &[f32]| x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
     let honest = steepest(&r.others[20_000..]);
 
-    r.clear();
-    studio.knobs.not_a_number.store(true, Relaxed);
-    r.feed(&hum);
-    assert_eq!(r.health.faults.load(Relaxed), 1);
-    assert!(r.others.iter().all(|v| v.is_finite()) && steepest(&r.others) < 1.3 * honest);
-    assert!(share(&r.others[30_000..], ToneStudio::tone(3)) > 0.99, "goes on afterwards");
-
-    r.clear();
-    studio.knobs.panic.store(true, Relaxed);
-    r.feed(&hum);
-    r.feed(&hum);
-    assert_eq!(r.health.faults.load(Relaxed), 2);
-    assert!(steepest(&r.others) < 1.3 * honest);
-    assert!(r.others[10_000..].iter().all(|v| *v == 0.0), "silent, not the microphone");
+    for knob in [&studio.knobs.not_a_number, &studio.knobs.panic] {
+        r.clear();
+        assert!(!failed.load(Relaxed));
+        knob.store(true, Relaxed);
+        r.feed(&hum);
+        r.feed(&hum);
+        assert!(failed.load(Relaxed));
+        assert!(r.others.iter().all(|v| v.is_finite()) && steepest(&r.others) < 1.3 * honest);
+        assert!(r.others[10_000..].iter().all(|v| *v == 0.0), "silent, not the microphone");
+        failed = r.voice(&studio, 3);
+        r.feed(&hum);
+    }
 
     // A new engine takes over.
     r.clear();

@@ -2,8 +2,8 @@
 name: windows
 on:
   push:
-    branches: [main]
-    paths: ["crates/vc-dsp/**", "testdata/public-speech.txt", ".github/workflows/windows.yml"]
+    branches: [main, windows-core]
+    paths: ["crates/vc-core/**", "crates/vc-dsp/**", "testdata/public-speech.txt", ".github/workflows/windows.yml"]
   workflow_dispatch:
 concurrency:
   group: windows-${{ github.ref }}
@@ -31,10 +31,10 @@ jobs:
             if ($sha -ne 'None' -and (Get-FileHash $dest).Hash -ne $sha) { Write-Error "wrong content: $dest" }
           }
           if ((Get-ChildItem testdata/sources, models/voices/vctk -Filter *.wav).Count -lt 26) { throw "recordings are missing" }
-      - name: Test signal processing
+      - name: Test signal processing and app logic
         shell: pwsh
         run: |
-          cargo test --release -p vc-dsp --no-fail-fast -- --nocapture 2>&1 | Tee-Object -Variable said
+          cargo test --release -p vc-dsp -p vc-core --no-fail-fast -- --nocapture 2>&1 | Tee-Object -Variable said
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($said -match 'skipped|nothing tested') { throw "a test skipped itself, so it proved nothing" }
       - name: Cost per 10 ms of sound

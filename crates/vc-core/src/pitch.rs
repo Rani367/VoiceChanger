@@ -158,11 +158,49 @@ fn bin(hz: f32) -> usize {
     ((hz / BOTTOM).log2() * PER_OCTAVE).clamp(0.0, BINS as f32 - 1.0) as usize
 }
 
+/// Pitch of a recording that comes in pieces at [`RATE`].
+pub struct Listener {
+    meter: Meter,
+    profile: Profile,
+}
+
+impl Default for Listener {
+    fn default() -> Self {
+        // Nothing is forgotten: the beginning counts as much as the end.
+        Self { meter: Meter::default(), profile: Profile { keep: 1.0, ..Default::default() } }
+    }
+}
+
+impl Listener {
+    pub fn feed(&mut self, x: &[f32]) {
+        let profile = &mut self.profile;
+        self.meter.feed(x, |f| f.hz.into_iter().for_each(|hz| profile.add(hz)));
+    }
+    pub fn range(&self) -> Option<PitchRange> {
+        self.profile.range()
+    }
+}
+
 /// Pitch of a whole recording at [`RATE`].
 pub fn of(x: &[f32]) -> Option<PitchRange> {
-    let (mut meter, mut profile) = (Meter::default(), Profile { keep: 1.0, ..Default::default() });
-    meter.feed(x, |f| f.hz.into_iter().for_each(|hz| profile.add(hz)));
-    profile.range()
+    while_on(x, |_| true)
+}
+
+/// The same for as long as `go_on` allows. It gets 0..1.
+pub fn while_on(x: &[f32], mut go_on: impl FnMut(f32) -> bool) -> Option<PitchRange> {
+    let mut l = Listener::default();
+    for (i, part) in x.chunks(RATE as usize).enumerate() {
+        if !go_on((i * RATE as usize) as f32 / x.len() as f32) {
+            break;
+        }
+        l.feed(part);
+    }
+    l.range()
+}
+
+/// Whether these numbers can be a person's. Files may contain anything.
+pub fn sane(r: &PitchRange) -> bool {
+    40.0 <= r.low && r.low <= r.median && r.median <= r.high && r.high <= 1000.0
 }
 
 /// Largest shift ever applied, and the one from which a voice stops being a good match.

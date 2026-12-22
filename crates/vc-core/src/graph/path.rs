@@ -7,7 +7,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering::*},
+        atomic::{AtomicBool, AtomicU32, Ordering::*},
     },
     time::Instant,
 };
@@ -26,8 +26,6 @@ pub struct Spec {
 pub struct EngineHealth {
     /// Computing time per block over the length of the block: smoothed, as `f32` bits.
     load: AtomicU32,
-    /// Blocks that panicked or contained values that are not numbers.
-    pub faults: AtomicU64,
 }
 
 impl EngineHealth {
@@ -39,8 +37,8 @@ impl EngineHealth {
     }
 }
 
-/// Length of the ramps around a failed block.
-const MEND: usize = 240;
+/// Length of the ramp at the start of a failed block.
+const END: usize = 240;
 
 pub struct Path {
     engine: Box<dyn LiveEngine>,
@@ -55,10 +53,9 @@ pub struct Path {
     /// Zeros put in front, so that `out` never runs dry whatever the sizes.
     head: usize,
     last: f32,
-    /// The previous block failed: fade the next one in.
-    mend: bool,
-    /// It panicked. Never call it again.
-    dead: bool,
+    /// The engine panicked or made invalid numbers. It is never called again: silence until there is
+    /// another. Every engine has its own flag, because one that is just leaving may fail as well.
+    pub failed: Arc<AtomicBool>,
 }
 
 fn gcd(a: usize, b: usize) -> usize {
@@ -72,17 +69,17 @@ impl Path {
         let head = n - gcd(n, hop);
         let mut p = Self {
             engine, spec, voice, health, x: Vec::with_capacity(n), y: vec![0.0; n], out: VecDeque::with_capacity(2 * n + 2 * hop), head,
-            last: 0.0, mend: false, dead: false,
+            last: 0.0, failed: Arc::default(),
         };
         p.restart();
         p
     }
 
     pub fn into_engine(self) -> Option<Box<dyn LiveEngine>> {
-        (!self.dead).then_some(self.engine)
+        (!self.failed.load(Relaxed)).then_some(self.engine)
     }
     pub fn set_params(&mut self, p: Params) {
-        if !self.dead {
+        if !self.failed.load(Relaxed) {
             self.engine.set_params(p);
         }
     }
@@ -91,29 +88,20 @@ impl Path {
         self.x.clear();
         self.out.clear();
         self.out.extend(std::iter::repeat_n(0.0, self.head));
-        (self.last, self.mend) = (0.0, false);
+        self.last = 0.0;
     }
 
     fn convert(&mut self) {
         self.y.fill(0.0);
         let started = Instant::now();
-        let alive = !self.dead && catch_unwind(AssertUnwindSafe(|| self.engine.process(&self.x, &mut self.y))).is_ok();
+        let fine = !self.failed.load(Relaxed) && catch_unwind(AssertUnwindSafe(|| self.engine.process(&self.x, &mut self.y))).is_ok() && self.y.iter().all(|v| v.is_finite());
         self.health.measured(started.elapsed().as_secs_f32() * 48_000.0 / self.x.len() as f32);
-        if alive && self.y.iter().all(|v| v.is_finite()) {
-            if self.mend {
-                self.y.iter_mut().take(MEND).enumerate().for_each(|(i, v)| *v *= i as f32 / MEND as f32);
-                self.mend = false;
-            }
-        } else {
-            if !self.dead {
-                self.health.faults.fetch_add(1, Relaxed);
-            }
+        if !fine {
+            self.failed.store(true, Relaxed);
             // Let the last sample die away instead of cutting the wave, then silence.
             for (i, v) in self.y.iter_mut().enumerate() {
-                *v = self.last * (1.0 - i as f32 / MEND as f32).max(0.0);
+                *v = self.last * (1.0 - i as f32 / END as f32).max(0.0);
             }
-            self.mend = true;
-            self.dead |= !alive || catch_unwind(AssertUnwindSafe(|| self.engine.reset())).is_err();
         }
         self.last = self.y.last().copied().unwrap_or(0.0);
         self.out.extend(&self.y);
@@ -138,7 +126,9 @@ impl Stage for Path {
         self.engine.latency() + self.head
     }
     fn reset(&mut self) {
-        self.dead |= catch_unwind(AssertUnwindSafe(|| self.engine.reset())).is_err();
+        if !self.failed.load(Relaxed) && catch_unwind(AssertUnwindSafe(|| self.engine.reset())).is_err() {
+            self.failed.store(true, Relaxed);
+        }
         self.restart();
     }
 }

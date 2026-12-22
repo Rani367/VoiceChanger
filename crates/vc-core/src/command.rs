@@ -14,6 +14,9 @@ use vc_voice::{Quality, VoiceId};
 pub enum Command {
     // ---- live ----
     Power(bool),
+    /// Tries what failed once more: the microphone, the engine, the system's audio. Switches the power
+    /// on only when the failure had switched it off.
+    TryAgain,
     Mute(bool),
     /// `anyway` overrides the guard for speakers and long delays until the device changes.
     HearMyself { on: bool, anyway: bool },
@@ -48,6 +51,9 @@ pub enum Command {
     /// Plays the user's first take in this voice.
     Preview(VoiceId),
     Blend { parts: Vec<(VoiceId, f32)>, name: String },
+    /// Plays the user's first take in a blend that nobody has kept yet. The next one replaces it, going on at
+    /// the same place; an empty list forgets it. See [`crate::library::is_draft`].
+    TryBlend(Vec<(VoiceId, f32)>),
     RenameVoice(VoiceId, String),
     /// Only voices the user made.
     DeleteVoice(VoiceId),
@@ -70,6 +76,10 @@ pub enum Command {
     AddTake(PathBuf),
     Revoice(TakeId, Sound),
     CancelVersion(TakeId, usize),
+    /// Later versions move up by one.
+    DeleteVersion(TakeId, usize),
+    /// Plays and exports only this part, 0..1 of the whole. The recording itself stays as it is.
+    TrimTake(TakeId, Option<[f32; 2]>),
     RenameTake(TakeId, String),
     DeleteTake(TakeId),
     RestoreTake(TakeId),
@@ -97,11 +107,17 @@ pub enum Command {
     StopSounds,
     EditPad { id: u32, name: String, folder: String, volume: f32, looped: bool },
     DeletePad(u32),
+    /// Brings the pad back that was deleted last.
+    RestorePad,
+    /// To this place in the list.
+    MovePad { id: u32, to: usize },
     SetVolumes(Volumes),
 
     // ---- devices ----
     Microphone(Choice),
     Headphones(Choice),
+    /// Opens the microphone only to look at its level. Ends by itself after a minute.
+    CheckMicrophone(bool),
     /// The user says that nobody else hears this output, or takes that back.
     Private { uid: String, private: bool },
     /// Sends the voice into this output instead of our own virtual microphone. `None`: back to ours.
@@ -116,6 +132,10 @@ pub enum Command {
     ResetHotkeys,
     /// The system reports a global shortcut.
     Hotkey { action: HotAction, pressed: bool },
+
+    /// Switches everything off. When the app quits, it deletes takes, sounds, voices of one's own and
+    /// settings instead of saving them. Exported files stay.
+    Erase,
 
     // ---- notices ----
     /// Runs the action of a notice, unless it is a [`crate::Fix::App`].

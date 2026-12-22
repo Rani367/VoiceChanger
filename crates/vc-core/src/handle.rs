@@ -1,7 +1,15 @@
 //! The handle the user interface holds, and the control thread behind it.
 
-use crate::{app::App, command::Command, graph::Meters, state::State};
+use crate::{
+    app::App,
+    command::Command,
+    graph::Meters,
+    jobs::{Launch, threads},
+    notice::{Notice, Problem},
+    state::State,
+};
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -33,7 +41,8 @@ pub(crate) enum Msg {
 
 pub(crate) type Published = Arc<Mutex<Arc<State>>>;
 
-/// The running application. Dropping it fades the sound out, closes the devices and saves.
+/// The running application. Dropping it fades the sound out, closes the devices and saves. That waits for
+/// files that are being written, at most five seconds.
 pub struct Core {
     tx: Sender<Msg>,
     published: Published,
@@ -48,8 +57,10 @@ const IDLE: Duration = Duration::from_millis(200);
 impl Core {
     /// Returns at once; everything happens on a new thread.
     pub fn start(cfg: Config) -> Self {
-        let (mut core, stepper) = Self::prepare(cfg);
-        let body = move || {
+        let wake = cfg.wake.clone();
+        let (mut core, stepper) = Self::prepare(cfg, threads());
+        let published = core.published.clone();
+        let run = move || {
             let Stepper { start, rx } = stepper;
             let mut app = start();
             app.step();
@@ -70,21 +81,35 @@ impl Core {
             }
             app.quit();
         };
+        // A bug in here has ended the sound, because everything was dropped. Say so.
+        let body = move || {
+            if catch_unwind(AssertUnwindSafe(run)).is_err() {
+                let mut slot = published.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Arc::new(slot.crashed());
+                drop(slot);
+                wake();
+            }
+        };
         core.thread = std::thread::Builder::new().name("vc-core".into()).spawn(body).ok();
         core
     }
 
     /// For tests with simulated time: nothing happens until [`Manual::step`].
     pub fn manual(cfg: Config) -> (Self, Manual) {
-        let (core, Stepper { start, rx }) = Self::prepare(cfg);
+        Self::manual_with(cfg, threads())
+    }
+
+    /// The same, with jobs run by the test: in a chosen order, for example.
+    pub fn manual_with(cfg: Config, jobs: Launch) -> (Self, Manual) {
+        let (core, Stepper { start, rx }) = Self::prepare(cfg, jobs);
         (core, Manual { app: Some(start()), rx })
     }
 
-    fn prepare(cfg: Config) -> (Self, Stepper) {
+    fn prepare(cfg: Config, jobs: Launch) -> (Self, Stepper) {
         let (tx, rx) = channel();
         let (published, meters) = (Published::default(), Arc::new(Meters::default()));
         let core = Self { tx: tx.clone(), published: published.clone(), meters: meters.clone(), thread: None };
-        (core, Stepper { start: Box::new(move || App::new(cfg, tx, published, meters)), rx })
+        (core, Stepper { start: Box::new(move || App::new(cfg, tx, published, meters, jobs)), rx })
     }
 
     pub fn send(&self, c: Command) {
@@ -99,6 +124,18 @@ impl Core {
 
     pub fn meters(&self) -> &Arc<Meters> {
         &self.meters
+    }
+}
+
+impl State {
+    /// What remains after a crash of the control thread.
+    fn crashed(&self) -> Self {
+        let mut s = Self { revision: self.revision + 1, live: Default::default(), strip: Default::default(), reading: None, recording: None, checking: false, cloning: None, ..self.clone() };
+        s.player.playing = false;
+        s.devices.microphone_now = None;
+        let problem = Problem::CannotDo("Something went wrong inside the app. Please start it again.".into());
+        s.notices = vec![Notice { id: u64::MAX, problem }].into();
+        s
     }
 }
 
@@ -137,6 +174,7 @@ impl Manual {
     /// As closing the app does.
     pub fn quit(&mut self) {
         if let Some(mut a) = self.app.take() {
+            self.rx.try_iter().collect::<Vec<_>>().into_iter().for_each(|m| a.receive(m));
             a.quit();
         }
     }

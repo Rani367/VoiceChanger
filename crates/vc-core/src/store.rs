@@ -7,20 +7,32 @@ use std::{
     fs::{self, File},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 /// Replaces a file as a whole: after a crash either the old or the new content is there.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FileError> {
-    // Its own name, in case two threads write at once.
+    into_place(path, |part| {
+        let mut f = File::create(part)?;
+        f.write_all(bytes)?;
+        Ok(f.sync_all()?)
+    })
+}
+
+/// Lets `write` make a temporary file beside `path` and moves it there. Nothing is left of it when
+/// that fails.
+pub fn into_place(path: &Path, write: impl FnOnce(&Path) -> Result<(), FileError>) -> Result<(), FileError> {
     let part = path.with_extension(format!("{:016x}.tmp", random()));
-    let mut f = File::create(&part)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&part, path).inspect_err(|_| _ = fs::remove_file(&part))?;
-    Ok(())
+    // On Windows a virus scanner or the search index may hold the old file for a moment.
+    let settle = |tries: u32| match fs::rename(&part, path) {
+        Err(e) if tries < 5 && cfg!(windows) && e.kind() == ErrorKind::PermissionDenied => {
+            std::thread::sleep(std::time::Duration::from_millis(20 << tries));
+            None
+        }
+        r => Some(r),
+    };
+    let moved = write(&part).and_then(|()| Ok((0..=5).find_map(settle).unwrap_or(Ok(()))?));
+    moved.inspect_err(|_| _ = fs::remove_file(&part))
 }
 
 pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), FileError> {
@@ -49,25 +61,17 @@ pub enum Recovery {
 pub struct Versioned {
     path: PathBuf,
     version: u64,
-    /// Saves run on job threads and may overtake each other; the newest has to win.
-    newest: Arc<Mutex<u64>>,
 }
 
 impl Versioned {
     pub fn new(path: PathBuf, version: u64) -> Self {
-        Self { path, version, newest: Arc::default() }
+        Self { path, version }
     }
     fn backup(&self) -> PathBuf {
         self.path.with_extension("backup.json")
     }
 
-    /// `order` grows with every call; an older value than the one on disk is not written.
-    pub fn save<T: Serialize>(&self, order: u64, value: &T) -> Result<(), FileError> {
-        let mut newest = self.newest.lock().unwrap_or_else(|e| e.into_inner());
-        if order < *newest {
-            return Ok(());
-        }
-        *newest = order;
+    pub fn save<T: Serialize>(&self, value: &T) -> Result<(), FileError> {
         let mut v = serde_json::to_value(value).map_err(|e| FileError::Io(e.to_string()))?;
         v["version"] = self.version.into();
         // Only a readable file may replace the backup.
@@ -149,13 +153,31 @@ pub fn new_folder(parent: &Path, name: &str) -> Result<PathBuf, FileError> {
     unreachable!("folder numbers never end")
 }
 
-/// A name that is safe on both systems and not taken yet.
-pub fn free_name(folder: &Path, name: &str, extension: &str) -> PathBuf {
-    let clean: String = name.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '-' } else { c }).take(80).collect();
-    let clean = clean.trim_matches([' ', '.']);
-    let clean = if clean.is_empty() { "Voice" } else { clean };
-    let path = |n: usize| folder.join(if n == 1 { format!("{clean}.{extension}") } else { format!("{clean} {n}.{extension}") });
-    (1..).map(path).find(|p| !p.exists()).expect("numbers never end")
+/// Creates an empty file with a name that is safe on both systems and was not taken yet, so that no one
+/// else can take it before it is written.
+pub fn free_name(folder: &Path, name: &str, extension: &str) -> Result<PathBuf, FileError> {
+    let safe = |c: char| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '-' } else { c };
+    let clean: String = name.chars().map(safe).collect();
+    // File systems allow 255 bytes. An emoji has four or more.
+    let end = clean.char_indices().map(|(i, c)| i + c.len_utf8()).take_while(|e| *e <= 200).last().unwrap_or(0);
+    let clean = clean[..end].trim_matches([' ', '.']);
+    let (stem, rest) = clean.split_at(clean.find('.').unwrap_or(clean.len()));
+    let clean = match stem.trim_end().to_uppercase().as_str() {
+        "" => "Voice".into(),
+        // Devices of Windows, whatever comes behind the dot.
+        "CON" | "PRN" | "AUX" | "NUL" => format!("{stem}_{rest}"),
+        s if s.len() == 4 && (s.starts_with("COM") || s.starts_with("LPT")) && s.ends_with(|c: char| c.is_ascii_digit()) => format!("{stem}_{rest}"),
+        _ => clean.to_owned(),
+    };
+    for n in 1.. {
+        let p = folder.join(if n == 1 { format!("{clean}.{extension}") } else { format!("{clean} {n}.{extension}") });
+        match File::create_new(&p) {
+            // On Windows a folder with that name is a refusal.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists || p.exists() => {}
+            r => return r.map(|_| p).map_err(Into::into),
+        }
+    }
+    unreachable!("file numbers never end")
 }
 
 /// A folder for one test, removed at its end.
@@ -206,16 +228,15 @@ mod tests {
         let p = dir.path().join("settings.json");
         let v = Versioned::new(p.clone(), 1);
         assert_eq!(v.load::<S>(), (S::default(), None), "first start");
-        v.save(1, &set(1)).unwrap();
-        v.save(3, &set(2)).unwrap();
-        v.save(2, &set(9)).unwrap();
+        v.save(&set(1)).unwrap();
+        v.save(&set(2)).unwrap();
         assert_eq!(v.load::<S>(), (set(2), None));
 
         fs::write(&p, "{\"a\": 5, \"b\"").unwrap();
         let kept = p.with_extension("damaged.json");
         assert_eq!(v.load::<S>(), (set(1), Some(Recovery::Backup { kept: kept.clone() })));
         assert_eq!(fs::read(&kept).unwrap(), b"{\"a\": 5, \"b\"");
-        v.save(4, &set(3)).unwrap();
+        v.save(&set(3)).unwrap();
         assert_eq!(object(&v.backup()).unwrap()["a"], 1, "a damaged file never replaces the backup");
 
         fs::write(&p, r#"{"version": 1, "a": "many", "b": ["y"]}"#).unwrap();
@@ -240,11 +261,10 @@ mod tests {
     #[test]
     fn names_are_safe_and_free() {
         let dir = Scratch::new("names");
-        let first = free_name(dir.path(), "a/b: c?", "wav");
-        assert_eq!(first.file_name().unwrap(), "a-b- c-.wav");
-        fs::write(&first, "").unwrap();
-        assert_eq!(free_name(dir.path(), "a/b: c?", "wav").file_name().unwrap(), "a-b- c- 2.wav");
-        assert_eq!(free_name(dir.path(), " .. ", "wav").file_name().unwrap(), "Voice.wav");
+        let free = |name| free_name(dir.path(), name, "wav").unwrap().file_name().unwrap().to_owned();
+        assert_eq!(free("a/b: c?"), "a-b- c-.wav");
+        assert_eq!(free("a/b: c?"), "a-b- c- 2.wav");
+        assert_eq!(free(" .. "), "Voice.wav");
         assert_ne!(new_folder(dir.path(), "x").unwrap(), new_folder(dir.path(), "x").unwrap());
     }
 }
