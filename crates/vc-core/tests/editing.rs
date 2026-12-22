@@ -46,10 +46,10 @@ fn a_trimmed_take_plays_and_exports_only_its_part() {
     assert!((0.33..0.5).contains(&r.core.meters().position()));
     r.run(0.8);
     assert!(!r.state().player.playing);
-    // Another part while it plays.
+    // Another part at once, whether the take is still loading or already plays.
     r.send(Play(id.clone(), Side::Original));
-    r.run(0.1);
     r.send(TrimTake(id.clone(), Some([0.6, 2.0])));
+    r.until("plays", |s| s.player.playing);
     r.run(0.2);
     assert!((0.6..0.7).contains(&r.core.meters().position()), "{}", r.core.meters().position());
     r.send(Pause);

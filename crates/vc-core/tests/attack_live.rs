@@ -254,6 +254,8 @@ fn lights_do_not_lie_after_a_dismissal() {
     r.dead.store(true, Relaxed);
     r.sim.unplug(VIRTUAL_SINK_UID);
     r.send(Power(true));
+    // The voice loads on a real thread, which takes its time on a busy computer.
+    r.until("the voice is ready", |s| s.strip[1] == Light::Green);
     r.run(2.5);
     assert_eq!(r.state().strip, [Light::Red, Light::Green, Light::Red]);
     for n in r.state().notices.iter() {
