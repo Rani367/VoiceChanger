@@ -204,6 +204,24 @@ fn the_audio_thread_is_replaced() {
     r.until("the recording goes on", |s| s.takes.first().is_some_and(|t| t.seconds > 2.0));
 }
 
+/// A larger block takes seconds to load on a computer that is too slow already. The dropouts until
+/// then belong to the old block and must not count against the new one.
+#[test]
+fn a_larger_block_gets_a_fair_chance() {
+    let mut r = Rig::new();
+    r.say(hum(90));
+    r.go_live(3);
+    let knobs = r.knobs.clone();
+    r.sim.set_cost(Box::new(move |_| if knobs.block.load(Relaxed) <= 1920 { 0.0115 } else { 0.004 }));
+    r.knobs.hold(true);
+    r.until("a larger block is on its way", |s| s.live.step == 1);
+    r.run(6.0);
+    r.knobs.hold(false);
+    r.until("larger block", |s| s.live.loading.is_none() && s.live.voice.is_some());
+    r.run(5.0);
+    assert_eq!(r.state().live.step, 1, "it was made larger again although it keeps up");
+}
+
 /// The computer cannot keep up with small blocks: the block grows by one step, the user is told, and
 /// may go back.
 #[test]

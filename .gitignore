@@ -10,3 +10,5 @@ __pycache__/
 # Kept on this Mac only: abandoned prototypes, and recordings of real volunteers (fetch.py can restore them).
 /spikes
 /testdata/sources
+# Built by tools/onnxruntime (Mac) and the onnxruntime workflow (Windows).
+/vendor

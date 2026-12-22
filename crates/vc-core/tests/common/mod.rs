@@ -44,6 +44,8 @@ pub struct Rig {
     pub dead: Arc<AtomicBool>,
     /// Samples taken from any microphone so far.
     pub listened: Arc<AtomicUsize>,
+    /// The simulated clock waits for jobs. Off in a test that runs the jobs itself.
+    pub patient: bool,
     said: Said,
     others: Tape,
     phones: Tape,
@@ -114,7 +116,7 @@ impl Rig {
             wake: Arc::new(move || _ = w.fetch_add(1, Relaxed)),
         });
         let [others, phones, speakers] = tapes;
-        let r = Self { sim, core, manual, dir, knobs, wakes, marker, dead, listened: Arc::default(), said, others, phones, speakers };
+        let r = Self { sim, core, manual, dir, knobs, wakes, marker, dead, listened: Arc::default(), patient: true, said, others, phones, speakers };
         r.connect(MIC);
         // Tests measure steady tones, which noise removal takes for noise. Those about it turn it on.
         r.send(Command::SetCleanup(Cleanup::Off));
@@ -176,9 +178,18 @@ impl Rig {
         self.core.state()
     }
 
+    /// Lets time pass. Jobs run on real threads, so the simulated clock waits for them: otherwise the
+    /// speed of the computer would decide what a test sees. It does not wait for jobs that a test
+    /// holds back or slows down on purpose, nor longer than half a second for long ones.
     pub fn run(&mut self, seconds: f64) {
+        let started = Instant::now();
         for _ in 0..(seconds / 0.02).round() as usize {
             self.manual.step();
+            let on_purpose = !self.patient || self.knobs.held() || self.knobs.slow.load(Relaxed);
+            while !on_purpose && self.manual.jobs() > 0 && started.elapsed() < Duration::from_millis(500) {
+                std::thread::sleep(Duration::from_micros(200));
+                self.manual.step();
+            }
             self.sim.sleep(Duration::from_millis(20));
             // A bug of ours: on a real system the app would go on with a new thread, so say it here.
             assert_eq!(self.sim.crashed_workers(), 0, "the audio thread panicked");

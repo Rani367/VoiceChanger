@@ -72,8 +72,9 @@ fn the_caller_never_waits() {
                     while Instant::now() < end {
                         i += 1;
                         let t = Instant::now();
-                        core.send(if i % 40 == 0 { Power(i % 80 == 0) } else { Offset((i % 24) as f32) });
-                        core.send(Choose(voice((i / 100 + k) % 12)));
+                        // Often enough even where the system stretches 2 ms to 40, as it does in the background.
+                        core.send(if i % 8 == 0 { Power(i % 16 == 0) } else { Offset((i % 24) as f32) });
+                        core.send(Choose(voice((i / 20 + k) % 12)));
                         let s = core.state();
                         let _ = (core.meters().others(), s.live.on);
                         waits.push(t.elapsed());

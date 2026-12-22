@@ -70,6 +70,9 @@ pub struct Knobs {
 }
 
 impl Knobs {
+    pub fn held(&self) -> bool {
+        *self.held.lock().unwrap()
+    }
     /// Loading waits while held.
     pub fn hold(&self, on: bool) {
         *self.held.lock().unwrap() = on;

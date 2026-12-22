@@ -410,6 +410,8 @@ impl App {
                 FromGraph::Path(p) => {
                     self.live.exchanging = false;
                     self.live.settled = self.now;
+                    // They happened with the engine that has just left.
+                    self.live.dropouts.clear();
                     self.keep_or_free(p);
                 }
                 FromGraph::Clean(f) => {

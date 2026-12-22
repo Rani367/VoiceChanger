@@ -95,7 +95,8 @@ const CABLE: &str = "CABLE Input";
 impl Fuzz {
     fn new(seed: u64) -> Self {
         let jobs = Jobs::default();
-        let (r, faults) = Rig::fragile_with(Arc::new(Scratch::new("fuzz")), false, jobs.start());
+        let (mut r, faults) = Rig::fragile_with(Arc::new(Scratch::new("fuzz")), false, jobs.start());
+        r.patient = false;
         r.sim.plug(output(SPEAKERS));
         r.sim.set_cables(vec![
             Cable { sink: VIRTUAL_SINK_UID.into(), mic: VIRTUAL_MIC_UID.into(), name: "Voice Changer Mic".into(), known: true },

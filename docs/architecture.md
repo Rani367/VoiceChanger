@@ -28,9 +28,24 @@ window layer of `vc-ui`, and in `app/src/platform`. Everything else is portable 
 3. Every processor reports its latency in samples, and a test proves the number with an impulse or a chirp.
 4. Every live parameter change is smoothed (10-30 ms) or crossfaded. No clicks, tested.
 5. Loudness is matched: turning any effect on or off changes loudness by at most 0.5 LU.
-6. Nothing goes to the network. No accounts, telemetry or downloads at run time.
+6. Nothing goes to the network. No accounts, telemetry or downloads at run time. One exception, on Windows: the
+   app fetches VB-CABLE from vb-audio.com, only when the user clicks the button that says so.
+   Libraries count too. Microsoft's own builds of ONNX Runtime report usage to `mobile.events.data.microsoft.com`.
+   `ORT_DISABLE_TELEMETRY=1` stops it (checked: no queue file, no connection) and must be set before the library
+   loads, in tools as well. What we ship must be a build without that code: `strings` finds no
+   `events.data.microsoft`. The packaging check fails otherwise.
 7. Errors are values with a cause and one action that fixes them. No `unwrap` on anything a user can cause.
 8. Tests run without a microphone, speakers, a GPU or network, in seconds, on both systems.
+
+9. **No neural network on a real-time thread.** macOS suspends a real-time thread that overruns its budget;
+   the judge measured stalls of 8 to 54 seconds. Engines compute on threads of their own at
+   user-interactive priority (Windows: above normal, not MMCSS "Pro Audio"). `LiveEngine::process` only hands
+   over a block and takes the finished one: it returns in well under a millisecond and never waits. If the
+   result is not ready it returns silence and counts a miss, so overload can be noticed and answered with a
+   larger block.
+10. Live pitch matching knows only the past: the stored profile of the user if there is one, otherwise the
+    running median of the voiced frames heard so far (last 30 s). Never a statistic of a whole file.
+11. Clean-up brings speech to about -23 dBFS before it reaches an engine. Both engines were tuned there.
 
 ## Contracts
 
