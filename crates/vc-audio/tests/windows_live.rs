@@ -250,5 +250,8 @@ fn a_virtual_cable_carries_a_tone() {
     };
     println!("{r:#?}");
     assert!(r.is_clean() && r.latency.is_some_and(|l| (0.0..0.1).contains(&l)), "the tone was damaged or late");
+    // The test before this one ended on silence too, so nothing old may come out.
+    let again = probe::test_cable(&b, &c, 1.0, 128).unwrap();
+    assert_eq!(again.leftover, 0.0, "the cable played something old");
     assert_eq!((r.played.rejected, r.captured.rejected), (0, 0));
 }

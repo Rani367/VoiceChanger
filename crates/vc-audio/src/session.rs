@@ -115,7 +115,7 @@ struct Output {
 
 /// A virtual cable keeps the last sound it carried and plays it to whoever listens next, so silence
 /// has to push it out before the stream closes. VB-CABLE holds 149 ms unless the user changed it.
-const CABLE_FLUSH: Duration = Duration::from_millis(250);
+pub(crate) const CABLE_FLUSH: Duration = Duration::from_millis(250);
 
 pub struct Session {
     backend: Arc<dyn Backend>,

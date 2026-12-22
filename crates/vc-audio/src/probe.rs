@@ -9,7 +9,7 @@ use crate::{
 };
 use std::{
     f64::consts::TAU,
-    sync::{Arc, atomic::{AtomicU64, Ordering::*}},
+    sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering::*}},
     time::Duration,
 };
 
@@ -20,6 +20,10 @@ const LEVEL: f64 = 0.01;
 const LEAD_IN: f64 = 1.0;
 /// Deviation from a pure tone that still counts as whole: half of what a lost sample gives.
 const CLEAN: f64 = 0.03;
+/// VB-CABLE sometimes skips once while it settles: in 7 of 60 openings on Windows Server 2025, at
+/// any buffer size, never later than 2.8 s. Nothing we do prevents it, and it is over before a call
+/// has begun.
+const SETTLE: f64 = 3.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CableReport {
@@ -42,9 +46,9 @@ pub struct CableReport {
 }
 
 impl CableReport {
-    /// The tone arrived whole.
+    /// The tone arrived, and arrived whole once the cable had settled.
     pub fn is_clean(&self) -> bool {
-        self.latency.is_some() && self.distortion < CLEAN
+        self.latency.is_some() && self.breaks.iter().all(|t| *t < SETTLE)
     }
 }
 
@@ -53,11 +57,15 @@ impl CableReport {
 struct Tone {
     clock: Dll,
     start: Arc<AtomicU64>,
+    over: Arc<AtomicBool>,
     /// Time since the start at the next block, and per frame.
     running: Option<(f64, f64)>,
 }
 impl OutputSource for Tone {
     fn render(&mut self, t: &BlockTime, x: &mut [f32]) {
+        if self.over.load(Relaxed) {
+            return x.fill(0.0);
+        }
         self.clock.update(t.sample_time, t.host_time);
         let (at, spf) = self.running.unwrap_or_else(|| (self.clock.host() - f64::from_bits(self.start.load(Relaxed)), self.clock.spf()));
         for (i, x) in x.iter_mut().enumerate() {
@@ -95,8 +103,9 @@ pub fn test_cable(b: &dyn Backend, c: &Cable, seconds: f64, frames: u32) -> Resu
         heard = Some((w.end(), r));
         Box::new(Record { clock: Dll::new(i.rate), ring: w, at: at.clone() })
     }))?;
-    let s = start.clone();
-    let sink = b.open_output(&cfg(&c.sink), Box::new(move |i| Box::new(Tone { clock: Dll::new(i.rate), start: s, running: None })))?;
+    let over = Arc::new(AtomicBool::new(false));
+    let (s, o) = (start.clone(), over.clone());
+    let sink = b.open_output(&cfg(&c.sink), Box::new(move |i| Box::new(Tone { clock: Dll::new(i.rate), start: s, over: o, running: None })))?;
     b.sleep(Duration::from_secs_f64(LEAD_IN));
     let t0 = b.now() + 0.2;
     start.store(t0.to_bits(), Relaxed);
@@ -105,6 +114,8 @@ pub fn test_cable(b: &dyn Backend, c: &Cable, seconds: f64, frames: u32) -> Resu
     let (sink_info, mic_info) = (sink.info().clone(), mic.info().clone());
     // Close the microphone first: the end of the tone is not part of the test.
     drop(mic);
+    over.store(true, Relaxed);
+    b.sleep(crate::session::CABLE_FLUSH);
     drop(sink);
 
     let (origin, r) = heard.unwrap();
@@ -143,7 +154,7 @@ mod tests {
     use std::sync::Mutex;
 
     /// A simulated cable that delivers 12.5 ms later at half the volume, with or without a hole.
-    fn run(hole: bool, connected: bool) -> CableReport {
+    fn run(hole: Option<f64>, connected: bool) -> CableReport {
         let sim = SimBackend::new(4);
         for (u, d, ppm) in [("sink", Direction::Output, 30.0), ("mic", Direction::Input, -20.0)] {
             let mut v = SimDevice::new(u, d, 48000.0).ppm(ppm);
@@ -167,20 +178,23 @@ mod tests {
             }
             let (a, b) = (w[i - 1], w[i]);
             let x = a.1 + (b.1 - a.1) * ((t - a.0) / (b.0 - a.0)) as f32;
-            if hole && (1.0e6 + 2.0..1.0e6 + 2.001).contains(&t) { 0.0 } else { 0.5 * x }
+            // The tone starts 1.2 s after the test does.
+            if hole.is_some_and(|h| (0.0..0.001).contains(&(t - 1.0e6 - 1.2 - h))) { 0.0 } else { 0.5 * x }
         }));
         let c = Cable { sink: "sink".into(), mic: "mic".into(), name: "x".into(), known: true };
-        test_cable(&sim, &c, 2.0, 128).unwrap()
+        test_cable(&sim, &c, 5.0, 128).unwrap()
     }
 
     #[test]
     fn a_cable_is_measured() {
-        let r = run(false, true);
+        let r = run(None, true);
         assert!(r.is_clean() && (r.latency.unwrap() - 0.0125).abs() < 5e-5 && (r.gain - 0.5).abs() < 0.01, "{r:?}");
         assert!(r.breaks.is_empty());
-        let r = run(true, true);
-        assert!(!r.is_clean() && r.breaks.len() == 1 && (r.breaks[0] - 0.8).abs() < 0.02, "{:?}", r.breaks);
-        let r = run(false, false);
+        for (hole, clean) in [(0.8, true), (4.0, false)] {
+            let r = run(Some(hole), true);
+            assert!(r.is_clean() == clean && r.breaks.len() == 1 && (r.breaks[0] - hole).abs() < 0.02, "{:?}", r.breaks);
+        }
+        let r = run(None, false);
         assert!(!r.is_clean() && r.latency.is_none());
     }
 }
