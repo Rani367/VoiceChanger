@@ -1,0 +1,37 @@
+# ONNX Runtime from Microsoft's source with DirectML, without the code that reports usage to Microsoft.
+# Slow (hours), so it runs only when this file changes. The Mac library is built on the developer's Mac.
+name: onnxruntime
+on:
+  push:
+    branches: [main, onnxruntime]
+    paths: [".github/workflows/onnxruntime.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microsoft/onnxruntime
+          ref: v1.32.0
+      - name: Build
+        shell: cmd
+        run: python tools\ci_build\build.py --build_dir build --config Release --build_shared_lib --parallel --use_dml --no_telemetry --skip_tests --compile_no_warning_as_error --cmake_generator "Visual Studio 17 2022" --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=OFF
+      - name: Collect, and prove the reporting code is gone
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          $dll = Get-ChildItem build -Recurse -Filter onnxruntime.dll | Select-Object -First 1
+          $dml = Get-ChildItem build -Recurse -Filter DirectML.dll | Where-Object FullName -match 'x64|Release' | Select-Object -First 1
+          Copy-Item $dll.FullName, $dml.FullName, LICENSE, ThirdPartyNotices.txt out
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($dll.FullName))
+          if ($text -match 'events\.data\.microsoft|OneCollector') { throw "the reporting code is still in there" }
+          Get-ChildItem out | Format-Table Name, Length
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: onnxruntime-windows-x64
+          path: out
+          retention-days: 90
