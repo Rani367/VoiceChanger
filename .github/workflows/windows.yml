@@ -2,8 +2,8 @@
 name: windows
 on:
   push:
-    branches: [main]
-    paths: ["crates/vc-dsp/**", ".github/workflows/windows.yml"]
+    branches: [main, windows-speech]
+    paths: ["crates/vc-dsp/**", "testdata/public-speech.txt", ".github/workflows/windows.yml"]
   workflow_dispatch:
 concurrency:
   group: windows-${{ github.ref }}
@@ -21,7 +21,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Fetch openly licensed speech for the tests
+        shell: pwsh
+        run: |
+          Get-Content testdata/public-speech.txt | Where-Object { $_ -notmatch '^#' } | ForEach-Object -ThrottleLimit 6 -Parallel {
+            $sha, $dest, $url = $_ -split '  '
+            New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
+            curl.exe -sSfL --retry 4 -o $dest $url
+            if ($sha -ne 'None' -and (Get-FileHash $dest).Hash -ne $sha) { Write-Error "wrong content: $dest" }
+          }
+          if ((Get-ChildItem testdata/sources, models/voices/vctk -Filter *.wav).Count -lt 26) { throw "recordings are missing" }
       - name: Test signal processing
-        run: cargo test --release -p vc-dsp --no-fail-fast
+        shell: pwsh
+        run: |
+          cargo test --release -p vc-dsp --no-fail-fast -- --nocapture 2>&1 | Tee-Object -Variable said
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($said -match 'skipped|nothing tested') { throw "a test skipped itself, so it proved nothing" }
       - name: Cost per 10 ms of sound
         run: cargo bench -p vc-dsp --bench stages
