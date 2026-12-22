@@ -9,7 +9,7 @@ use crate::filter::Ear;
 use crate::fx::drive::{Drive, Growl, Squash};
 use crate::fx::filter::{Band, Murk, Shape, Tone};
 use crate::fx::modulation::{Chorus, Comb, Wobble};
-use crate::fx::parts::{Delay, Noise, Smooth, gain};
+use crate::fx::parts::{Delay, Noise, Smooth, gain, sane};
 use crate::fx::psola::Shift;
 use crate::fx::reverb::{Echoes, Reverb};
 use crate::fx::ring::{Ring, Slide};
@@ -86,7 +86,8 @@ pub struct Character {
     layers: Vec<LiveLayer>,
     after: Vec<Box<dyn Effect>>,
     latency: usize,
-    /// The voice underneath, just late. Takes over below a tenth of the amount, so that 0 is exactly that voice.
+    /// The voice underneath, just late. Takes over at the very end, so that 0 is exactly that voice; half-way
+    /// the two would cancel in part.
     dry: Delay,
     wet: Smooth,
     amount: f32,
@@ -138,7 +139,7 @@ impl Character {
 
     /// 0 is the voice underneath, 1 the most of the character. Glides there in 30 ms.
     pub fn set_amount(&mut self, amount: f32) {
-        self.target = amount.clamp(0.0, 1.0);
+        self.target = sane(amount).clamp(0.0, 1.0);
     }
 
     /// What `Preset::adds_db` should say, going by the speech heard so far.
@@ -154,7 +155,7 @@ impl Character {
         self.after
             .iter_mut()
             .for_each(|e| e.set_amount(self.amount));
-        self.wet.set((10.0 * self.amount).min(1.0));
+        self.wet.set((50.0 * self.amount).min(1.0));
         self.level
             .expect(gain(self.adds_db * self.amount / self.usual));
     }
@@ -162,12 +163,7 @@ impl Character {
     fn run(&mut self, audio: &mut [f32]) {
         let n = audio.len();
         for x in audio.iter_mut() {
-            // A fault upstream must not live on in the echoes.
-            let x_in = if x.is_finite() {
-                x.clamp(-8.0, 8.0)
-            } else {
-                0.0
-            };
+            let x_in = sane(*x);
             self.dry.push(x_in);
             *x = x_in + 1e-15 * self.dither.step();
         }
@@ -251,6 +247,8 @@ struct Level {
     dry: f32,
     wet: f32,
     heard: f32,
+    /// Tenths of a second in a row that were too quiet to count.
+    quiet: u32,
     adds: f32,
     push: Smooth,
     pull: Smooth,
@@ -270,6 +268,7 @@ impl Level {
             dry: TUNED_AT,
             wet: TUNED_AT,
             heard: 0.0,
+            quiet: 0,
             adds: 1.0,
             push: Smooth::new(1.0, 30.0),
             pull: Smooth::new(1.0, 30.0),
@@ -295,21 +294,33 @@ impl Level {
         self.sum = [0.0; 2];
         self.count = 0;
         // Only speech counts: above -50 LUFS and at most 10 dB below the average, much as in the loudness standard.
-        if raw < 1.2e-5 || (self.heard > 0.0 && raw < 0.1 * self.raw) {
+        if raw < 1.2e-5 {
             return;
         }
+        if self.heard > 0.0 && raw < 0.1 * self.raw {
+            // A pause, or a voice that became much quieter: after a shout all speech looks like a pause. No pause
+            // sounds for this long, so what is heard now is the voice, and learning starts again.
+            self.quiet += 1;
+            if self.quiet < 15 {
+                return;
+            }
+            self.heard = 0.0;
+            self.dry = raw * self.push.now().powi(2);
+            self.wet = self.dry * self.adds * self.adds;
+        }
+        self.quiet = 0;
         // The first words count fully. The level of the voice is learned over eight seconds, what the effects add over
-        // two, because a compressor adds something else as soon as the level going in moves.
+        // one, because a compressor adds something else as soon as the level going in moves.
         self.heard = (self.heard + 1.0).min(80.0);
         self.raw += (raw - self.raw) / self.heard;
         let push = self.push.now();
-        let share = 1.0 / (self.heard.min(18.0) + 2.0);
+        let share = 1.0 / (self.heard.min(8.0) + 2.0);
         self.dry += (raw * push * push - self.dry) * share;
         self.wet += (wet - self.wet) * share;
 
-        // At most 3 dB per second of speech: a sentence often starts quietly, and that is not the level to tune to.
+        // At most 1 dB per second of speech: a sentence often starts quietly, and that is not the level to tune to.
         let wanted = (TUNED_AT / self.raw).sqrt().clamp(0.1, 10.0);
-        self.push.set(push * (wanted / push).clamp(0.966, 1.035));
+        self.push.set(push * (wanted / push).clamp(0.988, 1.012));
         self.aim();
     }
 
@@ -331,7 +342,7 @@ impl Level {
         self.ears.iter_mut().for_each(Ear::clear);
         self.sum = [0.0; 2];
         self.count = 0;
-        (self.raw, self.heard) = (0.0, 0.0);
+        (self.raw, self.heard, self.quiet) = (0.0, 0.0, 0);
         self.dry = TUNED_AT;
         self.wet = TUNED_AT * self.adds * self.adds;
         self.push.set(1.0);

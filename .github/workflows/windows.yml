@@ -1,7 +1,9 @@
-# Started by hand until every crate is finished.
-# macOS is tested on the developer's Mac; this proves the same code on real Windows.
+# Everything that needs neither sound devices nor a picture, on real Windows with an x86 processor.
 name: windows
 on:
+  push:
+    branches: [main, windows-dsp]
+    paths: ["crates/vc-dsp/**", ".github/workflows/windows.yml"]
   workflow_dispatch:
 concurrency:
   group: windows-${{ github.ref }}
@@ -9,32 +11,17 @@ concurrency:
 permissions:
   contents: read
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
 jobs:
   test:
     runs-on: windows-2025
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Machine
-        shell: pwsh
-        run: |
-          rustc --version
-          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores | Format-List
-          Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion | Format-List
-          Get-CimInstance Win32_SoundDevice | Select-Object Name, Status | Format-List
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Library parts only until the WASAPI backend and the command-line tool build on Windows.
-      - name: Test audio library
-        run: cargo test --profile ci -p vc-audio --lib --locked
-      - name: Build renderer
-        run: cargo build --profile ci -p vc-ui --lib --locked
-      - name: Keep screenshots
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-output
-          path: target/ci-output/
-          if-no-files-found: ignore
-          retention-days: 14
+      - name: Test signal processing
+        run: cargo test --release -p vc-dsp --no-fail-fast
+      - name: Cost per 10 ms of sound
+        run: cargo bench -p vc-dsp --bench stages

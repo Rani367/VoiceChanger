@@ -267,9 +267,18 @@ impl Network {
         // Both meet in one vector, which the recurrent unit follows over time.
         grouped(&w.fine_in, &self.half, &mut self.v512, 16, RELU);
         self.embedding.copy_from_slice(&self.e3);
-        self.embedding.iter_mut().zip(&self.v512).for_each(|(e, x)| *e += x);
+        self.embedding
+            .iter_mut()
+            .zip(&self.v512)
+            .for_each(|(e, x)| *e += x);
         grouped(&w.enc_in, &self.embedding, &mut self.v256, 16, RELU);
-        recur(&w.enc_gru, &self.v256, &mut self.enc_state, &mut self.from_input, &mut self.from_state);
+        recur(
+            &w.enc_gru,
+            &self.v256,
+            &mut self.enc_state,
+            &mut self.from_input,
+            &mut self.from_state,
+        );
         grouped(&w.enc_out, &self.enc_state, &mut self.embedding, 32, RELU);
 
         let sum = crate::fx::parts::dot(&self.embedding, &w.snr.0);
@@ -281,8 +290,20 @@ impl Network {
         let w = self.w;
         grouped(&w.gain_in, &self.embedding, &mut self.v256, 16, RELU);
         let [first, second] = &mut self.gain_state;
-        recur(&w.gain_gru[0], &self.v256, first, &mut self.from_input, &mut self.from_state);
-        recur(&w.gain_gru[1], first, second, &mut self.from_input, &mut self.from_state);
+        recur(
+            &w.gain_gru[0],
+            &self.v256,
+            first,
+            &mut self.from_input,
+            &mut self.from_state,
+        );
+        recur(
+            &w.gain_gru[1],
+            first,
+            second,
+            &mut self.from_input,
+            &mut self.from_state,
+        );
         grouped(&w.gain_out, second, &mut self.v512, 32, RELU);
 
         w.up[0].0.add(&self.e3, &mut self.v512);
@@ -313,15 +334,33 @@ impl Network {
         let w = self.w;
         grouped(&w.filter_in, &self.embedding, &mut self.v256, 32, RELU);
         let [first, second] = &mut self.filter_state;
-        recur(&w.filter_gru[0], &self.v256, first, &mut self.from_input, &mut self.from_state);
-        recur(&w.filter_gru[1], first, second, &mut self.from_input, &mut self.from_state);
+        recur(
+            &w.filter_gru[0],
+            &self.v256,
+            first,
+            &mut self.from_input,
+            &mut self.from_state,
+        );
+        recur(
+            &w.filter_gru[1],
+            first,
+            second,
+            &mut self.from_input,
+            &mut self.from_state,
+        );
         self.v256.copy_from_slice(second);
         let add = Then {
             add: true,
             ..Then::default()
         };
         grouped(&w.filter_skip, &self.embedding, &mut self.v256, 16, add);
-        grouped(&w.filter_out, &self.v256, &mut self.filter, 60, Then::default());
+        grouped(
+            &w.filter_out,
+            &self.v256,
+            &mut self.filter,
+            60,
+            Then::default(),
+        );
         tanh(&mut self.filter[..FINE * 2 * ORDER]);
 
         // The side path is a filter over five frames; each frame is added to the sums it will be part of.
@@ -331,7 +370,9 @@ impl Network {
         }
         let ready = &mut self.side_sums[self.side_at];
         self.side_at = (self.side_at + 1) % ORDER;
-        let filter = self.filter[..FINE * 2 * ORDER].as_chunks_mut::<{ 2 * ORDER }>().0;
+        let filter = self.filter[..FINE * 2 * ORDER]
+            .as_chunks_mut::<{ 2 * ORDER }>()
+            .0;
         for (out, x) in filter.iter_mut().zip(ready.as_chunks::<LANES>().0) {
             for i in 0..2 * ORDER {
                 out[i] += (x[i] + w.filter_side.1[i]).max(0.0);
@@ -353,7 +394,19 @@ fn recur(
         bias: Some(bias),
         ..Then::default()
     };
-    multiply(1, (x, 0), &gru.input, (from_input, 0), with(&gru.input_bias));
-    multiply(1, (state, 0), &gru.recurrent, (from_state, 0), with(&gru.recurrent_bias));
+    multiply(
+        1,
+        (x, 0),
+        &gru.input,
+        (from_input, 0),
+        with(&gru.input_bias),
+    );
+    multiply(
+        1,
+        (state, 0),
+        &gru.recurrent,
+        (from_state, 0),
+        with(&gru.recurrent_bias),
+    );
     gates(from_input, from_state, state);
 }

@@ -3,7 +3,7 @@
 use crate::filter::Ear;
 use crate::fx::Effect;
 use crate::fx::drive::{Growl, Growler};
-use crate::fx::parts::{Noise, Smooth, gain, pull};
+use crate::fx::parts::{Noise, Smooth, gain, pull, sane};
 use crate::{Block, RATE};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
@@ -45,7 +45,10 @@ impl Shaper {
     const FADE: usize = 14_400;
 
     pub fn new() -> Self {
-        let mut grit = Growler::new(Growl { depth: 0.9, divide: 3.0 });
+        let mut grit = Growler::new(Growl {
+            depth: 0.9,
+            divide: 3.0,
+        });
         grit.set_amount(0.0);
         Self {
             breath: Breath::new(),
@@ -70,9 +73,14 @@ impl Shaper {
         self.breath.amount.set(breath);
         self.grit.set_amount(grit);
         for (left, amount) in self.left.iter_mut().zip([breath, grit]) {
-            *left = if amount > 0.0 { usize::MAX } else { (*left).min(Self::FADE) };
+            *left = if amount > 0.0 {
+                usize::MAX
+            } else {
+                (*left).min(Self::FADE)
+            };
         }
-        self.treble.set(gain(shape.brightness.clamp(-1.0, 1.0) * Self::BRIGHT_DB));
+        self.treble
+            .set(gain(shape.brightness.clamp(-1.0, 1.0) * Self::BRIGHT_DB));
     }
 }
 
@@ -84,7 +92,11 @@ impl Default for Shaper {
 
 impl Block for Shaper {
     fn process(&mut self, audio: &mut [f32]) {
-        for part in audio.chunks_mut(PART) {
+        let mut rest = audio;
+        while !rest.is_empty() {
+            let (part, later) = rest.split_at_mut(rest.len().min(PART - self.even.heard));
+            rest = later;
+            part.iter_mut().for_each(|x| *x = sane(*x));
             let dry = &mut self.dry[..part.len()];
             dry.copy_from_slice(part);
             if self.left[1] > 0 {
@@ -118,7 +130,14 @@ struct Even {
     ears: [Ear; 2],
     /// Power as heard over about half a second of speech, original and changed.
     power: [f64; 2],
+    /// Energy of the part being heard, and its samples so far.
+    energy: [f64; 2],
+    heard: usize,
+    /// Where the gain is, and where it will be at the end of this part.
     gain: f32,
+    goal: f32,
+    step: f32,
+    pull: f64,
 }
 
 impl Even {
@@ -127,28 +146,47 @@ impl Even {
     const SILENCE: f64 = 1e-6;
 
     fn new() -> Self {
-        Self { ears: [Ear::new(); 2], power: [0.0; 2], gain: 1.0 }
+        Self {
+            ears: [Ear::new(); 2],
+            power: [0.0; 2],
+            energy: [0.0; 2],
+            heard: 0,
+            gain: 1.0,
+            goal: 1.0,
+            step: 0.0,
+            pull: 1.0 - (-(PART as f64) / (Self::SECONDS * RATE as f64)).exp(),
+        }
     }
 
+    /// At most the rest of a part. What one part teaches is applied over the next, so blocks of any size give the same.
     fn process(&mut self, dry: &[f32], wet: &mut [f32]) {
-        let n = wet.len() as f64;
-        let [dry, now] = [self.ears[0].energy(dry) / n, self.ears[1].energy(wet) / n];
+        self.energy[0] += self.ears[0].energy(dry);
+        self.energy[1] += self.ears[1].energy(wet);
+        self.heard += wet.len();
+        if self.step != 0.0 || self.gain != 1.0 {
+            for x in wet {
+                self.gain += self.step;
+                *x *= self.gain;
+            }
+        }
+        if self.heard == PART {
+            self.learn();
+        }
+    }
+
+    fn learn(&mut self) {
+        let [dry, now] = self.energy.map(|e| e / PART as f64);
+        (self.energy, self.heard) = ([0.0; 2], 0);
         if dry > Self::SILENCE {
-            let pull = 1.0 - (-n / (Self::SECONDS * RATE as f64)).exp();
-            self.power[0] += (dry - self.power[0]) * pull;
-            self.power[1] += (now - self.power[1]) * pull;
+            self.power[0] += (dry - self.power[0]) * self.pull;
+            self.power[1] += (now - self.power[1]) * self.pull;
         }
         let ratio = (self.power[0] + Self::SILENCE) / (self.power[1] + Self::SILENCE);
         // Without any change the two sums agree to the last bit, and the gain is exactly 1.
-        let target = (ratio.sqrt() as f32).clamp(0.25, 4.0);
-        let step = (target - self.gain) / wet.len() as f32;
-        if step != 0.0 || self.gain != 1.0 {
-            for x in wet {
-                self.gain += step;
-                *x *= self.gain;
-            }
-            self.gain = if (target - 1.0).abs() < 1e-5 { 1.0 } else { target };
-        }
+        let goal = (ratio.sqrt() as f32).clamp(0.25, 4.0);
+        self.gain = self.goal;
+        self.goal = if (goal - 1.0).abs() < 1e-5 { 1.0 } else { goal };
+        self.step = (self.goal - self.gain) / PART as f32;
     }
 
     fn reset(&mut self) {
@@ -172,7 +210,12 @@ impl Bank {
     fn new(centres: PerBand, q: f32) -> Self {
         let g = centres.map(|hz| (PI * hz / RATE).tan());
         let k = 1.0 / q;
-        Self { g, k, a: g.map(|g| 1.0 / (1.0 + g * (g + k))), s: [[0.0; BANDS]; 2] }
+        Self {
+            g,
+            k,
+            a: g.map(|g| 1.0 / (1.0 + g * (g + k))),
+            s: [[0.0; BANDS]; 2],
+        }
     }
 
     /// Gain 1 at the centres.
@@ -211,7 +254,8 @@ struct Breath {
 impl Breath {
     fn new() -> Self {
         // 1.2 to 13 kHz in equal steps. Little air at the low end: below 3 kHz real voices stay mostly voice.
-        let centres: PerBand = std::array::from_fn(|b| 1200.0 * (13_000.0f32 / 1200.0).powf(b as f32 / 7.0));
+        let centres: PerBand =
+            std::array::from_fn(|b| 1200.0 * (13_000.0f32 / 1200.0).powf(b as f32 / 7.0));
         Self {
             amount: Smooth::new(0.0, 20.0),
             noise: Noise::new(11),
@@ -227,13 +271,18 @@ impl Breath {
     fn process(&mut self, audio: &mut [f32]) {
         for x in audio {
             let amount = self.amount.step();
-            let twice = |[first, second]: &mut [Bank; 2], x: f32| second.step(first.step([x; BANDS]));
+            let twice =
+                |[first, second]: &mut [Bank; 2], x: f32| second.step(first.step([x; BANDS]));
             let voice = twice(&mut self.voice, *x);
             let hiss = twice(&mut self.hiss, self.noise.step());
             let mut change = 0.0;
             for b in 0..BANDS {
                 let power = voice[b] * voice[b];
-                let pull = if power > self.level[b] { self.up } else { self.down };
+                let pull = if power > self.level[b] {
+                    self.up
+                } else {
+                    self.down
+                };
                 self.level[b] += (power - self.level[b]) * pull;
                 let share = amount * self.share[b];
                 change += share * (HISS * hiss[b] * self.level[b].sqrt() - TAKEN * voice[b]);
@@ -245,7 +294,10 @@ impl Breath {
     }
 
     fn reset(&mut self) {
-        self.voice.iter_mut().chain(&mut self.hiss).for_each(Bank::clear);
+        self.voice
+            .iter_mut()
+            .chain(&mut self.hiss)
+            .for_each(Bank::clear);
         self.level = [0.0; BANDS];
         self.amount.jump();
     }
@@ -262,7 +314,11 @@ mod tests {
     use crate::fx::testing::{band_level, db, level_at, noise, vowel, without_harmonics};
     use crate::level::loudness;
 
-    const NEUTRAL: Shape = Shape { breath: 0.0, grit: 0.0, brightness: 0.0 };
+    const NEUTRAL: Shape = Shape {
+        breath: 0.0,
+        grit: 0.0,
+        brightness: 0.0,
+    };
 
     fn voice(len: usize) -> Vec<f32> {
         vowel(140.0, [650.0, 1300.0, 2600.0], len)
@@ -279,7 +335,10 @@ mod tests {
     /// What is not a harmonic of the voice, above 1.5 kHz, relative to the whole band.
     fn air(audio: &[f32]) -> f32 {
         let mut high = [Svf::new(Kind::HighPass, 1500.0, 0.7, 0.0); 2];
-        let band: Vec<f32> = audio.iter().map(|&x| crate::fx::filter::in_series(&mut high, x)).collect();
+        let band: Vec<f32> = audio
+            .iter()
+            .map(|&x| crate::fx::filter::in_series(&mut high, x))
+            .collect();
         db(&without_harmonics(&band, 140.0)) - db(&band)
     }
 
@@ -289,7 +348,11 @@ mod tests {
         assert!(shaped(&audio, NEUTRAL) == audio);
 
         let mut shaper = Shaper::new();
-        shaper.set(Shape { breath: 1.0, grit: 1.0, brightness: -1.0 });
+        shaper.set(Shape {
+            breath: 1.0,
+            grit: 1.0,
+            brightness: -1.0,
+        });
         shaper.process(&mut audio.clone());
         shaper.set(NEUTRAL);
         // The loudness match forgets within a few seconds.
@@ -298,18 +361,34 @@ mod tests {
         }
         let mut out = audio.clone();
         shaper.process(&mut out);
-        let off = out.iter().zip(&audio).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        let off = out
+            .iter()
+            .zip(&audio)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
         assert!(off < 1e-5, "{off}");
     }
 
     #[test]
     fn loudness_stays() {
-        for audio in [voice(240_000), crate::fx::testing::glide(110.0, 220.0, 240_000).0] {
+        for audio in [
+            voice(240_000),
+            crate::fx::testing::glide(110.0, 220.0, 240_000).0,
+        ] {
             let before = loudness(&audio).unwrap();
-            for (breath, grit, brightness) in
-                [(0.5, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0.0, 0.0, -1.0), (1.0, 1.0, 1.0)]
-            {
-                let shape = Shape { breath, grit, brightness };
+            for (breath, grit, brightness) in [
+                (0.5, 0.0, 0.0),
+                (1.0, 0.0, 0.0),
+                (0.0, 1.0, 0.0),
+                (0.0, 0.0, 1.0),
+                (0.0, 0.0, -1.0),
+                (1.0, 1.0, 1.0),
+            ] {
+                let shape = Shape {
+                    breath,
+                    grit,
+                    brightness,
+                };
                 let change = loudness(&shaped(&audio, shape)).unwrap() - before;
                 assert!(change.abs() < 0.5, "{shape:?}: {change} LU");
             }
@@ -319,10 +398,20 @@ mod tests {
     #[test]
     fn breath_puts_air_where_the_voice_is() {
         let audio = voice(96_000);
-        let [none, half, full] = [0.0, 0.5, 1.0].map(|breath| air(&shaped(&audio, Shape { breath, ..NEUTRAL })));
-        assert!(none < -20.0 && half > none + 5.0 && full > half + 3.0 && full > -6.0, "{none} {half} {full}");
+        let [none, half, full] =
+            [0.0, 0.5, 1.0].map(|breath| air(&shaped(&audio, Shape { breath, ..NEUTRAL })));
+        assert!(
+            none < -20.0 && half > none + 5.0 && full > half + 3.0 && full > -6.0,
+            "{none} {half} {full}"
+        );
         // The colour of the voice stays, and its pitch.
-        let out = shaped(&audio, Shape { breath: 1.0, ..NEUTRAL });
+        let out = shaped(
+            &audio,
+            Shape {
+                breath: 1.0,
+                ..NEUTRAL
+            },
+        );
         for hz in [140.0, 650.0, 1300.0, 2600.0] {
             let change = band_level(&out, hz) - band_level(&audio, hz);
             assert!(change.abs() < 6.0, "{hz} Hz: {change}");
@@ -330,7 +419,10 @@ mod tests {
         assert!((level_at(&out, 140.0) - level_at(&audio, 140.0)).abs() < 1.0);
         // No voice, no air.
         let mut shaper = Shaper::new();
-        shaper.set(Shape { breath: 1.0, ..NEUTRAL });
+        shaper.set(Shape {
+            breath: 1.0,
+            ..NEUTRAL
+        });
         shaper.process(&mut audio.clone());
         let mut pause = vec![0.0; 9600];
         shaper.process(&mut pause);
@@ -341,15 +433,25 @@ mod tests {
     fn grit_adds_tones_between_the_harmonics() {
         let audio = voice(96_000);
         let between = |a: &[f32]| db(&without_harmonics(&a[24_000..], 140.0)) - db(&a[24_000..]);
-        let [none, half, full] = [0.0, 0.5, 1.0].map(|grit| between(&shaped(&audio, Shape { grit, ..NEUTRAL })));
-        assert!(none < -35.0 && (-24.0..-8.0).contains(&half) && full > half + 3.0, "{none} {half} {full}");
+        let [none, half, full] =
+            [0.0, 0.5, 1.0].map(|grit| between(&shaped(&audio, Shape { grit, ..NEUTRAL })));
+        assert!(
+            none < -35.0 && (-24.0..-8.0).contains(&half) && full > half + 3.0,
+            "{none} {half} {full}"
+        );
     }
 
     #[test]
     fn brightness_tilts_both_ways() {
         let audio = noise(96_000);
         for (brightness, low, high) in [(1.0, 6.0, 10.0), (-1.0, -10.0, -5.0)] {
-            let out = shaped(&audio, Shape { brightness, ..NEUTRAL });
+            let out = shaped(
+                &audio,
+                Shape {
+                    brightness,
+                    ..NEUTRAL
+                },
+            );
             let change = |hz| band_level(&out[24_000..], hz) - band_level(&audio[24_000..], hz);
             let tilt = change(8000.0) - change(500.0);
             assert!((low..high).contains(&tilt), "{brightness}: {tilt} dB");
@@ -364,11 +466,17 @@ mod tests {
         let mut out = audio.clone();
         for (i, block) in out.chunks_mut(480).enumerate() {
             let on = if i % 20 < 10 { 1.0 } else { -1.0 };
-            shaper.set(Shape { brightness: on, ..NEUTRAL });
+            shaper.set(Shape {
+                brightness: on,
+                ..NEUTRAL
+            });
             shaper.process(block);
         }
         let mut high = [Svf::new(Kind::HighPass, 4000.0, 0.7, 0.0); 3];
-        let clicks: Vec<f32> = out.iter().map(|&x| crate::fx::filter::in_series(&mut high, x)).collect();
+        let clicks: Vec<f32> = out
+            .iter()
+            .map(|&x| crate::fx::filter::in_series(&mut high, x))
+            .collect();
         let worst = clicks[4800..].iter().fold(0.0f32, |m, x| m.max(x.abs()));
         assert!(worst < 1e-3, "{worst}");
     }

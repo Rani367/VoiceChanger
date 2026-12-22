@@ -7,7 +7,7 @@ use vc_dsp::filter::HighPass;
 use vc_dsp::fx::parts::Noise;
 use vc_dsp::level::{DeEsser, Finish, Howl, LIVE_LUFS, Limiter, Loudness, Rider};
 use vc_dsp::meter::Meter;
-use vc_dsp::resample::{Quality, Resampler};
+use vc_dsp::resample::{Quality, Resampler, convert};
 use vc_dsp::shape::{Shape, Shaper};
 
 const BLOCK: usize = 480;
@@ -40,12 +40,18 @@ fn time(name: &str, audio: &[f32], mut stage: impl FnMut(&mut [f32])) {
     times.sort_by(f64::total_cmp);
     // The least is what the code costs, the middle what this machine gave it while others were working too.
     let (least, middle) = (times[times.len() / 50], times[times.len() / 2]);
-    println!("{name:<34}{least:>9.1}{middle:>9.1}{:>9.2} %", least / 100.0);
+    println!(
+        "{name:<34}{least:>9.1}{middle:>9.1}{:>9.2} %",
+        least / 100.0
+    );
 }
 
 fn main() {
     let audio = voice(10);
-    println!("{:<34}{:>9}{:>9}{:>11}", "stage, per 10 ms", "best us", "mid us", "of a core");
+    println!(
+        "{:<34}{:>9}{:>9}{:>11}",
+        "stage, per 10 ms", "best us", "mid us", "of a core"
+    );
     let block = |name: &str, mut stage: Box<dyn Block>| {
         stage.prepare(BLOCK);
         time(name, &audio, |b| stage.process(b));
@@ -62,7 +68,11 @@ fn main() {
     block("FINISH", Box::new(Finish::new(LIVE_LUFS)));
     block("shape, all at 0", Box::new(Shaper::new()));
     let mut shaper = Shaper::new();
-    shaper.set(Shape { breath: 1.0, grit: 1.0, brightness: 1.0 });
+    shaper.set(Shape {
+        breath: 1.0,
+        grit: 1.0,
+        brightness: 1.0,
+    });
     block("shape, all at 1", Box::new(shaper));
 
     let mut loudness = Loudness::new();
@@ -80,4 +90,8 @@ fn main() {
             up.process(&low[..n], &mut high);
         });
     }
+    let start = Instant::now();
+    let samples = convert(&audio, 44_100, 48_000).len();
+    let speed = samples as f64 / 48_000.0 / start.elapsed().as_secs_f64();
+    println!("file conversion, 44.1 to 48 kHz: {speed:.0} times as fast as real time");
 }

@@ -52,7 +52,9 @@ impl Enhancer {
         let newest = &mut self.past[ORDER - 1];
         self.frames.analyse(audio, newest);
         self.features.update(newest);
-        let snr = self.net.encode(&self.features.bands, &self.features.re, &self.features.im);
+        let snr = self
+            .net
+            .encode(&self.features.bands, &self.features.re, &self.features.im);
 
         // Below -10 dB there is only noise, above 30 dB there is none. (The original also skips the filter from 20
         // to 30 dB. The gains it would replace were never trained to stand alone: that dims loud speech by 12 dB.)
@@ -65,12 +67,16 @@ impl Enhancer {
             self.net.gains(&mut self.gains);
             let mut bins = self.clean.iter_mut().zip(noisy);
             for (&width, &gain) in self.features.widths.iter().zip(&self.gains) {
-                bins.by_ref().take(width).for_each(|(clean, x)| *clean = x * gain);
+                bins.by_ref()
+                    .take(width)
+                    .for_each(|(clean, x)| *clean = x * gain);
             }
-            if snr <= 20.0 { for (bin, taps) in self.net.filter().iter().enumerate() {
+            for (bin, taps) in self.net.filter().iter().enumerate() {
                 let frames = self.past.iter().zip(taps.as_chunks::<2>().0);
-                self.clean[bin] = frames.map(|(frame, &[re, im])| frame[bin] * Complex32::new(re, im)).sum();
-            } }
+                self.clean[bin] = frames
+                    .map(|(frame, &[re, im])| frame[bin] * Complex32::new(re, im))
+                    .sum();
+            }
         }
         self.frames.synthesise(&mut self.clean, audio);
         snr

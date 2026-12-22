@@ -60,7 +60,11 @@ impl Reader {
     }
 
     pub fn matrix(&mut self, inputs: usize, outputs: usize) -> Mat {
-        self.grouped(1, inputs, outputs).0.into_iter().next().unwrap()
+        self.grouped(1, inputs, outputs)
+            .0
+            .into_iter()
+            .next()
+            .unwrap()
     }
 
     pub fn grouped(&mut self, groups: usize, inputs: usize, outputs: usize) -> Grouped {

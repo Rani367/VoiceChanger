@@ -134,7 +134,11 @@ pub fn convert(audio: &[f32], from: u32, to: u32) -> Vec<f32> {
     }
     let mut resampler = Resampler::new(from, to, Quality::File);
     let len = (audio.len() as u64 * to as u64).div_ceil(from as u64) as usize;
-    let lag = if from > to { resampler.delay * resampler.up } else { resampler.delay * resampler.down };
+    let lag = if from > to {
+        resampler.delay * resampler.up
+    } else {
+        resampler.delay * resampler.down
+    };
     // Start reading at the middle of the filter, and push the end through with silence.
     resampler.position = lag;
     let tail = vec![0.0; lag / resampler.up + 1];
@@ -153,14 +157,21 @@ mod tests {
     const RATES: [u32; 4] = [16_000, 24_000, 40_000, 44_100];
 
     fn sine(hz: f64, rate: u32, len: usize) -> Vec<f32> {
-        (0..len).map(|i| (TAU * hz * i as f64 / rate as f64).sin() as f32 * 0.5).collect()
+        (0..len)
+            .map(|i| (TAU * hz * i as f64 / rate as f64).sin() as f32 * 0.5)
+            .collect()
     }
 
     /// Level of `audio` minus the sine it should be, in dB below that sine. `late` in seconds.
     fn error(audio: &[f32], hz: f64, rate: u32, late: f64) -> f64 {
         let (mut wrong, mut right) = (0.0, 0.0);
         let edge = audio.len() / 8;
-        for (i, &y) in audio.iter().enumerate().skip(edge).take(audio.len() - 2 * edge) {
+        for (i, &y) in audio
+            .iter()
+            .enumerate()
+            .skip(edge)
+            .take(audio.len() - 2 * edge)
+        {
             let want = 0.5 * (TAU * hz * (i as f64 / rate as f64 - late)).sin();
             wrong += (y as f64 - want).powi(2);
             right += want * want;
@@ -220,9 +231,12 @@ mod tests {
 
     #[test]
     fn block_size_changes_nothing_and_even_blocks_give_even_output() {
-        for (from, to, block, expected) in
-            [(48_000, 16_000, 480, 160), (48_000, 44_100, 480, 441), (40_000, 48_000, 400, 480), (24_000, 48_000, 240, 480)]
-        {
+        for (from, to, block, expected) in [
+            (48_000, 16_000, 480, 160),
+            (48_000, 44_100, 480, 441),
+            (40_000, 48_000, 400, 480),
+            (24_000, 48_000, 240, 480),
+        ] {
             let audio = sine(440.0, from, 9600);
             let (whole, _) = stream(from, to, &audio, &[9600]);
             let (pieces, _) = stream(from, to, &audio, &[1, 7, 480, 333, 64]);
@@ -237,7 +251,13 @@ mod tests {
 
     #[test]
     fn files_keep_their_start_length_and_content() {
-        for (from, to) in [(44_100, 48_000), (48_000, 44_100), (22_050, 48_000), (96_000, 48_000), (11_025, 16_000)] {
+        for (from, to) in [
+            (44_100, 48_000),
+            (48_000, 44_100),
+            (22_050, 48_000),
+            (96_000, 48_000),
+            (11_025, 16_000),
+        ] {
             let hz = 0.45 * from.min(to) as f64;
             let len = from as usize / 3 + 1;
             let out = convert(&sine(hz, from, len), from, to);

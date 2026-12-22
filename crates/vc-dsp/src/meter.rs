@@ -1,6 +1,7 @@
 //! What the visualiser shows, measured on the audio thread and read by the user interface at any time.
 
 use crate::RATE;
+use crate::fx::parts::sane;
 use crate::fx::pitch::Pitch;
 use realfft::num_complex::Complex32;
 use realfft::{RealFftPlanner, RealToComplex};
@@ -85,7 +86,8 @@ fn db(power: f32) -> f32 {
 impl Meter {
     pub fn new() -> Self {
         let fft = RealFftPlanner::new().plan_fft_forward(SIZE);
-        let hann = |i: usize| 0.5 - 0.5 * (std::f32::consts::TAU * (i as f32 + 0.5) / SIZE as f32).cos();
+        let hann =
+            |i: usize| 0.5 - 0.5 * (std::f32::consts::TAU * (i as f32 + 0.5) / SIZE as f32).cos();
         let hz = |step: f32| 80.0 * (12_000.0f32 / 80.0).powf(step / BANDS as f32);
         let edges = std::array::from_fn(|b| {
             let (from, to) = (hz(b as f32), hz(b as f32 + 1.0));
@@ -121,12 +123,12 @@ impl Meter {
         while !audio.is_empty() {
             let (now, later) = audio.split_at(audio.len().min(HOP - self.filled));
             let from = SIZE - HOP + self.filled;
-            self.recent[from..from + now.len()].copy_from_slice(now);
+            for (recent, &x) in self.recent[from..].iter_mut().zip(now) {
+                *recent = sane(x);
+                self.pitch.push(*recent);
+            }
             self.filled += now.len();
             audio = later;
-            for &x in now {
-                self.pitch.push(x);
-            }
             if self.filled == HOP {
                 self.filled = 0;
                 self.look();
@@ -157,13 +159,17 @@ impl Meter {
             // Whole bins inside the band; the low bands are narrower than a bin and take the nearest.
             let first = (from + 0.5) as usize;
             let last = ((to - 0.5) as usize).max(first);
-            let sum: f32 = self.spectrum[first..=last].iter().map(|x| x.norm_sqr()).sum();
+            let sum: f32 = self.spectrum[first..=last]
+                .iter()
+                .map(|x| x.norm_sqr())
+                .sum();
             // -70 dBFS is the floor of the picture, -10 its top.
             let level = db(sum / (0.1875 * (SIZE as f32).powi(2))) + lift;
             let height = ((level + 70.0) / 60.0).clamp(0.0, 1.0);
             rise += (height - self.last[b]).max(0.0) / BANDS as f32;
             self.last[b] = height;
-            self.smooth[b] += (height - self.smooth[b]) * if height > self.smooth[b] { 0.55 } else { 0.1 };
+            self.smooth[b] +=
+                (height - self.smooth[b]) * if height > self.smooth[b] { 0.55 } else { 0.1 };
             self.shared.bands[b].store(self.smooth[b].to_bits(), Relaxed);
         }
 
@@ -193,7 +199,10 @@ mod tests {
     use crate::fx::testing::{glide, sine, vowel};
 
     fn at(level_db: f32, audio: Vec<f32>) -> Vec<f32> {
-        audio.into_iter().map(|x| x * crate::fx::parts::gain(level_db)).collect()
+        audio
+            .into_iter()
+            .map(|x| x * crate::fx::parts::gain(level_db))
+            .collect()
     }
 
     fn look(audio: &[f32]) -> Features {
@@ -205,7 +214,10 @@ mod tests {
     #[test]
     fn silence_is_empty() {
         for f in [Meter::new().reader().read(), look(&[0.0; 48_000])] {
-            assert_eq!((f.level_db, f.peak_db, f.onsets, f.voiced, f.pitch), (-100.0, -100.0, 0, false, 0.0));
+            assert_eq!(
+                (f.level_db, f.peak_db, f.onsets, f.voiced, f.pitch),
+                (-100.0, -100.0, 0, false, 0.0)
+            );
             assert_eq!(f.bands, [0.0; BANDS]);
         }
     }
@@ -213,7 +225,10 @@ mod tests {
     #[test]
     fn levels_are_calibrated() {
         let f = look(&at(-20.0, sine(1000.0, 48_000)));
-        assert!((f.level_db + 23.01).abs() < 0.1 && (f.peak_db + 20.0).abs() < 0.1, "{f:?}");
+        assert!(
+            (f.level_db + 23.01).abs() < 0.1 && (f.peak_db + 20.0).abs() < 0.1,
+            "{f:?}"
+        );
     }
 
     #[test]
@@ -221,10 +236,18 @@ mod tests {
         for hz in [100.0, 200.0, 440.0, 1000.0, 3000.0, 9000.0f32] {
             let f = look(&at(-20.0, sine(hz, 48_000)));
             let want = BANDS as f32 * (hz / 80.0).ln() / (12_000.0f32 / 80.0).ln();
-            let top = (0..BANDS).max_by(|&a, &b| f.bands[a].total_cmp(&f.bands[b])).unwrap();
-            assert!((top as f32 + 0.5 - want).abs() < 2.0, "{hz} Hz lights band {top}, not {want}");
+            let top = (0..BANDS)
+                .max_by(|&a, &b| f.bands[a].total_cmp(&f.bands[b]))
+                .unwrap();
+            assert!(
+                (top as f32 + 0.5 - want).abs() < 2.0,
+                "{hz} Hz lights band {top}, not {want}"
+            );
             let lit = f.bands.iter().filter(|&&b| b > f.bands[top] - 0.2).count();
-            assert!(lit <= if hz < 300.0 { 9 } else { 3 }, "{hz} Hz lights {lit} bands");
+            assert!(
+                lit <= if hz < 300.0 { 9 } else { 3 },
+                "{hz} Hz lights {lit} bands"
+            );
         }
     }
 
@@ -239,7 +262,10 @@ mod tests {
     #[test]
     fn every_syllable_is_one_onset() {
         let mut syllable = glide(150.0, 120.0, 9600).0;
-        syllable.iter_mut().enumerate().for_each(|(i, x)| *x *= (i.min(9600 - i) as f32 / 480.0).min(1.0));
+        syllable
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, x)| *x *= (i.min(9600 - i) as f32 / 480.0).min(1.0));
         syllable.resize(14_400, 0.0);
         let f = look(&syllable.repeat(12));
         assert!((12..=13).contains(&f.onsets), "{}", f.onsets);

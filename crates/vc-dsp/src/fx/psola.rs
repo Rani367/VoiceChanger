@@ -8,7 +8,7 @@
 //! that has no tune, which is the usual reason for a cheap sound.
 
 use super::Effect;
-use super::parts::{Noise, Smooth, dot};
+use super::parts::{Noise, Smooth, dot, sane};
 use super::pitch::Pitch;
 use crate::{Block, RATE};
 use serde::{Deserialize, Serialize};
@@ -461,8 +461,7 @@ impl Effect for Psola {
 impl Block for Psola {
     fn process(&mut self, audio: &mut [f32]) {
         for x in audio {
-            // One broken sample must not live on in the memory of the pitch.
-            let x_in = if x.is_finite() { *x } else { 0.0 };
+            let x_in = sane(*x);
             self.line.push(x_in);
             self.semitones.step();
             self.formant.step();

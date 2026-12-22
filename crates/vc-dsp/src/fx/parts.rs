@@ -2,6 +2,16 @@
 
 use crate::RATE;
 
+/// What a processor lets in. Drivers and networks can produce broken or absurd numbers, and a single one would live
+/// for ever in a filter or an average.
+pub fn sane(x: f32) -> f32 {
+    if x.is_finite() {
+        x.clamp(-8.0, 8.0)
+    } else {
+        0.0
+    }
+}
+
 pub fn gain(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
@@ -45,8 +55,11 @@ impl Smooth {
             pull: pull(ms),
         }
     }
+    /// Ignores what is not a number: it could never be left again.
     pub fn set(&mut self, target: f32) {
-        self.target = target;
+        if target.is_finite() {
+            self.target = target;
+        }
     }
     pub fn target(&self) -> f32 {
         self.target

@@ -3,7 +3,7 @@
 
 use crate::filter::Ear;
 use crate::fx::filter::{Shape, Svf};
-use crate::fx::parts::{Follower, gain};
+use crate::fx::parts::{Follower, gain, sane};
 use crate::fx::resample::Up;
 use crate::{Block, RATE};
 use realfft::num_complex::Complex32;
@@ -22,7 +22,11 @@ pub struct Finish {
 impl Finish {
     /// `lufs` is the loudness to reach: [`LIVE_LUFS`] or [`FILE_LUFS`].
     pub fn new(lufs: f32) -> Self {
-        Self { de_esser: DeEsser::new(), rider: Rider::new(lufs), limiter: Limiter::new() }
+        Self {
+            de_esser: DeEsser::new(),
+            rider: Rider::new(lufs),
+            limiter: Limiter::new(),
+        }
     }
 }
 
@@ -103,7 +107,10 @@ impl Loudness {
 
     fn mean(&self, steps: usize) -> f64 {
         let n = steps.min(self.count);
-        (1..=n).map(|i| self.steps[(self.count - i) % 30]).sum::<f64>() / n.max(1) as f64
+        (1..=n)
+            .map(|i| self.steps[(self.count - i) % 30])
+            .sum::<f64>()
+            / n.max(1) as f64
     }
 
     /// Of the last 400 ms, in LUFS.
@@ -119,7 +126,9 @@ impl Loudness {
     /// Of everything since the start, without the pauses. Nothing if there was no sound.
     pub fn integrated(&self) -> Option<f32> {
         let over = |bins: &[(f64, u32)]| {
-            let (power, count) = bins.iter().fold((0.0, 0), |sum, bin| (sum.0 + bin.0, sum.1 + bin.1));
+            let (power, count) = bins
+                .iter()
+                .fold((0.0, 0), |sum, bin| (sum.0 + bin.0, sum.1 + bin.1));
             (count > 0).then(|| power / count as f64)
         };
         let gate = lufs(over(&self.history)?) - 10.0;
@@ -200,6 +209,13 @@ impl Rider {
         }
         if loud > lufs(self.voice) - 10.0 {
             self.windows = (self.windows + 1).min(40);
+            // A shout or a laugh is not the voice: it may pull, but only as much as 6 dB more would. The limiter
+            // holds it, and the next sentence must not be quiet because of it.
+            let power = if self.windows > 20 {
+                power.min(4.0 * self.voice)
+            } else {
+                power
+            };
             self.voice += (power - self.voice) / self.windows as f64;
         } else {
             // A pause, or a voice that became much quieter: come down until it counts again.
@@ -214,8 +230,9 @@ impl Block for Rider {
     fn process(&mut self, audio: &mut [f32]) {
         let mut rest = audio;
         while !rest.is_empty() {
-            let (part, later) = rest.split_at_mut(rest.len().min(STEP - self.filled).min(480));
+            let (part, later) = rest.split_at_mut(rest.len().min(480 - self.filled % 480));
             rest = later;
+            part.iter_mut().for_each(|x| *x = sane(*x));
             self.energy += self.ear.energy(part);
             self.filled += part.len();
             // The way to the goal takes the 100 ms until the next one.
@@ -290,12 +307,17 @@ impl Default for DeEsser {
 impl Block for DeEsser {
     fn process(&mut self, audio: &mut [f32]) {
         for x in audio {
+            *x = sane(*x);
             let hiss = self.hiss.step(self.band.step(*x).powi(2));
             let voice = self.voice.step(self.body.step(*x).powi(2)).max(Self::LEAST);
             if self.count == 0 {
                 self.count = Self::EVERY;
                 let over = 10.0 * (hiss / voice + 1e-9).log10() - Self::NATURAL_DB;
-                let target = if over > 0.0 { gain(-(0.7 * over).min(Self::MOST_DB)) } else { 1.0 };
+                let target = if over > 0.0 {
+                    gain(-(0.7 * over).min(Self::MOST_DB))
+                } else {
+                    1.0
+                };
                 self.step = (target - self.gain) / Self::EVERY as f32;
                 if target == 1.0 && self.gain > 0.9999 {
                     (self.gain, self.step) = (1.0, 0.0);
@@ -314,7 +336,8 @@ impl Block for DeEsser {
     }
 }
 
-/// Keeps the true peak, also between samples, at or below -1 dBFS. Exact and transparent below that.
+/// Keeps the true peak, also between samples, at or below -1 dBTP as meters measure it. Noise with full energy up to
+/// 24 kHz, where every converter draws the wave a little differently, may reach -0.4. Exact and transparent below that.
 pub struct Limiter {
     past: [f32; Self::LATENCY],
     at: usize,
@@ -342,7 +365,11 @@ impl Average {
     const SPAN: usize = (Limiter::LATENCY - Limiter::BETWEEN) / 2;
 
     fn new() -> Self {
-        Self { values: [ONE; Self::SPAN], at: 0, sum: Self::SPAN as u64 * ONE as u64 }
+        Self {
+            values: [ONE; Self::SPAN],
+            at: 0,
+            sum: Self::SPAN as u64 * ONE as u64,
+        }
     }
     fn step(&mut self, x: u32) -> u32 {
         self.sum = self.sum + x as u64 - self.values[self.at] as u64;
@@ -357,7 +384,7 @@ impl Limiter {
     /// Four points per sample can miss the very top of a wave, and meters differ by a quarter of a decibel.
     const CEILING_DB: f32 = -1.5;
     /// Delay of the interpolation that looks between the samples.
-    const BETWEEN: usize = 8;
+    const BETWEEN: usize = 16;
     /// Long enough that every value averaged for a sample, and for the one after, has seen its need.
     const HOLD: usize = Self::LATENCY - Self::BETWEEN + 2;
     /// Share of the way back that is made per sample: 80 ms.
@@ -367,7 +394,7 @@ impl Limiter {
         Self {
             past: [0.0; Self::LATENCY],
             at: 0,
-            up: Up::new(4, 2 * Self::BETWEEN, 0.46),
+            up: Up::new(4, 2 * Self::BETWEEN, 0.5),
             needs: [ONE; Self::HOLD],
             needs_at: 0,
             least: ONE,
@@ -392,12 +419,17 @@ impl Block for Limiter {
     fn process(&mut self, audio: &mut [f32]) {
         let ceiling = gain(Self::CEILING_DB);
         for x in audio {
-            // A broken number must not break the gain for ever after.
-            let new = if x.is_finite() { *x } else { 0.0 };
+            let new = sane(*x);
             self.up.push(new);
             let sample = self.past[(self.at + Self::LATENCY - Self::BETWEEN) % Self::LATENCY];
-            let peak = (0..4).fold(sample.abs(), |peak, phase| peak.max(self.up.at(phase).abs()));
-            let need = if peak <= ceiling { ONE } else { (ceiling / peak * ONE as f32) as u32 };
+            let peak = (0..4).fold(sample.abs(), |peak, phase| {
+                peak.max(self.up.at(phase).abs())
+            });
+            let need = if peak <= ceiling {
+                ONE
+            } else {
+                (ceiling / peak * ONE as f32) as u32
+            };
 
             let gone = std::mem::replace(&mut self.needs[self.needs_at], need);
             self.needs_at = (self.needs_at + 1) % Self::HOLD;
@@ -420,7 +452,11 @@ impl Block for Limiter {
 
             let old = std::mem::replace(&mut self.past[self.at], new);
             self.at = (self.at + 1) % Self::LATENCY;
-            *x = if gain == ONE { old } else { old * (gain as f32 / ONE as f32) };
+            *x = if gain == ONE {
+                old
+            } else {
+                old * (gain as f32 / ONE as f32)
+            };
         }
     }
     fn latency(&self) -> usize {
@@ -459,7 +495,10 @@ struct Frame {
 impl Howl {
     const SIZE: usize = 1024;
     const HOP: usize = 480;
-    const SILENT: Frame = Frame { db: -120.0, tone: None };
+    const SILENT: Frame = Frame {
+        db: -120.0,
+        tone: None,
+    };
     /// Frames of evidence for a tone, and how much it must grow in that time.
     const TONE: usize = 25;
     const GROWTH_DB: f32 = 5.0;
@@ -476,7 +515,9 @@ impl Howl {
 
     pub fn new() -> Self {
         let fft = RealFftPlanner::new().plan_fft_forward(Self::SIZE);
-        let hann = |i: usize| 0.5 - 0.5 * (std::f32::consts::TAU * (i as f32 + 0.5) / Self::SIZE as f32).cos();
+        let hann = |i: usize| {
+            0.5 - 0.5 * (std::f32::consts::TAU * (i as f32 + 0.5) / Self::SIZE as f32).cos()
+        };
         Self {
             window: (0..Self::SIZE).map(hann).collect(),
             recent: vec![0.0; Self::SIZE].into(),
@@ -495,7 +536,9 @@ impl Howl {
         while !audio.is_empty() {
             let (now, later) = audio.split_at(audio.len().min(Self::HOP - self.filled));
             let from = Self::SIZE - Self::HOP + self.filled;
-            self.recent[from..from + now.len()].copy_from_slice(now);
+            for (recent, &x) in self.recent[from..].iter_mut().zip(now) {
+                *recent = sane(x);
+            }
             self.filled += now.len();
             audio = later;
             if self.filled == Self::HOP {
@@ -521,12 +564,18 @@ impl Howl {
         // The squares under a Hann window add up to 3/8, half of them in the negative frequencies.
         let db = 10.0 * (total / (0.1875 * (Self::SIZE as f32).powi(2)) + 1e-12).log10();
         // Small loudspeakers cannot howl below 190 Hz.
-        let top = (4..254).fold(4, |top, bin| if power(bin) > power(top) { bin } else { top });
+        let top = (4..254).fold(
+            4,
+            |top, bin| if power(bin) > power(top) { bin } else { top },
+        );
         let around: f32 = (top - 2..=top + 2).map(power).sum();
         let [a, b, c] = [top - 1, top, top + 1].map(|bin| (power(bin) + 1e-20).ln());
         let tone = top as f32 + 0.5 * (a - c) / (a - 2.0 * b + c - 1e-9);
         let rules = db > -60.0 && around > Self::SHARE[(tone > Self::HIGH) as usize] * total;
-        Frame { db, tone: rules.then_some(tone) }
+        Frame {
+            db,
+            tone: rules.then_some(tone),
+        }
     }
 
     fn is_steady(&self) -> bool {
@@ -539,7 +588,8 @@ impl Howl {
         let (low, high) = span(frames.iter().filter_map(|f| f.tone));
         // A sound on top may spoil a frame or two.
         let missing = frames.iter().filter(|f| f.tone.is_none()).count();
-        let mean = |frames: &[Frame]| frames.iter().map(|f| f.db).sum::<f32>() / frames.len() as f32;
+        let mean =
+            |frames: &[Frame]| frames.iter().map(|f| f.db).sum::<f32>() / frames.len() as f32;
         let (then, now) = (mean(&frames[..5]), mean(&frames[Self::TONE - 5..]));
         missing <= 2
             && high - low < Self::DRIFT[(low > Self::HIGH) as usize]
@@ -555,7 +605,9 @@ impl Howl {
 
 /// Least and greatest.
 fn span(values: impl Iterator<Item = f32>) -> (f32, f32) {
-    values.fold((f32::MAX, f32::MIN), |(low, high), x| (low.min(x), high.max(x)))
+    values.fold((f32::MAX, f32::MIN), |(low, high), x| {
+        (low.min(x), high.max(x))
+    })
 }
 
 impl Default for Howl {
@@ -577,7 +629,10 @@ mod tests {
 
     /// Highest point of the wave between the samples too, in dBFS.
     fn true_peak(audio: &[f32]) -> f32 {
-        20.0 * convert(audio, 48_000, 768_000).iter().fold(1e-9f32, |m, x| m.max(x.abs())).log10()
+        20.0 * convert(audio, 48_000, 768_000)
+            .iter()
+            .fold(1e-9f32, |m, x| m.max(x.abs()))
+            .log10()
     }
 
     /// Syllables with pitch and rests, about as loud as speech.
@@ -586,7 +641,9 @@ mod tests {
             let (from, to) = ([120.0, 150.0, 110.0][i % 3], [140.0, 100.0, 130.0][i % 3]);
             let mut s = glide(from, to, 14_400).0;
             let len = s.len();
-            s.iter_mut().enumerate().for_each(|(i, x)| *x *= (i.min(len - i) as f32 / 960.0).min(1.0));
+            s.iter_mut()
+                .enumerate()
+                .for_each(|(i, x)| *x *= (i.min(len - i) as f32 / 960.0).min(1.0));
             s.resize(if i % 5 == 4 { 38_400 } else { 16_800 }, 0.0);
             s
         };
@@ -601,7 +658,16 @@ mod tests {
         // EBU Tech 3341, cases 3 to 5 in one channel: quiet parts do not count, very quiet ones not at all.
         for (parts, want) in [
             (vec![(-36.0, 10), (-23.0, 60), (-36.0, 10)], -26.0),
-            (vec![(-72.0, 10), (-36.0, 10), (-23.0, 60), (-36.0, 10), (-72.0, 10)], -26.0),
+            (
+                vec![
+                    (-72.0, 10),
+                    (-36.0, 10),
+                    (-23.0, 60),
+                    (-36.0, 10),
+                    (-72.0, 10),
+                ],
+                -26.0,
+            ),
             (vec![(-26.0, 20), (-20.0, 20), (-26.0, 20)], -26.0),
         ] {
             let mut meter = Loudness::new();
@@ -638,7 +704,12 @@ mod tests {
             // Quiet noise in a long pause is not pulled up.
             let before = rider.gain_db();
             rider.process(&mut scaled(&noise(10 * 48_000), -45.0));
-            assert!((rider.gain_db() - before).abs() < 0.35, "{} to {}", before, rider.gain_db());
+            assert!(
+                (rider.gain_db() - before).abs() < 0.35,
+                "{} to {}",
+                before,
+                rider.gain_db()
+            );
         }
     }
 
@@ -655,7 +726,10 @@ mod tests {
             .collect();
         for w in gains.windows(2) {
             let seconds = (w[1].0 - w[0].0) as f32 / RATE;
-            assert!((w[1].1 - w[0].1).abs() < 1.05 * Rider::SPEED * seconds + 1e-3, "{w:?}");
+            assert!(
+                (w[1].1 - w[0].1).abs() < 1.05 * Rider::SPEED * seconds + 1e-3,
+                "{w:?}"
+            );
         }
         assert!(rider.gain_db() > 5.0);
     }
@@ -688,15 +762,33 @@ mod tests {
     fn limiter_holds_the_true_peak() {
         let mut n = Noise::new(9);
         // Quarter-rate sine between the samples, dense noise, single clicks, a sudden tone, shouted speech.
-        let quarter: Vec<f32> = (0..9600).map(|i| 2.0 * (std::f32::consts::FRAC_PI_4 * (2 * i + 1) as f32).sin()).collect();
-        let mut band = [Svf::new(Shape::LowPass, 15_000.0, 0.54, 0.0), Svf::new(Shape::LowPass, 15_000.0, 1.3, 0.0)];
-        let dense: Vec<f32> = (0..19_200).map(|_| crate::fx::filter::in_series(&mut band, 3.0 * n.step())).collect();
-        let clicks: Vec<f32> = (0..19_200).map(|i| if i % 1999 == 0 { 4.0 } else { 0.1 * n.step() }).collect();
-        let sudden = [vec![0.0; 2400], scaled(&sine(7000.0, 9600), 12.0), vec![0.0; 2400]].concat();
+        let quarter: Vec<f32> = (0..9600)
+            .map(|i| 2.0 * (std::f32::consts::FRAC_PI_4 * (2 * i + 1) as f32).sin())
+            .collect();
+        let mut band = [
+            Svf::new(Shape::LowPass, 15_000.0, 0.54, 0.0),
+            Svf::new(Shape::LowPass, 15_000.0, 1.3, 0.0),
+        ];
+        let dense: Vec<f32> = (0..19_200)
+            .map(|_| crate::fx::filter::in_series(&mut band, 3.0 * n.step()))
+            .collect();
+        let clicks: Vec<f32> = (0..19_200)
+            .map(|i| if i % 1999 == 0 { 4.0 } else { 0.1 * n.step() })
+            .collect();
+        let sudden = [
+            vec![0.0; 2400],
+            scaled(&sine(7000.0, 9600), 12.0),
+            vec![0.0; 2400],
+        ]
+        .concat();
         let shout = scaled(&speech(1), 24.0);
-        for (name, audio) in
-            [("quarter", quarter), ("noise", dense), ("clicks", clicks), ("sudden", sudden), ("shout", shout)]
-        {
+        for (name, audio) in [
+            ("quarter", quarter),
+            ("noise", dense),
+            ("clicks", clicks),
+            ("sudden", sudden),
+            ("shout", shout),
+        ] {
             let mut out = audio.clone();
             Limiter::new().process(&mut out);
             let peak = true_peak(&out);
@@ -738,7 +830,12 @@ mod tests {
         // The direct sound and 60 reflections that die away within 0.2 s.
         let mut n = Noise::new(late as u32);
         let echoes: Vec<(usize, f32)> = (0..60)
-            .map(|i| (i * 160 + (n.step().abs() * 150.0) as usize, n.step() * gain(i as f32 * -0.5)))
+            .map(|i| {
+                (
+                    i * 160 + (n.step().abs() * 150.0) as usize,
+                    n.step() * gain(i as f32 * -0.5),
+                )
+            })
             .collect();
         let answer = |hz: f32| {
             let turn = |at: usize| (std::f32::consts::TAU * hz * at as f32 / RATE).sin_cos();
@@ -749,13 +846,21 @@ mod tests {
             re.hypot(im)
         };
         // Small loudspeakers have no bass, soft furniture takes the treble.
-        let mut sound = [Svf::new(Shape::HighPass, 400.0, 0.7, 0.0), Svf::new(Shape::LowPass, 5000.0, 0.7, 0.0)];
+        let mut sound = [
+            Svf::new(Shape::HighPass, 400.0, 0.7, 0.0),
+            Svf::new(Shape::LowPass, 5000.0, 0.7, 0.0),
+        ];
         let most = (400..5000).map(|hz| answer(hz as f32)).fold(0.0, f32::max);
         let mut speaker = vec![0.0f32; voice.len()];
         let mut mic = vec![0.0f32; voice.len()];
         for i in 0..voice.len() {
-            let back: f32 = echoes.iter().filter(|e| i >= late + e.0).map(|e| speaker[i - late - e.0] * e.1).sum();
-            mic[i] = voice[i] + sound.iter_mut().fold(back, |x, f| f.step(x)) * gain(loop_db) / most;
+            let back: f32 = echoes
+                .iter()
+                .filter(|e| i >= late + e.0)
+                .map(|e| speaker[i - late - e.0] * e.1)
+                .sum();
+            mic[i] =
+                voice[i] + sound.iter_mut().fold(back, |x, f| f.step(x)) * gain(loop_db) / most;
             speaker[i] = mic[i].clamp(-1.0, 1.0);
         }
         mic
@@ -764,7 +869,13 @@ mod tests {
     #[test]
     fn howl_is_noticed_and_voices_are_not() {
         let voice = scaled(&speech(12), -6.0);
-        for (late, loop_db) in [(1400, 1.5), (1400, 4.0), (4800, 3.0), (9600, 3.0), (9600, 6.0)] {
+        for (late, loop_db) in [
+            (1400, 1.5),
+            (1400, 4.0),
+            (4800, 3.0),
+            (9600, 3.0),
+            (9600, 6.0),
+        ] {
             let mic = room(&voice, loop_db, late);
             let mut howl = Howl::new();
             let at = mic.chunks(480).position(|b| howl.hear(b)).map(|i| i * 480);
@@ -774,9 +885,14 @@ mod tests {
             let loud = |i: &usize| quiet(&mic[*i..i + 4800]) > quiet(&voice[*i..i + 4800]) + 6.0;
             let loud = (0..mic.len() - 4800).step_by(480).find(loud).unwrap();
             let (level, after) = (db(&mic[at - 480..at]), (at - loud) as f32 / RATE);
-            println!("late {late}, loop {loop_db} dB: noticed at {level:.0} dBFS, {after:.1} s after it drowned the voice");
+            println!(
+                "late {late}, loop {loop_db} dB: noticed at {level:.0} dBFS, {after:.1} s after it drowned the voice"
+            );
             // Slow howls are caught while still soft. Fast ones reach the limit first; then time is what counts.
-            assert!(level < -12.0 || after < 3.0, "late {late}, loop {loop_db}: {level} dBFS after {after} s");
+            assert!(
+                level < -12.0 || after < 3.0,
+                "late {late}, loop {loop_db}: {level} dBFS after {after} s"
+            );
             // A loop just below howling is left alone, and so is the voice.
             let mut howl = Howl::new();
             assert!(!room(&voice, -6.0, late).chunks(480).any(|b| howl.hear(b)));
@@ -784,7 +900,9 @@ mod tests {
         for hz in [180.0, 260.0, 420.0] {
             // Someone sings and gets louder.
             let mut song = vowel(hz, [320.0, 900.0, 2300.0], 96_000);
-            song.iter_mut().enumerate().for_each(|(i, x)| *x *= gain(i as f32 / 96_000.0 * 24.0 - 12.0));
+            song.iter_mut()
+                .enumerate()
+                .for_each(|(i, x)| *x *= gain(i as f32 / 96_000.0 * 24.0 - 12.0));
             let mut howl = Howl::new();
             assert!(!song.chunks(480).any(|b| howl.hear(b)), "{hz} Hz");
         }
@@ -796,7 +914,9 @@ mod tests {
         let mut audio = vec![0.0; 960];
         audio[300] = 0.1;
         chain.process(&mut audio);
-        let peak = (0..960).max_by(|&a, &b| audio[a].abs().total_cmp(&audio[b].abs())).unwrap();
+        let peak = (0..960)
+            .max_by(|&a, &b| audio[a].abs().total_cmp(&audio[b].abs()))
+            .unwrap();
         assert_eq!(peak, 300 + chain.latency());
     }
 }

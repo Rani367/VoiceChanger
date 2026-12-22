@@ -1,6 +1,7 @@
 //! The two filters that never move: rumble out of the microphone, and the ear's weighting for loudness.
 //! (Filters that move are in `fx::filter`.)
 
+use crate::fx::parts::sane;
 use crate::{Block, RATE};
 
 /// Second-order filter in double precision, which corners far below the sample rate need.
@@ -23,7 +24,10 @@ impl Biquad {
         let alpha = sin * std::f64::consts::FRAC_1_SQRT_2;
         let a0 = 1.0 + alpha;
         let side = (1.0 + cos) / 2.0 / a0;
-        Self::new([side, -2.0 * side, side], [-2.0 * cos / a0, (1.0 - alpha) / a0])
+        Self::new(
+            [side, -2.0 * side, side],
+            [-2.0 * cos / a0, (1.0 - alpha) / a0],
+        )
     }
 
     pub fn step(&mut self, x: f64) -> f64 {
@@ -45,7 +49,8 @@ impl Biquad {
     }
 }
 
-/// Removes rumble, hum and offset below the voice.
+/// Removes rumble, hum and offset below the voice. A broken number from a driver becomes silence here, so that no
+/// later stage can choke on it.
 pub struct HighPass(Biquad);
 
 impl HighPass {
@@ -63,7 +68,7 @@ impl Default for HighPass {
 impl Block for HighPass {
     fn process(&mut self, audio: &mut [f32]) {
         for x in audio {
-            *x = self.0.step(*x as f64) as f32;
+            *x = self.0.step(sane(*x) as f64) as f32;
         }
         self.0.settle();
     }
@@ -91,7 +96,10 @@ impl Ear {
     /// Energy of a stretch of sound as heard. Divide by its length for the mean.
     pub fn energy(&mut self, audio: &[f32]) -> f64 {
         let [head, low] = &mut self.0;
-        let sum = audio.iter().map(|&x| low.step(head.step(x as f64)).powi(2)).sum();
+        let sum = audio
+            .iter()
+            .map(|&x| low.step(head.step(sane(x) as f64)).powi(2))
+            .sum();
         head.settle();
         low.settle();
         sum
@@ -115,7 +123,12 @@ mod tests {
 
     #[test]
     fn rumble_goes_and_voices_stay() {
-        for (hz, low, high) in [(10.0, -99.0, -33.0), (30.0, -99.0, -14.0), (70.0, -3.1, -2.9), (85.0, -2.0, -1.0)] {
+        for (hz, low, high) in [
+            (10.0, -99.0, -33.0),
+            (30.0, -99.0, -14.0),
+            (70.0, -3.1, -2.9),
+            (85.0, -2.0, -1.0),
+        ] {
             let db = response(&mut HighPass::new(), hz);
             assert!((low..high).contains(&db), "{hz} Hz: {db}");
         }
@@ -134,6 +147,13 @@ mod tests {
             filter.process(&mut audio);
         }
         assert!(audio.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn broken_numbers_do_not_spread() {
+        let mut audio = [0.1, f32::NAN, 0.1, f32::INFINITY, 0.1];
+        HighPass::new().process(&mut audio);
+        assert!(audio.iter().all(|x| x.abs() < 0.2));
     }
 
     #[test]

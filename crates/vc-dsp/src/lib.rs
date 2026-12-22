@@ -1,10 +1,15 @@
 //! Signal processing on mono 48 kHz `f32` blocks. See `docs/architecture.md` for the rules.
+//!
+//! In the order of the live graph: [`clean::Clean`], the neural voice, [`shape::Shaper`],
+//! [`character::Character`], [`level::Finish`]. [`meter::Meter`] may listen anywhere.
 
 pub mod character;
 pub mod clean;
 mod dfn3;
 pub mod filter;
 pub mod fx;
+#[cfg(test)]
+mod hostile;
 pub mod level;
 pub mod meter;
 pub mod resample;

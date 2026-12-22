@@ -227,8 +227,9 @@ mod tests {
                 for r in 0..rows {
                     for c in 0..outputs {
                         let column = &w.w[c / LANES * inputs..];
-                        let mut want: f32 =
-                            (0..inputs).map(|i| x[r * 9 + i] * column[i][c % LANES]).sum();
+                        let mut want: f32 = (0..inputs)
+                            .map(|i| x[r * 9 + i] * column[i][c % LANES])
+                            .sum();
                         want += then.bias.map_or(0.0, |b| b[c]);
                         want += if then.add { old[r * 100 + c] } else { 0.0 };
                         if then.relu {

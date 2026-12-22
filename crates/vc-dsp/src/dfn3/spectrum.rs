@@ -26,7 +26,10 @@ pub struct Frames {
 impl Frames {
     pub fn new() -> Self {
         let mut planner = RealFftPlanner::new();
-        let (forward, inverse) = (planner.plan_fft_forward(SIZE), planner.plan_fft_inverse(SIZE));
+        let (forward, inverse) = (
+            planner.plan_fft_forward(SIZE),
+            planner.plan_fft_inverse(SIZE),
+        );
         let scratch = forward.get_scratch_len().max(inverse.get_scratch_len());
         Self {
             forward,
@@ -51,7 +54,10 @@ impl Frames {
         self.time[..HOP].copy_from_slice(&self.last_in);
         self.time[HOP..].copy_from_slice(audio);
         self.last_in = *audio;
-        self.time.iter_mut().zip(&self.window).for_each(|(x, w)| *x *= w);
+        self.time
+            .iter_mut()
+            .zip(&self.window)
+            .for_each(|(x, w)| *x *= w);
         self.forward
             .process_with_scratch(&mut self.time, spectrum, &mut self.scratch)
             .expect("sizes are fixed");
@@ -65,7 +71,10 @@ impl Frames {
         self.inverse
             .process_with_scratch(spectrum, &mut self.time, &mut self.scratch)
             .expect("sizes are fixed");
-        self.time.iter_mut().zip(&self.window).for_each(|(x, w)| *x *= w);
+        self.time
+            .iter_mut()
+            .zip(&self.window)
+            .for_each(|(x, w)| *x *= w);
         for i in 0..HOP {
             audio[i] = self.last_out[i] + self.time[i];
             self.last_out[i] = self.time[HOP + i];
