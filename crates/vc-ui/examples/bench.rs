@@ -115,6 +115,12 @@ impl Bench {
                 summary(gaps.clone()),
                 gaps.len()
             );
+        } else if log.frames.len() > 9 {
+            println!("    this display does not report when pictures were shown");
+        }
+        if log.frames.len() > 9 {
+            let steps = log.frames.windows(2).map(|w| (w[1].time - w[0].time) * 1e3).filter(|g| *g < 250.0).collect();
+            println!("    clock steps      {} ms", summary(steps));
             println!("    CPU per frame    {} ms (describing and painting {})", f(|x| x.cpu), f(|x| x.ui));
             println!("    waiting for GPU  {} ms", f(|x| x.wait));
             let gpu = gfx.gpu_times.iter().skip(self.gpu_from.min(gfx.gpu_times.len())).map(|x| *x as f64).collect();

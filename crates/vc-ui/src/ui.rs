@@ -647,6 +647,8 @@ pub struct Ui {
     pub pointer: Option<Vec2>,
     /// Files being dragged over the window.
     pub files_over: Vec<PathBuf>,
+    /// Toasts gather at the bottom of this part of the window; the whole window when absent.
+    pub toast_area: Option<Rect>,
 
     pub(crate) text: Option<Box<TextSystem>>,
     tree: TaffyTree<usize>,
@@ -661,6 +663,8 @@ pub struct Ui {
     order: Vec<Focusable>,
     signals: HashMap<Id, Signal>,
     free_keys: Vec<KeyPress>,
+    /// Keys that nobody had the focus to take and that are still down.
+    held: Vec<crate::input::Key>,
     hovered: Vec<Id>,
     pressed: Option<(Id, Vec2)>,
     /// How far the pointer went since it was pressed.
@@ -701,6 +705,8 @@ impl Ui {
             mods: Mods::default(),
             pointer: None,
             files_over: Vec::new(),
+            toast_area: None,
+            held: Vec::new(),
             text: Some(Box::new(text)),
             tree: TaffyTree::with_capacity(512),
             nodes: Vec::new(),
@@ -1004,6 +1010,13 @@ impl Ui {
         self.again = true;
         true
     }
+    /// Whether a letter nobody had the focus to take is still down, for things that last as long
+    /// as a key is held.
+    pub fn holds(&self, c: char) -> bool {
+        self.held
+            .iter()
+            .any(|k| matches!(k, crate::input::Key::Character(s) if s.chars().flat_map(char::to_lowercase).eq([c])))
+    }
     pub fn focused(&self) -> Option<Id> {
         self.focus
     }
@@ -1184,7 +1197,16 @@ impl Ui {
                 self.key(k);
                 true
             }
-            Event::KeyUp(_) => false,
+            Event::KeyUp(k) => {
+                let same = |h: &crate::input::Key| match (h, &k.key) {
+                    // Shift may have been let go in between.
+                    (crate::input::Key::Character(a), crate::input::Key::Character(b)) => a.eq_ignore_ascii_case(b),
+                    (a, b) => a == b,
+                };
+                let before = self.held.len();
+                self.held.retain(|h| !same(h));
+                self.held.len() != before
+            }
             Event::Preedit(text, cursor) => {
                 let Some(id) = self.focus else { return false };
                 self.signal(id).preedit = Some((text, cursor));
@@ -1218,6 +1240,7 @@ impl Ui {
                 self.active_window = on;
                 if !on {
                     self.pressed = None;
+                    self.held.clear();
                     self.mods = Mods::default();
                 }
                 true
@@ -1314,7 +1337,12 @@ impl Ui {
                 }
                 self.signal(id).keys.push(k)
             }
-            _ => self.free_keys.push(k),
+            _ => {
+                if !k.repeat {
+                    self.held.push(k.key.clone())
+                }
+                self.free_keys.push(k)
+            }
         }
     }
 
@@ -1778,6 +1806,11 @@ impl Ui {
     /// Finds an element by its accessible name, as tests and screen readers do.
     pub fn find(&self, label: &str) -> Option<Rect> {
         self.access.iter().find(|n| n.1.label() == Some(label)).map(|n| self.rect(Id(n.0.0)))
+    }
+
+    /// Every element with this accessible name.
+    pub fn rects(&self, label: &str) -> Vec<Rect> {
+        self.access.iter().filter(|n| n.1.label() == Some(label)).map(|n| self.rect(Id(n.0.0))).collect()
     }
 
     /// Every accessible name on screen.

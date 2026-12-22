@@ -88,6 +88,10 @@ impl Native {
     }
 
     pub fn screen_changed(&self) {}
+    pub fn cap(&mut self, _: f32) {}
+    pub fn capped(&self) -> bool {
+        false
+    }
     pub fn over_control(&self, _: bool) {}
 
     /// Frames follow one another while `on`: each waits for the swap chain, which waits for the
@@ -145,7 +149,11 @@ impl Native {
             let k = scale as f32;
             let r = rect(r.x * k, r.y * k, r.w * k, r.h * k);
             let r = RECT { left: r.x as i32, top: r.y as i32, right: r.right() as i32, bottom: r.bottom() as i32 };
-            if sense.has(Sense::WINDOW) { f.drag.push(r) } else { f.keep.push(r) }
+            if sense.has(Sense::WINDOW) {
+                f.drag.push(r)
+            } else if sense.has(Sense::HOVER) {
+                f.keep.push(r)
+            }
         }
     }
 
