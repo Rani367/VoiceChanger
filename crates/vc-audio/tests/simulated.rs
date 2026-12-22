@@ -513,6 +513,36 @@ fn devices_come_and_go() {
 
 /// The way it looks on Windows: the virtual microphone is a cable among ordinary devices, and
 /// installing it may have made it the default for everything.
+/// A cable plays the last thing it carried to the next listener, so it must end on silence.
+#[test]
+fn a_cable_is_left_empty() {
+    for (transport, at_least) in [(Transport::Virtual, 0.2), (Transport::BuiltIn, 0.0)] {
+        let sim = SimBackend::new(12);
+        sim.plug(SimDevice::new("mic", Direction::Input, 48000.0));
+        sim.set_signal("mic", Arc::new(voice));
+        let mut out = SimDevice::new("out", Direction::Output, 48000.0);
+        out.info.transport = transport;
+        sim.plug(out);
+        // Seconds of silence at the end of what the device got, and whether it ever got sound.
+        let end = Arc::new(Mutex::new((0.0f64, false)));
+        let e = end.clone();
+        sim.listen("out", Box::new(move |p: &Played| {
+            let mut e = e.lock().unwrap();
+            match p.samples.iter().rposition(|x| *x != 0.0) {
+                Some(i) => *e = ((p.samples.len() - 1 - i) as f64 * p.seconds_per_frame, true),
+                None => e.0 += p.samples.len() as f64 * p.seconds_per_frame,
+            }
+        }));
+        let mut s = Session::new(Arc::new(sim.clone()), Box::new(Through(480)), SessionConfig::default()).unwrap();
+        s.set_output(Slot::VirtualMic, Route::Uid("out".into()));
+        s.start();
+        run(&sim, &mut s, 2.0);
+        s.stop();
+        let (silence, sounded) = *end.lock().unwrap();
+        assert!(sounded && silence >= at_least && silence < at_least + 0.15, "{transport:?}: {silence} s of silence");
+    }
+}
+
 #[test]
 fn a_cable_is_used_and_never_listened_to() {
     let sim = SimBackend::new(11);

@@ -113,6 +113,10 @@ struct Output {
     open: Option<Open>,
 }
 
+/// A virtual cable keeps the last sound it carried and plays it to whoever listens next, so silence
+/// has to push it out before the stream closes. VB-CABLE holds 149 ms unless the user changed it.
+const CABLE_FLUSH: Duration = Duration::from_millis(250);
+
 pub struct Session {
     backend: Arc<dyn Backend>,
     cfg: SessionConfig,
@@ -395,6 +399,10 @@ impl Session {
         // Fade whatever is affected, all at once.
         let affected: Vec<Slot> = SLOTS.into_iter().filter(|s| change_in || change_out[*s as usize]).collect();
         self.quiet(&affected);
+        let carries_on = |s: Slot| self.outputs[s as usize].open.as_ref().is_some_and(|o| o.stream.info().transport == Transport::Virtual);
+        if SLOTS.into_iter().any(|s| change_out[s as usize] && carries_on(s)) {
+            self.backend.sleep(CABLE_FLUSH);
+        }
 
         if change_in {
             self.input = None;
