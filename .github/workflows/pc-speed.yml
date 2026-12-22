@@ -1,0 +1,28 @@
+# How long one 80 ms block of the live engine takes on PC processors. Layouts only, random weights.
+name: pc-speed
+on:
+  push:
+    branches: [main, pc-speed]
+    paths: ["tools/ml/pc/**", ".github/workflows/pc-speed.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  time:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Time it
+        shell: pwsh
+        env:
+          ORT_DISABLE_TELEMETRY: "1"
+        run: |
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed | Format-List
+          python --version
+          python -m pip install -q numpy onnx==1.24.0 onnxruntime==1.32.0
+          python tools/ml/pc/timing.py tools/ml/pc/layouts work --tiers q8,f32 --threads 1,2,4 --secs 25
