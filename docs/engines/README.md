@@ -148,13 +148,19 @@ Two sources are few: 0.1 mos between two voices means nothing.
 | Best, 80 ms block, quiet: Python with the same networks, from [speed.md](speed.md) | **35 / 36** | 2 to 4 |
 | Best, from the Rust start-up test, provisional | 43 / 60 | 22 |
 | Best, 15 s in real time, provisional | 64 / 133, most blocks late | 26 |
+| Best, 15 s in real time with 50 ms to spare, a game in the background | 47 / 64, **37 of 183 late** | 6 |
 | Graphics processor `8_6`, 15 s in real time, provisional | 64 / 78, 21 of 183 late with 80 ms to spare | 29 |
 
 - **The Rust engine costs no more than the Python one it was made from**, measured side by side at load 27: 209 against 225 million cycles and 362 against 370 million instructions per block. So the quiet 35 ms should hold for it **(inferred, not measured)**.
 - The slowest single `process` call of a run took 0.02 to 4 ms; the long ones are other programs taking the core. 0 allocations on our side while running.
+- **Behind a game in full screen the engine does not keep up.** macOS turns its game mode on and takes the fast cores away: with a Unity game in front, nothing else running and
+  a load average of 5 to 8, one 80 ms block of `8_6` took 582 / 712 ms (p50 / p95) from hand-over to result instead of 54 / 67, at both priorities. No delay helps then; the app says so and adds none.
+  Whether the graphics processor, or threads in the audio device's work group, get through was not tried.
 - With a busy processor the graphics processor is the steadier one, so the start-up test tries it on an M5 too when the processor fails.
 - Opening the studio: under 0.1 s once the checksums are known; the very first start was not measured. A live engine is ready after 1.5 to 2.5 s, or 6 s with the approved networks. The start-up test takes 20 to 55 s, longer if it compiles.
 - Files: 10 s of sound in 4.2 to 7.1 s on the graphics processor at load 21 to 43 (provisional). Opening the file engine peaks at 4.7 GB of memory.
+- An hour in one file keeps its place to the 10 ms at the end, and silence costs little (62 s and 98 s for an hour with 24 s of speech). It is not bounded in memory: input and output lie there whole, 0.7 GB each at 48 kHz.
+- 30 simulated minutes of the live engine: loudness within 0.1 dB, pitch within 0.4 Hz, no late block, memory falling (`tests/hard_use.rs`, `--ignored`).
 
 **PCs: estimates and one measurement.** Two server processors were timed with the networks alone ([pc-timings.md](pc-timings.md)): one core of an EPYC 9V45 needs 98 ms of the 80. For four desktop cores we estimate 30 to 45 ms **(estimate)**: real time, but not beside a game.
 For graphics cards there is no figure of ours at all; w-okada's own DirectX engine needs 11 ms for the same voice on a Radeon RX 7900 XTX **(his measurement)**. Promise nothing before the start-up test has run on the PC in question.
@@ -199,4 +205,5 @@ Watch for: graphics times that grow after some seconds (the card clocks down), "
 - A driver update does not start the test again. Deleting the cache folder does.
 - The pitch and expression sliders do nothing in the file engine. `file_as_live` follows them.
 - Live clones only lean towards the person; see `clone.rs`.
-- `know_speaker` with a pitch that changes afterwards was not measured.
+- `know_speaker` and then another voice: the first 4 s score mos 4.08 instead of 4.15 (12 files), which is next to nothing.
+- **Whispering does not work well**: mos 2.1 and more than half of the words changed (8 files, whispers made from real speech). Voices far below or above the usual range lose half of the words too.

@@ -174,8 +174,10 @@ begin
     Sleep(100);
   end;
   { It hangs. Half of its files would stay. }
-  if FindWindowByClassName('{#Id}') <> 0 then
+  if FindWindowByClassName('{#Id}') <> 0 then begin
+    Log('The app does not end. It is stopped by force.');
     Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#Exe}', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  end;
   { Its files are free a moment after its windows are gone. }
   Sleep(500);
 end;

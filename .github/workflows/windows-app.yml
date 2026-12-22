@@ -149,11 +149,12 @@ jobs:
         if: always() && steps.do.outputs.gpu == 'true'
         timeout-minutes: 25
         env:
-          VC_MODELS: ${{ github.workspace }}\stand-in
+          VC_MODELS: ${{ github.workspace }}\stand-in-files
           VC_CACHE: ${{ github.workspace }}\cache-gpu
           VC_SOFTWARE_GRAPHICS: 1
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
+          python tools/ml/pc/stand_in.py fill stand-in-files --files
           # The software adapter needs about seven seconds for a block of 80 ms, so this proves that it is right and not that it is fast.
           cargo test --profile ci -p vc-voice --test graphics --no-fail-fast -- --nocapture --test-threads 1 2>&1 | Tee-Object out/graphics.txt
           $code = $LASTEXITCODE

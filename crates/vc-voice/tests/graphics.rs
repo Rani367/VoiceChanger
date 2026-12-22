@@ -100,6 +100,52 @@ fn the_graph_gives_the_processors_numbers() {
     }
 }
 
+/// The two networks of the file engine that may run on the device. The app compares them itself, once, before it uses them.
+#[test]
+#[cfg_attr(not(windows), ignore = "compiles for a minute and needs a graphics processor")]
+fn the_file_engines_networks_give_the_processors_numbers() {
+    use vc_voice::chatterbox::{FOLDER, Role, Spec, spec::shape};
+    let Some((rvc, _turn)) = rvc() else { return };
+    let folder = rvc.runtime().models().join(FOLDER);
+    let spec = Spec::of_folder(&folder).unwrap();
+    for role in [Role::Vocoder, Role::Flow] {
+        let (g, shape) = (spec.graph(role).clone(), shape(role));
+        assert_eq!(g.device, Device::Gpu, "{role:?}");
+        if !folder.join(&g.model.file).exists() {
+            println!("SKIPPED: no {}", g.model.file);
+            continue;
+        }
+        let answers = [Device::Cpu, Device::Gpu].map(|device| {
+            #[cfg(windows)]
+            let record = (device == Device::Gpu).then(card::record);
+            let mut net = rvc.runtime().graph(FOLDER, &GraphSpec { device, ..g.clone() }, &shape).unwrap();
+            let mut state = 1u32;
+            for (i, size) in shape.inputs.iter().enumerate() {
+                // A spectrum lies around -5, the two times of a step between 0 and 1.
+                let one = size.iter().product::<usize>() == 1;
+                net.input(i).iter_mut().for_each(|y| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *y = if one { 0.5 } else { (state >> 8) as f32 / (1 << 23) as f32 - 1.0 };
+                });
+            }
+            let started = std::time::Instant::now();
+            net.run().unwrap();
+            println!("{role:?} on {device:?}: {:.0} ms", 1e3 * started.elapsed().as_secs_f32());
+            let y = net.output(0).to_vec();
+            #[cfg(windows)]
+            if let Some(record) = record {
+                drop(net);
+                let (device, others) = record.read();
+                println!("{role:?}: {device} pieces ran on the device, elsewhere {others:?}");
+            }
+            y
+        });
+        let near = nearness(&answers[0], &answers[1]);
+        println!("{role:?}: {near:.0} dB from the processor at {:.0} dB", level(&answers[0]));
+        assert!(near > 25.0, "{role:?}: {near}");
+    }
+}
+
 /// Speech through an engine that waits for its results, and milliseconds per block.
 fn convert(rvc: &Rvc, p: &Plan, x: &[f32]) -> (Vec<f32>, f32) {
     let mut e = rvc.live_with(p, Options { patient: true, ..Options::default() }).unwrap();

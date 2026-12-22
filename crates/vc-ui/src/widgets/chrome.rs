@@ -2,8 +2,9 @@
 //! their clicks (see `platform/windows.rs`), because that is what makes Snap Layouts appear.
 use crate::prelude::*;
 
-/// Width and height of one button, as in Windows 11.
-pub(crate) const CAPTION: (f32, f32) = (46.0, 32.0);
+/// Width and height of one button, as in Windows 11 above a title bar of this height. With the lower ones (32), the
+/// buttons sat visibly higher than the words beside them.
+pub(crate) const CAPTION: (f32, f32) = (46.0, 48.0);
 
 /// Draws the caption buttons in the top right corner. Does nothing where the system draws its own.
 pub fn caption_buttons(ui: &mut Ui) {

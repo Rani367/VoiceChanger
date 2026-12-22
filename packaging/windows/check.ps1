@@ -46,6 +46,14 @@ function Wait-End($p, [int] $limit = 20) {
     if (Test-Path $cdb) { & $cdb -p $p.Id -pv -c '~*k; qd' 2>&1 | Out-File "$Report\waits-$(Get-Date -Format HHmmss).txt" -Encoding utf8 }
     if ($p.WaitForExit($limit * 1000)) { return [math]::Round(((Get-Date) - $from).TotalSeconds, 1) }
 }
+# Ends the app the way its installer does, through the window that nobody sees. Gives the seconds that took, or nothing.
+Add-Type -Namespace VoiceChanger -Name Door -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t); [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr w, uint m, IntPtr a, IntPtr b);'
+function Stop-Politely($p) {
+    $door = [VoiceChanger.Door]::FindWindow('dev.voicechanger.app', [NullString]::Value)
+    if ($door -eq 0) { Note '    there is no door'; $p.Kill(); return }
+    [VoiceChanger.Door]::PostMessage($door, 0x10, 0, 0) | Out-Null
+    Wait-End $p
+}
 function Quoted([string] $s) { '"' + $s + '"' }
 $silent = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER'
 
@@ -121,14 +129,36 @@ if (-not $app.HasExited) {
     Note "    libraries: $($loaded -join ', ')"
     $strange = $app.Modules | Where-Object ModuleName -match '^(onnxruntime|DirectML|msvcp\d|vcruntime)' | Where-Object FileName -notlike "$dir*" | ForEach-Object FileName
     Check 'uses its own copies of the libraries' (-not $strange) ($strange -join ', ')
-    # A second start with a file belongs to the first one.
-    if ($Sound) {
-        $code = Run $exe @('--data', (Quoted $scratch), (Quoted (Resolve-Path $Sound).Path)) 30
-        Check 'a second start hands its file to the first' ($code -eq 0) "end code $code"
-        Start-Sleep 5
-    }
+    $took = Stop-Politely $app
+    Check 'ends at once' ($null -ne $took -and $took -lt 3 -and $app.ExitCode -eq 0) $(if ($null -ne $took) { "end code $($app.ExitCode) after $took s" } else { 'still running' })
 }
+if (-not $app.HasExited) { $app.Kill() }
 Check 'opens no connection' (-not $open) (($open | ForEach-Object { "$($_.LocalAddress):$($_.LocalPort) $($_.RemoteAddress)" } | Select-Object -Unique) -join ', ')
+Copy-Item "$scratch\cache\tuning.json" $Report -ErrorAction SilentlyContinue
+
+# ---- somebody quits while the computer is being measured ----
+Remove-Item "$scratch\cache\tuning.json" -ErrorAction SilentlyContinue
+$settings = Get-Content -Raw "$scratch\settings.json"
+Remove-Item "$scratch\settings*.json"
+$app = Start-Process $exe -ArgumentList '--background', '--data', (Quoted $scratch) -PassThru
+$null = $app.Handle
+Start-Sleep 12
+$app.Refresh()
+$busy = $app.TotalProcessorTime.TotalSeconds
+$took = Stop-Politely $app
+Check 'ends in the middle of the start-up test' ($null -ne $took -and $took -lt 5 -and $app.ExitCode -eq 0) $(if ($null -ne $took) { "end code $($app.ExitCode) after $took s, $([int]$busy) s of work until then" } else { 'still running' })
+if (-not $app.HasExited) { $app.Kill() }
+Set-Content "$scratch\settings.json" $settings -NoNewline
+
+# ---- a second start with a file belongs to the first one ----
+$app = Start-Process $exe -ArgumentList '--background', '--data', (Quoted $scratch) -PassThru
+$null = $app.Handle
+Start-Sleep 5
+if ($Sound) {
+    $code = Run $exe @('--data', (Quoted $scratch), (Quoted (Resolve-Path $Sound).Path)) 30
+    Start-Sleep 10
+    Check 'a second start hands its file to the first' ($code -eq 0 -and (Get-ChildItem "$scratch\takes" -ErrorAction SilentlyContinue)) "end code $code"
+}
 
 # ---- a new version over the running app ----
 $code = Run $Setup ($silent + "/LOG=$(Quoted "$Report\again.log")") 600
@@ -149,14 +179,13 @@ if ($admin) {
 foreach ($f in Get-ChildItem $scratch -Recurse -File -ErrorAction SilentlyContinue) { Add-Content "$Report\files.txt" ("scratch: {0,12:N0}  {1}" -f $f.Length, $f.FullName.Substring($scratch.Length + 1)) }
 if (Test-Path "$scratch\logs\log.txt") { Copy-Item "$scratch\logs\*.txt" $Report; Get-Content "$scratch\logs\log.txt" | ForEach-Object { Note "    $_" } } else { Check 'there is a log' $false }
 Check 'nothing crashed' (-not (Get-ChildItem "$scratch\logs", "$own\logs" -Filter 'crash*' -ErrorAction SilentlyContinue))
-if (Test-Path "$scratch\cache\tuning.json") {
-    Copy-Item "$scratch\cache\tuning.json" $Report
-    $t = (Get-Content -Raw "$scratch\cache\tuning.json" | ConvertFrom-Json).tuning
+if (Test-Path "$Report\tuning.json") {
+    $t = (Get-Content -Raw "$Report\tuning.json" | ConvertFrom-Json).tuning
     $t.measured | ForEach-Object { Note ("    measured: {0} {1}, {2} threads: half of the blocks under {3:N0} ms, 19 of 20 under {4:N0} ms, of {5} ms" -f $_.networks, $_.size, $_.threads, $_.p50, $_.p95, $_.block) }
     $t.refused | ForEach-Object { Note "    not used: $_" }
     $t.plans | ForEach-Object { Note "    plan: $($_.networks) $($_.size), $($_.threads) threads, wait $($_.wait)" }
 }
-Check 'the voice engine opened and was tested' (Test-Path "$scratch\cache\tuning.json")
+Check 'the voice engine opened and was tested' (Test-Path "$Report\tuning.json")
 
 # ---- in sight, and closed like any program ----
 $app = Start-Process $exe -ArgumentList '--data', (Quoted $scratch) -PassThru
@@ -172,21 +201,10 @@ try {
 $app.Refresh()
 Check 'shows its window' (-not $app.HasExited -and $app.MainWindowHandle -ne 0) "$($app.MainWindowTitle)"
 taskkill /PID $app.Id | Out-Null   # asks, without force
-$took = Wait-End $app
-Check 'ends when it is asked to' ($null -ne $took -and $took -lt 5 -and $app.ExitCode -eq 0) $(if ($null -ne $took) { "end code $($app.ExitCode) after $took s" } else { 'still running' })
-if ($null -eq $took) { $app.Kill() }
-Get-Content "$scratch\logs\log.txt" -Tail 4 | ForEach-Object { Note "    $_" }
-
-# ---- somebody quits while the computer is being measured ----
-Remove-Item "$scratch\cache" -Recurse -Force
-$app = Start-Process $exe -ArgumentList '--background', '--data', (Quoted $scratch) -PassThru
-$null = $app.Handle
-Start-Sleep 12
-taskkill /PID $app.Id | Out-Null
-$took = Wait-End $app
-Check 'ends in the middle of the start-up test' ($null -ne $took -and $took -lt 5 -and $app.ExitCode -eq 0) $(if ($null -ne $took) { "end code $($app.ExitCode) after $took s" } else { 'still running' })
-if ($null -eq $took) { $app.Kill() }
-Get-Content "$scratch\logs\log.txt" -Tail 4 | ForEach-Object { Note "    $_" }
+# Without a graphics card a picture takes seconds, and the app finishes the ones it has begun.
+$took = Wait-End $app 60
+Check 'ends when its window is closed' ($null -ne $took -and $app.ExitCode -eq 0) $(if ($null -ne $took) { "end code $($app.ExitCode) after $took s" } else { 'still running' })
+if (-not $app.HasExited) { $app.Kill() }
 
 # ---- remove, also while it runs ----
 $app = Start-Process $exe -ArgumentList '--background' -PassThru   # this time in the user's real folders
@@ -199,6 +217,7 @@ foreach ($i in 1..40) { if (-not (Test-Path $dir)) { break }; Start-Sleep 1 }
 Check 'is removed while it runs' ($code -eq 0 -and $app.WaitForExit(1000)) "end code $code"
 Get-Content "$own\logs\log.txt" -ErrorAction SilentlyContinue | ForEach-Object { Note "    $_" }
 if (-not $app.HasExited) { $app.Kill() }
+Check 'nobody had to be stopped by force' (-not (Select-String -Path "$Report\remove.log" -Pattern 'stopped by force'))
 Check 'leaves no program files' (-not (Test-Path $dir)) ((Get-ChildItem $dir -Recurse -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', ')
 $keys = 'HKCU:\Software\Classes\Applications\voice-changer.exe', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.voicechanger.app_is1' | Where-Object { Test-Path $_ }
 Check 'leaves nothing in the registry' (-not $keys -and -not (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').'Voice Changer') ($keys -join ', ')
