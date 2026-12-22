@@ -2,7 +2,7 @@
 name: windows-ui
 on:
   push:
-    branches: [main, windows-ui]
+    branches: [main]
     paths: ["crates/vc-ui/**", ".github/workflows/windows-ui.yml"]
   workflow_dispatch:
 concurrency:
