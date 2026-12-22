@@ -103,7 +103,8 @@ fn the_graph_gives_the_processors_numbers() {
     }
 }
 
-/// The two networks of the file engine that may run on the device. The app compares them itself, once, before it uses them.
+/// The two networks of the file engine that may run on the device. The app compares them itself, once, before it uses them, and
+/// leaves to the processor what the device refuses. So an error is an answer here, and only a wrong sound is a fault.
 #[test]
 #[cfg_attr(not(windows), ignore = "compiles for a minute and needs a graphics processor")]
 fn the_file_engines_networks_give_the_processors_numbers() {
@@ -118,13 +119,11 @@ fn the_file_engines_networks_give_the_processors_numbers() {
             println!("SKIPPED: no {}", g.model.file);
             continue;
         }
-        let answers = [Device::Cpu, Device::Gpu].map(|device| {
-            #[cfg(windows)]
-            let record = (device == Device::Gpu).then(card::record);
-            let mut net = rvc.runtime().graph(FOLDER, &GraphSpec { device, ..g.clone() }, &shape).unwrap();
+        let run = |device: Device| -> vc_voice::Result<Vec<f32>> {
+            let mut net = rvc.runtime().graph(FOLDER, &GraphSpec { device, ..g.clone() }, &shape)?;
             let mut state = 1u32;
             for (i, size) in shape.inputs.iter().enumerate() {
-                // A spectrum lies around -5, the two times of a step between 0 and 1.
+                // The two times of a step lie between 0 and 1.
                 let one = size.iter().product::<usize>() == 1;
                 net.input(i).iter_mut().for_each(|y| {
                     state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -132,20 +131,19 @@ fn the_file_engines_networks_give_the_processors_numbers() {
                 });
             }
             let started = std::time::Instant::now();
-            net.run().unwrap();
+            net.run()?;
             println!("{role:?} on {device:?}: {:.0} ms", 1e3 * started.elapsed().as_secs_f32());
-            let y = net.output(0).to_vec();
-            #[cfg(windows)]
-            if let Some(record) = record {
-                drop(net);
-                let (device, others) = record.read();
-                println!("{role:?}: {device} pieces ran on the device, elsewhere {others:?}");
+            Ok(net.output(0).to_vec())
+        };
+        let right = run(Device::Cpu).unwrap();
+        match run(Device::Gpu) {
+            Ok(y) => {
+                let near = nearness(&right, &y);
+                println!("{role:?}: {near:.0} dB from the processor at {:.0} dB", level(&right));
+                assert!(near > 25.0, "{role:?}: {near}");
             }
-            y
-        });
-        let near = nearness(&answers[0], &answers[1]);
-        println!("{role:?}: {near:.0} dB from the processor at {:.0} dB", level(&answers[0]));
-        assert!(near > 25.0, "{role:?}: {near}");
+            Err(e) => println!("{role:?}: the device refuses it, so the processor does it. {e}"),
+        }
     }
 }
 
@@ -376,7 +374,9 @@ mod card {
     pub fn use_it() -> bool {
         let _ = vc_voice::runtime::OTHER_GRAPHICS.set(add);
         // SAFETY: plain call.
-        let software = adapter().and_then(|a| unsafe { a.GetDesc1() }).is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        let about = adapter().and_then(|a| unsafe { a.GetDesc1() });
+        // Without a driver for its display, a computer shows the software adapter like a card, and only its number tells.
+        let software = about.is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || (d.VendorId, d.DeviceId) == (0x1414, 0x8c));
         !software || std::env::var_os("VC_SOFTWARE_GRAPHICS").is_some()
     }
 

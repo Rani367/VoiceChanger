@@ -242,12 +242,19 @@ impl<P, A: App> ApplicationHandler<Message> for Runner<P, A> {
                 accesskit_winit::WindowEvent::AccessibilityDeactivated => live.ui.set_access(false),
             },
         }
-        let _ = event_loop;
+        // Here and not only in `about_to_wait`: on Windows the loop goes on waiting after that one, until the next message.
+        // A hidden window gets none, and the app would never end.
+        if live.quit {
+            event_loop.exit()
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         if let Some(live) = &mut self.live {
-            live.window_event(event_loop, event)
+            live.window_event(event_loop, event);
+            if live.quit {
+                event_loop.exit()
+            }
         }
     }
 

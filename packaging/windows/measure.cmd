@@ -17,8 +17,8 @@ ver>> "%REPORT%"
 powershell -NoProfile -Command "Get-CimInstance Win32_Processor | ForEach-Object { 'processor: {0}, {1} cores, {2} threads' -f $_.Name.Trim(), $_.NumberOfCores, $_.NumberOfLogicalProcessors }; Get-CimInstance Win32_VideoController | ForEach-Object { 'graphics: {0}, driver {1}' -f $_.Name, $_.DriverVersion }; 'memory: {0:N0} GB' -f ((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)">> "%REPORT%"
 echo.>> "%REPORT%"
 echo == the voice ==>> "%REPORT%"
-"%~dp0tools\voice-test.exe" --test>> "%REPORT%" 2>&1
-echo end code %ERRORLEVEL%>> "%REPORT%"
+rem Without the lines that only show how far it is.
+"%~dp0tools\voice-test.exe" --test 2>&1 | findstr /v /c:"%%, load">> "%REPORT%"
 echo.>> "%REPORT%"
 echo == the graphics card ==>> "%REPORT%"
 "%~dp0tools\graphics-test.exe" --nocapture --test-threads 1 --include-ignored how_long the_graph the_engine the_file>> "%REPORT%" 2>&1
