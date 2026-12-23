@@ -13,6 +13,11 @@ pub fn unlock<T>(x: &[T]) {
     imp::set(x.as_ptr().cast(), size_of_val(x), false);
 }
 
+/// Gives back to the system what the allocator keeps of memory that was freed. Takes a moment: not while sound flows.
+pub fn trim() {
+    imp::trim()
+}
+
 /// Working set limits that leave room for `locked` bytes. Windows locks at most the minimum working
 /// set "minus a small overhead", and that minimum is only about 200 KB by default.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -31,6 +36,9 @@ mod imp {
         // SAFETY: the range is exactly a live allocation; locking does not change its contents.
         unsafe { if on { libc::mlock(p, n) == 0 } else { libc::munlock(p, n) == 0 } }
     }
+    /// Large pieces go back at once, see `MallocLargeCache` in `packaging/macos/Info.plist`. The system's call for the
+    /// others does nothing on macOS 27.
+    pub fn trim() {}
 }
 
 #[cfg(windows)]
@@ -41,7 +49,10 @@ mod imp {
             Foundation::{CloseHandle, HANDLE},
             Security::{AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_INC_WORKING_SET_NAME, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES},
             System::{
-                Memory::{GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE, SetProcessWorkingSetSizeEx, VirtualLock, VirtualUnlock},
+                Memory::{
+                    GetProcessHeap, GetProcessWorkingSetSizeEx, HEAP_FLAGS, HeapCompact, HeapOptimizeResources, HeapSetInformation, QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE,
+                    SetProcessWorkingSetSizeEx, VirtualLock, VirtualUnlock,
+                },
                 Threading::{GetCurrentProcess, OpenProcessToken},
             },
         },
@@ -49,6 +60,17 @@ mod imp {
     };
 
     const PAGE: usize = 4096;
+
+    /// Rust, the voice engine and the C libraries all use the heap of the process.
+    pub fn trim() {
+        // HEAP_OPTIMIZE_RESOURCES_INFORMATION: version 1, no flags.
+        let all = [1u32, 0];
+        // SAFETY: the two numbers are the structure that belongs to this request, and this heap lives as long as the process.
+        unsafe {
+            let _ = HeapSetInformation(None, HeapOptimizeResources, Some(all.as_ptr().cast()), size_of_val(&all));
+            let _ = GetProcessHeap().map(|h| HeapCompact(h, HEAP_FLAGS(0)));
+        }
+    }
 
     /// The limits before our first lock, and the bytes locked now.
     static STATE: Mutex<(Option<(usize, usize)>, usize)> = Mutex::new((None, 0));
@@ -112,6 +134,14 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trimming_harms_nobody() {
+        let kept: Vec<Vec<u8>> = (1..200).map(|n| vec![n as u8; 3000 * n]).collect();
+        drop((1..200).map(|n| vec![1u8; 5000 * n]).collect::<Vec<_>>());
+        trim();
+        assert!(kept.iter().enumerate().all(|(i, x)| x.iter().all(|x| *x == i as u8 + 1)));
+    }
 
     #[test]
     fn working_set_makes_room_and_returns_to_normal() {

@@ -23,7 +23,7 @@ use crate::{
     widgets, words,
 };
 use std::{path::PathBuf, rc::Rc, sync::Arc};
-use vc_core::{Command, Core, Problem, State, keys::{HotMode, Hotkeys}, state::{Choice, Export, Hear, Light, MicSetup, Progress, Size}};
+use vc_core::{Command, Core, Fact, Problem, State, keys::{HotMode, Hotkeys}, state::{Choice, Export, Hear, Light, MicSetup, Progress, Size}};
 use vc_ui::{
     app::App,
     input::{Cursor, Key},
@@ -153,6 +153,13 @@ impl Shell {
     }
 }
 
+impl std::ops::Drop for Shell {
+    fn drop(&mut self) {
+        // Before the core, which may take a moment to save.
+        self.platform.ends()
+    }
+}
+
 impl View {
     pub fn go(&mut self, p: Place) {
         if p != self.place {
@@ -184,6 +191,10 @@ impl App for Shell {
         if !on {
             self.view.let_go(&self.core)
         }
+    }
+
+    fn in_sight(&mut self, on: bool) {
+        self.core.send(Command::Tell(Fact::InSight(on)))
     }
 
     /// The voice goes on behind a call or a game, and so do the shortcuts and files that are being converted.

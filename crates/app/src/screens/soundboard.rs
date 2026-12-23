@@ -8,6 +8,7 @@ use super::{
 use crate::{
     platform::Pick,
     widgets::{Echo, chip, choose},
+    words,
 };
 use std::{collections::HashMap, f32::consts::TAU, sync::Arc};
 use vc_core::{
@@ -430,10 +431,10 @@ impl Soundboard {
         ui.add(El::row().key("line").w_full().h(1.0).bg(WHITE.alpha(0.09)));
         let line = if !s.live.on {
             "Your voice is off, so only you hear the sounds."
-        } else if s.live.silent == Some(Silent::NoVirtualMic) {
-            "Other apps cannot hear you yet, so only you hear the sounds."
         } else if s.live.silent == Some(Silent::NoMicrophone) {
             "There is no microphone, so only you hear the sounds."
+        } else if !words::sounds_reach_others(s) {
+            "Other apps cannot hear you yet, so only you hear the sounds."
         } else if matches!(s.live.silent, Some(Silent::NoVoice | Silent::Fault | Silent::DeadMicrophone)) {
             "Others hear the sounds, but not your voice."
         } else if s.live.muted {

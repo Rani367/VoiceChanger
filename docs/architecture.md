@@ -46,17 +46,23 @@ window layer of `vc-ui`, and in `app/src/platform`. Everything else is portable 
 10. Live pitch matching knows only the past: the stored profile of the user if there is one, otherwise the
     running median of the voiced frames heard so far (last 30 s). Never a statistic of a whole file.
 11. Clean-up brings speech to about -23 dBFS before it reaches an engine. Both engines were tuned there.
+12. An engine is kept ready only for somebody who may press Start: while the window is there or the microphone is open, and for
+    three minutes after that. An app that starts hidden builds none. The audio thread only hands its engine over; a job frees
+    it, and the input stays closed until that is done.
 
 ## Contracts
 
 * `vc_audio::Processor`: the live graph implements it. Two output buses are needed (what others hear,
-  what I hear), because the soundboard and monitoring have separate volumes.
+  what I hear), because the soundboard and monitoring have separate volumes. `idle` is called between two blocks and about ten
+  times a second while no input is open.
 * `vc_voice::LiveEngine` / `FileEngine`: see `crates/vc-voice/src/lib.rs`. `vc-core` uses only these, so
   it is built and tested with `vc_voice::mock`.
 * `vc_dsp::Block`: every in-place processor.
 * `vc_core::Core`: the UI sends `Command`s, reads an immutable `Arc<State>` snapshot, reads meters from
   atomics, and gets a wake-up call when something changed. The UI never blocks on the core, the core
-  never waits for the UI, and audio waits for neither.
+  never waits for the UI, and audio waits for neither. What only the window or the system knows arrives as a `Fact`, for
+  example whether the window is in sight: `vc_ui::app::App::in_sight` tells when it is hidden, minimised or back. A window
+  that is only covered counts as seen, because Windows does not tell.
 
 ## Product decisions
 

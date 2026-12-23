@@ -111,7 +111,7 @@ impl Rig {
         let w = wakes.clone();
         let (core, manual) = start(Config {
             backend: backend(sim.clone()), studio,
-            clock: Arc::new(|| SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_000_000)),
+            clock: Arc::new(|| SystemTime::UNIX_EPOCH + Duration::from_secs(4_000_000_000)),
             data: dir.path().to_path_buf(),
             wake: Arc::new(move || _ = w.fetch_add(1, Relaxed)),
         });
@@ -213,7 +213,9 @@ impl Rig {
             }
         }
         let s = self.state();
-        panic!("never happened: {what}\n{:?}\n{:?}\n{:?}", s.live, s.notices, s.setup);
+        let takes: Vec<_> = s.takes.iter().map(|t| (t.seconds, t.versions.iter().map(|v| &v.progress).collect::<Vec<_>>())).collect();
+        let (jobs, real) = (self.manual.jobs(), started.elapsed().as_secs_f32());
+        panic!("never happened: {what}\nafter {real:.1} s and {idle} rounds without a job, {jobs} jobs open\nreading {:?}, takes {takes:?}\n{:?}\n{:?}\n{:?}", s.reading, s.live, s.notices, s.setup);
     }
 
     /// Lets every job finish.

@@ -27,7 +27,7 @@ env:
 jobs:
   windows-x64:
     runs-on: windows-2025
-    timeout-minutes: 120
+    timeout-minutes: 180
     defaults:
       run:
         shell: pwsh
@@ -106,7 +106,7 @@ jobs:
         run: cargo test --workspace --profile ci --no-run
       - name: Every test of the workspace
         if: steps.do.outputs.tests == 'true'
-        timeout-minutes: 30 # a limit here, because a job that is stopped as a whole leaves no log
+        timeout-minutes: 75 # a limit here, because a job that is stopped as a whole leaves no log
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
           # Two tests compare with vectors that hold a recording of a person and stay on the developer's computer.

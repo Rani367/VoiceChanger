@@ -203,8 +203,9 @@ pub fn sane(r: &PitchRange) -> bool {
     40.0 <= r.low && r.low <= r.median && r.median <= r.high && r.high <= 1000.0
 }
 
-/// Largest shift ever applied, and the one from which a voice stops being a good match.
-pub const MOST: f32 = 14.0;
+/// Largest shift ever applied, and the one from which a voice stops being a good match. With 14 at most, deep speakers
+/// got high voices up to five semitones too low, which were less like the voice they had chosen (`docs/proof.md`).
+pub const MOST: f32 = 24.0;
 pub const FAR: f32 = 12.0;
 
 /// Semitones from the user's pitch to the voice's.
@@ -239,7 +240,9 @@ mod tests {
     fn shift_is_the_distance_between_medians() {
         let r = |m| PitchRange { low: m * 0.8, median: m, high: m * 1.3 };
         assert!((shift(r(120.0), r(210.0)) - 9.69).abs() < 0.01);
-        assert_eq!(shift(r(70.0), r(400.0)), MOST);
+        // A deep man reaches the highest voice of the library, and nobody goes through the roof.
+        assert!((shift(r(77.0), r(260.0)) - 21.1).abs() < 0.1 && (shift(r(260.0), r(70.0)) + 22.7).abs() < 0.1);
+        assert_eq!(shift(r(50.0), r(400.0)), MOST);
         assert!((Profile::remembered(r(120.0)).range().unwrap().median / 120.0 - 1.0).abs() < 0.02);
     }
 }

@@ -27,6 +27,10 @@ pub enum JobError {
 
 impl From<VoiceError> for JobError {
     fn from(e: VoiceError) -> Self {
+        // People read why in plain words, see `Display`. What the engine said is for whoever repairs it.
+        if let VoiceError::Model(why) | VoiceError::Internal(why) = &e {
+            log::warn!("the voice engine: {why}");
+        }
         if e == VoiceError::Cancelled { Self::Cancelled } else { Self::Voice(e) }
     }
 }
@@ -44,6 +48,9 @@ impl fmt::Display for JobError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => write!(f, "Cancelled."),
+            Self::Voice(VoiceError::Model(_)) => write!(f, "The voice models are missing or damaged. Install the app again."),
+            Self::Voice(VoiceError::Unsupported(_)) => write!(f, "This version of the app cannot speak with this voice."),
+            Self::Voice(VoiceError::Internal(_)) => write!(f, "The voice engine stopped."),
             Self::Voice(e) => write!(f, "{e}"),
             Self::File(e) => write!(f, "{e}"),
             Self::Crashed => write!(f, "Something went wrong inside the app."),

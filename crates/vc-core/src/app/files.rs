@@ -70,7 +70,7 @@ impl App {
     }
 
     pub(super) fn step_files(&mut self) {
-        let at_work = [self.files.job.as_ref().map(|j| j.1), self.converting()];
+        let at_work = [self.files.job.as_ref().map(|j| j.1), self.converting(), self.reads_first_line().then_some(Way::AsLive)];
         for (i, way) in WAYS.into_iter().enumerate() {
             if at_work.contains(&Some(way)) {
                 self.files.used[i] = self.now;
@@ -101,7 +101,7 @@ impl App {
         let work = move |job: &Job| {
             let audio = codec::read(&f.source, |p| job.go_on(0.05 * p))?;
             // The speaker may be anybody, so without enough speech there is no pitch to assume.
-            let order = Order { voice, sound: f.sound, way: f.way, cleanup, user: None, first: false };
+            let order = Order { voice, sound: f.sound, way: f.way, cleanup, user: None, first: false, hurry: false };
             let y = render(&*studio, &engines, &audio, &order, job)?;
             let (stem, name) = (f.source.file_stem().unwrap_or_default().to_string_lossy(), &order.voice.info.name);
             // Somebody who compares the two ways has to tell the files apart.

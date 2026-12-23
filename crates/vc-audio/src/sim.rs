@@ -477,6 +477,13 @@ impl Backend for SimBackend {
     }
     fn sleep(&self, d: Duration) {
         let until = self.now() + d.as_secs_f64();
+        let mut s = self.state();
+        // Without a stream nobody wakes the workers. Real ones look around ten times a second all the same.
+        if s.streams.is_empty() {
+            let now = s.now;
+            s.workers.values_mut().filter(|w| w.work.is_some() && w.at.is_none()).for_each(|w| w.at = Some((now, false)));
+        }
+        drop(s);
         while self.step(until) {}
     }
     fn devices(&self) -> Result<Vec<DeviceInfo>> {

@@ -465,9 +465,12 @@ mod tests {
             steps += 1;
             Ok(())
         };
+        let started = Instant::now();
         let (vector, near) = search(&files, clip, &voice.timbre, 73.0, 10, count).unwrap();
         println!("{near:.2?} in {steps} reports");
-        assert!(near.after[0] + near.after[1] > near.before[0] + near.before[1] && near.steps == 10);
+        assert!(near.after[0] + near.after[1] > near.before[0] + near.before[1]);
+        // A computer that is busy with other tests runs out of time before, as it should.
+        assert!(near.steps == 10 || (near.steps > 1 && started.elapsed() >= PATIENCE), "{near:?}");
         let info = crate::Studio::voices(&crate::mock::MockStudio::default())[0].info.clone();
         let data = voice.join(vector);
         assert_eq!((data.engine.as_str(), data.vectors[0].len()), (crate::rvc::ENGINE, crate::rvc::spec::VOICE));

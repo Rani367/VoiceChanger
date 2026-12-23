@@ -2,7 +2,7 @@
 
 use crate::{
     app::App,
-    command::Command,
+    command::{Command, Fact},
     graph::Meters,
     jobs::{Launch, threads},
     notice::{Notice, Problem},
@@ -59,12 +59,24 @@ const IDLE: Duration = Duration::from_millis(200);
 impl Core {
     /// Returns at once; everything happens on a new thread.
     pub fn start(cfg: Config) -> Self {
+        Self::start_as(cfg, true)
+    }
+
+    /// The same for an app whose window is not shown yet, see [`Fact::InSight`].
+    pub fn start_hidden(cfg: Config) -> Self {
+        Self::start_as(cfg, false)
+    }
+
+    fn start_as(cfg: Config, in_sight: bool) -> Self {
         let wake = cfg.wake.clone();
         let (mut core, stepper) = Self::prepare(cfg, threads());
         let published = core.published.clone();
         let run = move || {
             let Stepper { start, rx } = stepper;
             let mut app = start();
+            if !in_sight {
+                app.receive(Msg::Command(Command::Tell(Fact::InSight(false))));
+            }
             app.step();
             loop {
                 match rx.recv_timeout(if app.busy() { BUSY } else { IDLE }) {

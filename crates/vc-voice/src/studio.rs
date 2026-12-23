@@ -99,10 +99,17 @@ impl Studio for NeuralStudio {
     fn tune(&self, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Option<[f32; 3]>> {
         let found = self.rvc.tune(progress)?;
         let loads = found.loads;
-        // Files wait for nobody, so a failure here only makes them slower. Somebody who speaks by now comes first.
-        if progress(0.97).is_continue() {
+        // Files wait for nobody, so a failure here only makes them slower. Somebody who speaks by now comes first. Without
+        // anything to do there is no progress either: the caller takes it for news.
+        if !self.files.is_ready() && progress(0.97).is_continue() {
             let _ = self.files.compile();
         }
+        *self.tuning() = Some(found);
+        Ok(Some(loads))
+    }
+    fn tune_again(&self, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Option<[f32; 3]>> {
+        let found = self.rvc.tune_again(progress)?;
+        let loads = found.loads;
         *self.tuning() = Some(found);
         Ok(Some(loads))
     }
@@ -114,12 +121,16 @@ impl Studio for NeuralStudio {
         Ok(Box::new(self.files.engine()?))
     }
     fn file_as_live(&self) -> Result<Box<dyn FileEngine>> {
-        // The longest look ahead, because nobody waits for it.
-        let largest = |p: Plan| Plan { size: self.rvc.spec().best.last().cloned().unwrap_or_default(), wait: 0, ..p };
+        // The longest look ahead, because nobody waits for it. One block of waiting, so that both threads of the engine
+        // have work: that takes a quarter less time and gives the same sound.
+        let spec = self.rvc.spec();
+        let size = spec.best.last().cloned().unwrap_or_default();
+        let wait = spec.sizes.get(&size).map_or(0, |s| s.block);
+        let largest = |p: Plan| Plan { size: size.clone(), wait, ..p };
         let plan = largest(self.plan(Quality::Best));
         // The approved networks have no such size, and nobody should wait for a compiler here.
         let plan = if plan.networks != Networks::Approved && self.works(&plan) { plan } else { largest(self.on_processor(Quality::Best)) };
-        Ok(Box::new(LiveOnFile { rvc: self.rvc.clone(), plan, last: None }))
+        Ok(Box::new(LiveOnFile { rvc: self.rvc.clone(), plan, last: None, hurry: false }))
     }
 
     fn clone_voice(&self, audio: &[f32], rate: u32, info: VoiceInfo) -> Result<Voice> {
@@ -145,9 +156,22 @@ struct LiveOnFile {
     /// The one that made the last recording. Every recording gets a new engine, because an old one remembers its
     /// speaker, but as long as one lives its networks stay open for the next: otherwise that takes 1.5 s.
     last: Option<rvc::RvcLive>,
+    hurry: bool,
 }
 
 impl FileEngine for LiveOnFile {
+    fn warm_up(&mut self) -> Result<()> {
+        if self.last.is_none() {
+            let mut engine = self.rvc.live_with(&self.plan, Options { patient: true, ..Options::default() })?;
+            // The first block takes much longer than the others.
+            engine.prime(&vec![0.0; 24_000])?;
+            self.last = Some(engine);
+        }
+        Ok(())
+    }
+    fn hurry(&mut self, on: bool) {
+        self.hurry = on;
+    }
     fn convert(&mut self, audio: &[f32], rate: u32, voice: &Voice, params: Params, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Converted> {
         if rate == 0 {
             return Err(VoiceError::Recording("The recording has no sample rate.".into()));
@@ -157,12 +181,14 @@ impl FileEngine for LiveOnFile {
         }
         // An hour is 700 MB, so it is not copied without need.
         let x = if rate == 48_000 { Cow::Borrowed(audio) } else { Cow::Owned(resample(audio, rate, 48_000, SHARP)) };
-        let mut engine = self.rvc.live_with(&self.plan, Options { patient: true, ..Options::default() })?;
+        let mut engine = self.rvc.live_with(&self.plan, Options { patient: true, hurry: self.hurry, ..Options::default() })?;
         self.last = None;
+        // Also while it hears the start of the recording.
+        engine.hurry();
         engine.set_voice(&Arc::new(voice.clone()))?;
         engine.set_params(params);
-        // What the engine learns from the first seconds serves them as well.
-        let start = &x[..x.len().min(5 * 48_000)];
+        // What the engine learns from the first seconds serves them as well. Five instead of three sound the same to the scorers.
+        let start = &x[..x.len().min(3 * 48_000)];
         let heard = start.len() as f32 / (start.len() + x.len()).max(1) as f32;
         if !engine.prime_while(start, |p| progress(heard * p).is_continue())? {
             return Err(VoiceError::Cancelled);

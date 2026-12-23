@@ -3565,6 +3565,7 @@ name = "vc-core"
 version = "0.1.0"
 dependencies = [
  "flac-codec",
+ "log",
  "serde",
  "serde_json",
  "symphonia",

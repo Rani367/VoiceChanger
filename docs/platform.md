@@ -50,6 +50,8 @@ fn main() {
   they changed, and `set_live(state.live.on)`. The first and the last are cheap when nothing changed.
 - **`App::closing`**: call `waker.hide()` and return false. The app stays in the menu bar or tray; "Quit"
   there, in the Dock and with Command Q ends it properly.
+- **The last line of `main` is `platform::leave(code)`**: it ends the program without the cleaning up of the libraries. ONNX Runtime
+  crashes there if a thread still loads or computes, and the next start would tell the user about a crash.
 - For the voice engine: `folders.places()` and `platform::compute_thread`, both for `Runtime::open`.
 
 ## What it does
@@ -62,7 +64,7 @@ fn main() {
 | Shortcuts | `RegisterEventHotKey` through `global-hotkey`. No extra permission | `RegisterHotKey` |
 | Menu bar, tray | `tray-icon`. The sign is drawn for the exact size, and its shape alone tells what others hear | The same, in the colour of the voice. A click opens the window |
 | Open at login | `SMAppService`; only for the installed app | `HKCU\...\Run`, with `--background` |
-| One app at a time | A socket in the user's temporary folder | A named pipe |
+| One app at a time | A lock on `.in-use` in the data folder; later starts call a socket in the user's temporary folder | The same lock, and a named pipe |
 | Opening files | Apple events: icon in the Dock, "Open with" | Arguments, handed to the running app |
 | Full speed in the background | An activity that keeps App Nap away | Power throttling refused for the process |
 | Crashes | Our note after a panic, or the system's report | Our note after a panic or an exception. No memory dump: it would contain sound |
@@ -72,6 +74,10 @@ A thread looks once a second at the permission and at who listens, and passes on
 
 **Folders on Windows** differ from `docs/windows.md`, which put settings into the roaming folder. The core
 keeps takes and settings in one folder, and takes are far too large to be copied at every sign-in.
+
+**What the app keeps of the user** is all in the data folder: takes, sounds, own voices with the sentence that was read for them, settings,
+and `speaker.wav`, up to five seconds of the line from the first run, for the engines. No list shows that file, so it goes with its take:
+when the app closes, everything deleted is really deleted. "Delete everything" removes all of it, and the login item. Exported files, logs and the cache stay.
 
 **Logs** hold at most four files of 512 KB. The home folder and the user's name are cut out of every line.
 Who logs must leave out names of devices, voices and files.
@@ -165,3 +171,16 @@ The icon is one voice form that carries every pitch, drawn by `packaging/icon.rs
 ### On a Windows PC
 
 [windows-first-hour.md](windows-first-hour.md), in order, with what to write down.
+
+## A fault in ONNX Runtime on the Mac, and our patch
+
+Found on 23 December 2026: a test that opens several networks at once failed now and then with "requires a regular file: .../models/app/files" for a
+network from `rvc`. ONNX Runtime 1.32.0 finds the folder of a network with `dirname()`, which on macOS answers from one buffer for all threads. Two
+sessions that open at the same moment can therefore get each other's folder. Both of our engines keep their weights in a file named `weights.bin`, so one
+could read the other's numbers without any error. Microsoft's own build does the same; Windows takes another way and is not affected.
+
+- **How often:** 6 of 489 loads on eight threads went wrong with the old library, 0 of 503 with the patched one (load average 15 to 17). It was never seen
+  in the app, which opens networks for the processor one after another; only a network for the graphics processor can open beside them.
+- **Patch:** `tools/onnxruntime/folders.patch` uses `dirname_r`. `tools/onnxruntime/build-macos.sh` applies it, and `packaging/macos/check.sh` refuses a library without it.
+- **Not the cause, but close:** when a weights file has two names (hard links), macOS sometimes calls the open file by the other one, and ONNX Runtime refuses it with
+  "escapes model directory". So tests copy the models instead of linking them; on APFS a copy costs nothing.

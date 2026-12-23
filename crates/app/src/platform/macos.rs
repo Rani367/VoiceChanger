@@ -209,6 +209,14 @@ pub fn compute_thread() {
     vc_audio::common::flush_tiny_numbers();
 }
 
+/// Ends the program, after everything has been saved. The usual end lets every library clean up first, and the one that runs
+/// the voices crashes then if a thread is still in the middle of loading or computing.
+pub fn leave(code: i32) -> ! {
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    // SAFETY: ends this program and nothing else.
+    unsafe { libc::_exit(code) }
+}
+
 // ---- open at login -------------------------------------------------------------------------------
 
 pub fn opens_at_login() -> bool {

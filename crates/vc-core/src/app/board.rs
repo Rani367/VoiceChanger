@@ -121,7 +121,7 @@ impl App {
         self.edit_hotkeys(|h| h.unbind(HotAction::Pad(id)));
         self.board.gone = Some((at, pad, key));
         let (path, bin) = (self.sound_file(id), self.binned());
-        // The bin is emptied when the app starts next.
+        // The bin is emptied when the app closes.
         self.store(
             "delete sound",
             move |_| {
@@ -212,6 +212,7 @@ impl App {
 
     fn show_playing(&mut self) {
         let (b, live) = (&self.board, self.live.flows());
+        self.state.board.out = live && b.shots.values().any(|n| *n > 0);
         let plays = |id: u32| (live && b.shots.get(&id).is_some_and(|n| *n > 0)) || b.decks.get(&id).is_some_and(|d| d.playing());
         if self.state.board.pads.iter().any(|p| p.playing != plays(p.id)) {
             self.state.board.pads.edit(|l| l.iter_mut().for_each(|p| p.playing = plays(p.id)));

@@ -76,6 +76,11 @@ impl<S: Stage> Slot<S> {
         if gone { std::mem::replace(&mut self.now, self.next.take()).map(|p| p.stage) } else { None }
     }
 
+    /// Leaves the place empty, at once: only while no sound flows.
+    pub fn take(&mut self) -> [Option<Box<S>>; 2] {
+        [self.now.take(), self.next.take()].map(|p| p.map(|p| p.stage))
+    }
+
     /// Latency of what is heard, or will be in a moment.
     pub fn latency(&self) -> usize {
         let next = self.next.as_ref().filter(|n| self.overlap && n.lead == 0);

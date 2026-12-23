@@ -70,6 +70,10 @@ pub struct Knobs {
     pub slow: AtomicBool,
     /// Engines for files that exist now: natural ones, and those that sound as live.
     pub files: [AtomicUsize; 2],
+    /// Whether the last conversion was in a hurry.
+    pub hurried: AtomicBool,
+    /// Samples in each finished conversion, in order.
+    pub finished: Mutex<Vec<usize>>,
     /// Conversions and new voices that are being computed now, and the most there ever were at once.
     pub busy: [AtomicUsize; 2],
     /// Which engine converted last, as in `files`, and what it was asked for.
@@ -78,8 +82,11 @@ pub struct Knobs {
     pub spin_us: AtomicU64,
     /// Block of the live engine that processed audio last.
     pub block: AtomicUsize,
-    /// Live engines built so far.
+    /// Live engines built so far, and those that exist now.
     pub built: AtomicUsize,
+    pub live: AtomicUsize,
+    /// Freeing a live engine takes as long as this is set.
+    pub sticky: AtomicBool,
     held: Mutex<bool>,
     released: Condvar,
 }
@@ -141,6 +148,8 @@ fn tone_of(v: &Voice) -> Result<f64> {
 
 struct Tone {
     knobs: Arc<Knobs>,
+    /// It speaks live and is counted.
+    live: bool,
     block: usize,
     /// Latency without the steps.
     usual: usize,
@@ -164,7 +173,18 @@ impl Tone {
     fn new(knobs: Arc<Knobs>, block: usize, latency: usize) -> Self {
         let mut delay = VecDeque::with_capacity(latency + 2 * STEP + 1);
         delay.resize(latency, 0.0);
-        Self { knobs, block, usual: latency, delay, last: 0.0, envelope: 0.0, phase: 0.0, hz: 0.0 }
+        Self { knobs, live: false, block, usual: latency, delay, last: 0.0, envelope: 0.0, phase: 0.0, hz: 0.0 }
+    }
+}
+
+impl Drop for Tone {
+    fn drop(&mut self) {
+        if self.live {
+            while self.knobs.sticky.load(Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            self.knobs.live.fetch_sub(1, Relaxed);
+        }
     }
 }
 
@@ -249,10 +269,15 @@ impl Drop for Filing {
 }
 
 impl FileEngine for Filing {
+    fn hurry(&mut self, on: bool) {
+        self.knobs.hurried.store(on, Relaxed);
+    }
     fn convert(&mut self, audio: &[f32], rate: u32, voice: &Voice, params: Params, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Converted> {
         *self.knobs.asked.lock().unwrap() = Some((self.kind, params));
         let _busy = self.knobs.work();
-        self.tone.convert(audio, rate, voice, progress)
+        let done = self.tone.convert(audio, rate, voice, progress)?;
+        self.knobs.finished.lock().unwrap().push(audio.len());
+        Ok(done)
     }
 }
 
@@ -301,12 +326,14 @@ impl Studio for ToneStudio {
             return Ok(None);
         }
         self.knobs.built.fetch_add(1, Relaxed);
-        if self.knobs.elastic.load(Relaxed) {
-            let mut e = Tone::new(self.knobs.clone(), self.block, self.latency);
+        self.knobs.live.fetch_add(1, Relaxed);
+        let elastic = self.knobs.elastic.load(Relaxed);
+        let mut e = Tone::new(self.knobs.clone(), if elastic { self.block } else { self.block * (step + 1) }, self.latency);
+        e.live = true;
+        if elastic {
             e.change_step(step);
-            return Ok(Some(Box::new(e)));
         }
-        Ok(Some(Box::new(Tone::new(self.knobs.clone(), self.block * (step + 1), self.latency))))
+        Ok(Some(Box::new(e)))
     }
     fn file(&self) -> Result<Box<dyn FileEngine>> {
         Ok(self.filing(0))

@@ -141,5 +141,36 @@ fn a_device_that_took_the_program_down_is_not_tried_again() {
     assert_eq!(s.rvc().tuning().as_ref(), Some(&plans));
     println!("{:?}", plans.plans);
     assert!(plans.plans.iter().all(|p| p.networks != Networks::Graphics));
+
+    // At a later start, with an answer that stays: nothing is done, and nobody hears of progress. Whoever does, builds
+    // new engines.
+    let mut stored: serde_json::Value = serde_json::from_str(&kept).unwrap();
+    stored["tries"] = 99.into();
+    fs::write(&path, stored.to_string()).unwrap();
+    // The first one may still have networks for files to compile.
+    s.tune(&mut |_| ControlFlow::Continue(())).unwrap();
+    let mut calls = 0;
+    let loads = s.tune(&mut |_| {
+        calls += 1;
+        ControlFlow::Continue(())
+    });
+    assert_eq!((calls, loads), (0, Ok(Some(plans.loads))));
+
+    // Somebody asks for another test. Stopped, it leaves the answer as it is, and otherwise it really measures.
+    assert_eq!(s.tune_again(stop), Err(VoiceError::Cancelled));
+    assert_eq!(s.rvc().tuning().as_ref(), Some(&plans));
+    let mut furthest = 0.0;
+    let again = s.tune_again(&mut |p| {
+        furthest = p;
+        ControlFlow::Continue(())
+    });
+    println!("{:?}, then {again:?}", plans.loads);
+    assert!(furthest > 0.9, "{furthest}");
+    let now = s.rvc().tuning().unwrap();
+    match again {
+        Ok(loads) => assert!(loads == Some(now.loads) && now.measured != plans.measured, "nothing was measured"),
+        // On a busy computer.
+        Err(e) => assert!(e.to_string().contains("disturbed") && now == plans, "{e}"),
+    }
     fs::remove_dir_all(cache).unwrap();
 }

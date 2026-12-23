@@ -12,3 +12,7 @@ __pycache__/
 /testdata/sources
 # Built by tools/onnxruntime (Mac) and the onnxruntime workflow (Windows).
 /vendor
+# References cut from recordings of real volunteers and from the real voices. Test machines make artificial ones (tools/ml/pc/golden.py).
+/testdata/golden
+# Source code of other projects, only read here.
+/tools/ml/fast/ref

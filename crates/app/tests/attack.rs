@@ -264,8 +264,7 @@ fn sounds_go_nowhere_without_a_microphone_for_other_apps() {
     b.shell.view.go(Place::Soundboard);
     b.run(1.5);
     b.finish_jobs();
-    b.run(0.5);
-    assert_eq!(b.state().live.silent, Some(Silent::NoMicrophone));
+    b.until("the lost microphone is noticed", |s| s.live.silent == Some(Silent::NoMicrophone));
     assert!(!page(&b).contains("Others hear the sounds"), "{}", page(&b));
 }
 

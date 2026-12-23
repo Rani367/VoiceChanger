@@ -37,8 +37,10 @@ pub enum Command {
     UseCharacter(String),
     /// Forgets the adjustments of the current voice.
     ResetTuning,
-    /// `None`: measure this computer and decide.
+    /// `None`: measure this computer, unless that has been done, and decide.
     SetQuality(Option<Quality>),
+    /// Measures this computer again as soon as nobody speaks. Until it has an answer, the old one stays.
+    MeasureAgain,
     SetCleanup(Cleanup),
     SavePreset(String),
     UsePreset(u32),
@@ -160,6 +162,8 @@ pub enum Fact {
     Install(InstallStep),
     /// Whether another app has our virtual microphone open.
     Heard(bool),
+    /// Whether the window is there: not hidden, and not minimised. One that is covered counts as seen.
+    InSight(bool),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -247,6 +247,18 @@ pub struct QualityChoice {
     pub failed: bool,
     /// Computing time in percent of real time, by quality (Fastest, Balanced, Best), once measured.
     pub loads: Option<[u32; 3]>,
+    /// What became of the last [`crate::Command::MeasureAgain`].
+    pub again: Option<Again>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Again {
+    /// It begins, or begins anew, as soon as nobody speaks or waits for something.
+    Waiting,
+    /// There is a new answer. Whether it leads to another quality.
+    Done { other: bool },
+    /// There is none, and the old one stays.
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -494,6 +506,8 @@ fn no_contour() -> Arc<[[f32; 2]]> {
 pub struct Board {
     pub pads: List<Pad>,
     pub volumes: Volumes,
+    /// A sound goes the way of the voice now, to others. Otherwise only the user hears it.
+    pub out: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

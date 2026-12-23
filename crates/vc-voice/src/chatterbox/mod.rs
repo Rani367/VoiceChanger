@@ -102,6 +102,11 @@ impl Files {
         Ok(())
     }
 
+    /// Whether [`Files::compile`] has nothing left to do.
+    pub fn is_ready(&self) -> bool {
+        [Role::Tokenizer, Role::Encoder, Role::Flow, Role::Vocoder].into_iter().all(|r| self.runtime.is_trusted(FOLDER, self.spec.graph(r), &spec::shape(r)))
+    }
+
     pub fn engine(self: &Arc<Self>) -> Result<FileConverter> {
         FileConverter::new(self.clone())
     }

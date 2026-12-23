@@ -39,7 +39,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ended = app::run(options, VoiceArt::new, move |shaders, _, waker| {
         let backend = Arc::new(vc_audio::NativeBackend::new());
         let wake = waker.clone();
-        let core = Arc::new(Core::start(Config {
+        let start = if platform::in_background() { Core::start_hidden } else { Core::start };
+        let core = Arc::new(start(Config {
             backend: backend.clone(), studio: studio(&begun.folders), clock: Arc::new(SystemTime::now), data: begun.folders.data.clone(), wake: Arc::new(move || wake.wake()),
         }));
         // The window alone keeps the core: when it closes, the sound fades out and all is saved.
@@ -50,5 +51,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Shell::new(core, shaders, Rc::new(platform)).hides_with(move || hide.hide()).exports_to(exports)
     });
     log::info!("ends");
-    ended
+    if let Err(e) = &ended {
+        eprintln!("{e}");
+    }
+    platform::leave(ended.is_err() as i32)
 }

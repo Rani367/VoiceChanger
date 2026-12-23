@@ -88,13 +88,15 @@ pub struct Options {
     pub gate: Threshold,
     pub noise: Noise,
     pub patient: bool,
+    /// A patient engine computes at the priority of the live voice, because somebody waits.
+    pub hurry: bool,
     /// Frames that a change of the controls takes, instead of what the data says.
     pub glide: Option<usize>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { gate: Threshold::Automatic, noise: Noise::new(1), patient: false, glide: None }
+        Self { gate: Threshold::Automatic, noise: Noise::new(1), patient: false, hurry: false, glide: None }
     }
 }
 
@@ -242,7 +244,7 @@ impl Rvc {
         let device = |on| if on { crate::runtime::Device::Gpu } else { crate::runtime::Device::Cpu };
         let devices = vec![("pitch", device(false)), ("voice", device(on_graphics))];
         // A recording can wait: at the priority of the live voice it would slow the whole computer down.
-        let on_thread: fn() = if meeting.patient { || {} } else { self.runtime.on_thread };
+        let on_thread: fn() = if meeting.patient && !o.hurry { || {} } else { self.runtime.on_thread };
         let mut engine = RvcLive::new(format, meeting, on_thread, stages, devices, controls, speech)?;
         engine.device_failed = on_graphics.then(|| self.graphics_failed.clone());
         Ok(engine)

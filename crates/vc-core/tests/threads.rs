@@ -93,6 +93,25 @@ fn the_caller_never_waits() {
     assert!(late < Duration::from_millis(20), "{late:?}");
 }
 
+/// Before the first look at anything it is known that nobody sees the window.
+#[test]
+fn a_hidden_start_builds_nothing() {
+    let dir = Scratch::new("hidden");
+    let studio = ToneStudio::default();
+    let knobs = studio.knobs.clone();
+    let config = Config { backend: Arc::new(SimBackend::new(1)), studio: Arc::new(studio), clock: Arc::new(SystemTime::now), data: dir.path().to_path_buf(), wake: Arc::new(|| ()) };
+    let core = Core::start_hidden(config);
+    core.send(Choose(voice(5)));
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!((knobs.built.load(Relaxed), core.state().sound.is_some()), (0, true));
+    core.send(Tell(vc_core::Fact::InSight(true)));
+    let begun = Instant::now();
+    while knobs.built.load(Relaxed) == 0 {
+        assert!(begun.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Quitting waits for a take that is being written, but not for an engine that is stuck.
 #[test]
 fn quitting_with_everything_under_way() {

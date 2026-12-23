@@ -29,6 +29,11 @@ const TYPICAL: &str = "8_6";
 const SECONDS: f32 = 3.0;
 /// Time that is kept free between the end of the computation and the moment its result is due.
 const MARGIN: f32 = 5.0;
+/// How much longer a block takes beside other programs that work, because the processor runs slower then (`docs/proof.md`).
+const BESIDE: f32 = 1.4;
+/// Networks that need more threads must be this much faster: the threads cost more altogether, and are late as soon as
+/// other programs want the same cores.
+const WORTH: f32 = 0.7;
 /// Share of a block that the computation may take.
 const ENOUGH: f32 = 0.9;
 /// A computer that seemed slow or was busy during the test is tested again at later starts, up to this many times.
@@ -52,12 +57,12 @@ impl Measured {
     /// Other programs hardly got in the way. A processor with a matrix unit keeps up by itself: if it does not, a game in
     /// full screen has taken the fast cores (macOS calls that game mode), and every block takes four to six times as long.
     fn steady(&self) -> bool {
-        self.p95 <= 1.4 * self.p20 && (self.networks != Networks::Matrix || self.fits())
+        self.p95 <= BESIDE * self.p20 && (self.networks != Networks::Matrix || self.fits())
     }
     /// What 19 of 20 blocks need. Other programs make blocks slower for a while, and the test asks what the computer
     /// can do: if they were busy, the undisturbed blocks count. While somebody speaks, `live_larger` answers to load.
     fn needs(&self) -> f32 {
-        self.p95.min(1.4 * self.p20)
+        self.p95.min(BESIDE * self.p20)
     }
     /// Share of the block that is needed.
     fn load(&self) -> f32 {
@@ -67,9 +72,10 @@ impl Measured {
         self.load() <= ENOUGH
     }
     fn plan(&self) -> Plan {
-        // Without room to spare, one block is computed while the next one is heard.
-        let block = (self.block / 10.0) as usize;
-        let wait = if self.fits() { ((self.needs() + MARGIN) / 10.0).ceil() as usize } else { 2 * block };
+        // The test runs while nobody else does much, and people speak beside a game, a browser and a call. Without room to
+        // spare, one block is computed while the next one is heard.
+        let most = 2 * (self.block / 10.0) as usize;
+        let wait = if self.fits() { (((BESIDE * self.p20 + MARGIN) / 10.0).ceil() as usize).min(most) } else { most };
         Plan { networks: self.networks, size: self.size.clone(), threads: self.threads, wait: wait.max(2) }
     }
 }
@@ -93,11 +99,31 @@ impl Tuning {
     pub fn plan(&self, q: Quality) -> Option<&Plan> {
         (self.steady || self.loads[q as usize] <= ENOUGH).then_some(&self.plans[q as usize])
     }
+    /// Before 23 December four threads were chosen for a small advantage on a computer `with_matrix_unit`.
+    fn is_wasteful(&self, with_matrix_unit: bool) -> bool {
+        let many = |p: &Plan| p.networks == Networks::Plain && p.threads > 1;
+        with_matrix_unit && self.plans.iter().any(many) && !self.refused.iter().any(|r| r.starts_with("Matrix"))
+    }
+    /// An answer from an earlier version, with the time that today's rule gives for what was measured then.
+    fn of_today(mut self) -> Self {
+        for p in self.plans.iter_mut().chain(&mut self.processor) {
+            if let Some(m) = self.measured.iter().find(|m| (m.networks, &m.size) == (p.networks, &p.size)) {
+                p.wait = m.plan().wait;
+            }
+        }
+        self
+    }
     /// Nothing better can be found by another test. Work that another program does all the time looks like a slow
     /// computer: every block is late by the same amount.
     fn is_final(&self, spec: &Spec) -> bool {
         let own = |q: Quality| self.plans[q as usize].networks == Networks::Approved || self.plans[q as usize].size == spec.sizes_for(q)[0];
         self.steady && [Quality::Fastest, Quality::Balanced, Quality::Best].into_iter().all(own) && self.loads[Quality::Best as usize] < 0.6
+    }
+    /// The answer to somebody who asked for another test. One that was disturbed is worth less than a lighter one from before.
+    fn instead_of(self, old: Option<Self>) -> Result<Self> {
+        let steady = self.steady;
+        let best = self.clone().or_lighter(old);
+        if steady || best == self { Ok(self) } else { Err(VoiceError::Internal("other programs disturbed the test".into())) }
     }
     /// Other programs only make it slower, so the lighter answer is the truer one.
     fn or_lighter(self, old: Option<Self>) -> Self {
@@ -215,13 +241,13 @@ pub(super) fn find(bench: &mut dyn Bench, spec: &Spec, trying: &mut dyn FnMut(Op
     let go_on = |share: f32, progress: &mut dyn FnMut(f32) -> ControlFlow<()>| if progress(share).is_break() { Err(VoiceError::Cancelled) } else { Ok(()) };
     let mut t = Test { bench, spec, measured: Vec::new(), refused: Vec::new() };
 
-    // The processor: the fastest of the networks that sound right.
+    // The processor: the fastest of the networks that sound right, see [`WORTH`].
     let mut best: Option<(f32, Plan)> = None;
     for (i, n) in t.bench.processor().into_iter().enumerate() {
         go_on(0.05 + 0.1 * i as f32, progress)?;
         let p = t.plan(n, TYPICAL);
         if let Some(ms) = t.check(&p)
-            && best.as_ref().is_none_or(|b| ms < b.0)
+            && best.as_ref().is_none_or(|b| ms < if p.threads > b.1.threads { WORTH * b.0 } else { b.0 })
         {
             best = Some((ms, p));
         }
@@ -318,7 +344,7 @@ const SEMITONES: f32 = 7.0;
 
 /// The engine as it must run for the stored sound.
 fn engine(rvc: &Rvc, p: &Plan, patient: bool) -> Result<super::RvcLive> {
-    let mut e = rvc.live_with(p, Options { gate: Threshold::Fixed(-60.0), noise: Noise::new(1), patient, glide: None })?;
+    let mut e = rvc.live_with(p, Options { gate: Threshold::Fixed(-60.0), noise: Noise::new(1), patient, hurry: false, glide: None })?;
     let vector = rvc.speaker(ROW).ok_or_else(|| VoiceError::Model("the table of speakers is too short".into()))?;
     e.set_voice(&Arc::new(Voice { info: crate::mock::MockStudio::voice("test", 1.0, 100.0).info.clone(), data: VoiceData { engine: super::ENGINE.into(), vectors: vec![vector.clone()] } }))?;
     e.set_params(Params { semitones: SEMITONES, expression: 0.0 });
@@ -401,7 +427,11 @@ impl Rvc {
         let path = self.runtime().cache().join("tuning.json");
         let key = format!("{}; models {}", self.runtime().computer(), self.spec().version());
         let old = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Stored>(&b).ok()).filter(|s| s.key == key);
-        (path, old.unwrap_or(Stored { key, ..Stored::default() }))
+        let mut stored = old.unwrap_or(Stored { key, ..Stored::default() });
+        let tries = stored.tries;
+        let again = |t: &Tuning| t.is_wasteful(has_matrix_unit()) && tries < TRIES;
+        stored.tuning = stored.tuning.take().filter(|t| !again(t)).map(Tuning::of_today);
+        (path, stored)
     }
 
     /// The answer of an earlier test on this computer.
@@ -411,9 +441,19 @@ impl Rvc {
 
     /// Tests this computer unless that has been done, or the last time was disturbed by other programs.
     pub fn tune(self: &Arc<Self>, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Tuning> {
+        self.test(false, progress)
+    }
+
+    /// Tests this computer in any case, because somebody asks for it. The old answer stays if that is stopped, fails, or was
+    /// disturbed by other programs and found nothing better.
+    pub fn tune_again(self: &Arc<Self>, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Tuning> {
+        self.test(true, progress)
+    }
+
+    fn test(self: &Arc<Self>, asked: bool, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Tuning> {
         let (path, mut stored) = self.stored();
         stored.look_back();
-        if let Some(t) = stored.tuning.clone().filter(|t| t.is_final(self.spec()) || stored.tries >= TRIES) {
+        if let Some(t) = stored.tuning.clone().filter(|t| !asked && (t.is_final(self.spec()) || stored.tries >= TRIES)) {
             return Ok(t);
         }
         // Without the file the test only runs again next time.
@@ -446,8 +486,9 @@ impl Rvc {
                 let _ = self.graph(super::Role::Whole, &p);
             }
         }
-        stored.tries += 1;
-        let best = new.or_lighter(stored.tuning.take());
+        let best = if asked { new.instead_of(stored.tuning.take())? } else { new.or_lighter(stored.tuning.take()) };
+        // The tests at the start are counted, not the others.
+        stored.tries += !asked as u32;
         stored.tuning = Some(best.clone());
         save(&stored);
         Ok(best)

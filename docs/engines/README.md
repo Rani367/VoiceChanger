@@ -56,10 +56,16 @@ Its scores are the same or better ([below](#scores)). The first networks are sti
 `vc-core` runs it when nothing else goes on: after the first engine is ready, never while the microphone is open, and it ends within a few hundredths of a second when somebody presses Start.
 Until then `Rvc::guess` allows 80 ms of computing per block. Beside a game editor and other programs (load average 6, M5) `8_6` took 54 / 67 / 75 ms (p50 / p95 / p99) from hand-over to result, `4_6` 38 / 62 / 72 ms.
 
+An app that started without a window has no engine, and is tested three minutes after its start, when the other programs that start with the
+computer are done. The test drops all its engines.
+"Measure again" in the settings runs it at any time, whatever the stored answer says, as soon as nobody speaks (`Studio::tune_again`). The new answer replaces the old one, also
+if it is a heavier one. The old one stays if the test is stopped, fails, or was disturbed by other programs and found nothing lighter; the settings say which.
+
 1. **Right?** Each set of networks converts 2 s of stored speech. The sound must be near the stored one: 25 dB for 32 bits, 15 dB for 8 bits and for graphics processors. Reached here: 56 dB and more, 29 dB, 38 dB.
-2. **Fast?** The fastest right one runs for 3 s at the pace of a microphone. A tight loop would lie.
+2. **Fast?** The fastest right one, where networks with more threads must be 30 % faster to count as such, runs for 3 s at the pace of a microphone. A tight loop would lie.
 3. **Graphics processor**, only without a matrix unit and if the processor would be busy for more than half of the time. It must be right, and need less than 0.8 of the processor's share.
-4. Every quality gets the first of its sizes that needs at most 90 % of its block. The time it needs plus 5 ms becomes `wait`.
+4. Every quality gets the first of its sizes that needs at most 90 % of its block. `wait` is 1.4 times what an undisturbed block takes, and 5 ms: beside two busy programs a block of
+   `8_6` takes 44 instead of 34 ms, and with the 40 ms that were kept free before 23 December every second one was missing ([proof.md](../proof.md)). Older answers in `tuning.json` get the new `wait` without another test.
 
 What can go wrong, and what happens. All but the third row are tested, with a simulated computer or a planted note; no real device failed here:
 
@@ -162,12 +168,11 @@ Two sources are few: 0.1 mos between two voices means nothing.
   | Start pressed 7 s after the app opened: first sound | 0.24 to 0.28 s | 0.28 to 0.29 s |
   | Start pressed at once: first sound | 2.3 to 6.7 s | 1.4 to 1.9 s |
   | Another voice is heard after | 0.5 to 0.84 s, with a gap of 0.2 to 0.3 s | 0.05 to 0.2 s, no gap |
-  | Blocks missed in 14 s | 13 to 64 | 0 before the start-up test; after it 5 to 12 by a few milliseconds each, until one step of 20 ms |
-  | Delay to the headphones at the end | 254 to 486 ms | 285 ms before the start-up test, 244 to 265 ms after it |
+  | Blocks missed in 14 s | 13 to 64 | 0 before the start-up test; after it 5 to 12 by a few milliseconds each, until one step of 20 ms. Since 23 December that step is there from the start |
+  | Delay to the headphones at the end | 254 to 486 ms | 285 ms before the start-up test, 265 ms after it ([proof.md](../proof.md)) |
 
-- **Behind a game in full screen the engine does not keep up.** macOS turns its game mode on and takes the fast cores away: with a Unity game in front, nothing else running and
-  a load average of 5 to 8, one 80 ms block of `8_6` took 582 / 712 ms (p50 / p95) from hand-over to result instead of 54 / 67, at both priorities. No delay helps then; the app says so and adds none.
-  Whether the graphics processor, or threads in the audio device's work group, get through was not tried.
+- **Behind a game in full screen a program from the terminal does not keep up, an app with an open sound device does** ([games.md](../games.md)). macOS turns its game mode on and leaves other programs the slow cores: one 80 ms
+  block of `8_6` took 582 / 712 ms (p50 / p95) from hand-over to result instead of 54 / 67, at every priority. It spares apps that play sound: 38 / 38 ms, no block of 93 missed. The finished app itself was not tried yet.
 - With a busy processor the graphics processor is the steadier one, so the start-up test tries it on an M5 too when the processor fails.
 - Opening the studio: under 0.1 s once the checksums are known; the very first start was not measured. A live engine is ready after 1.5 to 2.5 s, or 6 s with the approved networks. The start-up test takes 20 to 55 s, longer if it compiles.
 - Files: 10 s of sound in 4.2 to 7.1 s on the graphics processor at load 21 to 43 (provisional). Opening the file engine peaked at 4.7 GB of memory; see [what the app does about it](#files-takes-and-copies-in-the-app).
@@ -180,14 +185,19 @@ For graphics cards there is no figure of ours at all; w-okada's own DirectX engi
 ## DirectML without a card
 
 `tests/graphics.rs` runs the shipped graphs through this crate's runtime on Microsoft's software adapter, with the weights of `tools/ml/pc/stand_in.py`
-(random numbers with the real sizes and spreads; every kind of network gives the same sound with them). Found on 22 December 2026, Windows Server 2025, ONNX Runtime 1.32, DirectML 1.15.4:
+(random numbers with the real sizes and spreads; every kind of network gives the same sound with them). `.github/workflows/windows-gpu.yml` does only this, in a quarter of an hour. Found on 22 and 23 December 2026, Windows Server 2025, ONNX Runtime 1.32, DirectML 1.15.4:
 
 - Every operator of all four `voice_B_R` runs on the device, none on the processor. The sound is 36 dB from the processor's, over the whole engine as well, with the states in the device's memory.
-- `4_3`, `4_6` and `8_6` run as one piece. **`voice_12_6` runs in 268 pieces**, because 24 `Concat` nodes have an input of length 0 (the middle tokens, which that size does not have). Leaving those inputs out
-  in `shrink.py` gives bit for bit the same result on the processor. Do it with the next change of the models.
+- All four sizes run as one piece. `voice_12_6` ran in 268 until 23 December, because 24 `Concat` nodes had an input of length 0 (the middle tokens, which that size does not have).
+  `shrink.py` leaves those out now: bit for bit the same result on the processor and through CoreML.
 - When the device is removed in the middle of a word: an error within a block, silence, and the next engine on the processor speaks again, 4 to 5 s later on one core.
-- The file engine: its flow is 113 dB from the processor's sound. **DirectML refuses its vocoder** ("The parameter is incorrect", while the network is opened), so the processor computes that one. Whether a real card
-  refuses it too is unknown; `tools/graphics-test.exe` in the folder for a PC tells.
+- Both networks of the file engine run as one piece too: the flow is 113 dB from the processor's sound, the vocoder 111 dB.
+- **DirectML refused the vocoder** until 23 December ("The parameter is incorrect", while the network is opened), because of its last three nodes: `Gather`, `Slice`, `Clip`, and then the sound.
+  Each is accepted by itself. Refused is a graph that ends like this: any node, then a `Slice` that takes something away and leaves one connected piece, then functions of each number. So it was in 66 of the 67 small chains of this kind that we tried.
+  With a `Transpose` behind it, with a slice that leaves separate pieces, or with the function before the slice, it is accepted. Probably DirectML computes in place, in the memory of the output, which is too small for what comes before the slice **(inferred)**.
+  So `compact.py` clips before it cuts: bit for bit the same sound on the processor and through CoreML. DirectML refuses this before the card has anything to compute, so a real card should have refused the old form and take the new one **(inferred, no card was tried)**;
+  `tools/graphics-test.exe` in the folder for a PC tells.
+- `tools/ml/pc/cuts.py` finds such a place in half a minute. It cuts the graph into pieces and opens them on the device. Write `cuts: files/vocoder.onnx 132` into the commit message on the branch `windows-gpu`.
 - Without a card the library says "No devices detected", the start-up test notes it, and the processor does the work.
 
 ## Files, takes and copies in the app
@@ -201,8 +211,9 @@ Code: `render.rs`, `melody.rs`, `turns.rs`, `app/files.rs` and `app/takes.rs` in
 
 The difference in mos is 0.12 ± 0.05; the one in wer (-5 ± 4) is no proof. Glenn and Deepak, the two hard sources, fail both ways (mos 3.3 to 3.9). The choice is remembered (`Settings::way`), and a version or a file keeps the one it was asked for.
 
-**Trying a voice** (the first six, the library, blends) always sounds as live, because a voice is chosen for speaking. It also needs far less memory. It is slower: at load 32 each of the six voices took 9 s and the first 12 s;
-the natural engine needed 3 to 5 s and 6 to 8 s at load 14 to 25.
+**Trying a voice** (the first six, the library, blends) always sounds as live, because a voice is chosen for speaking. It also needs far less memory. The first of the six voices is there 3 to 5 s after the line has been read, each further one
+after 3 to 5 s ([proof.md](../proof.md)): the engine opens while the line is read, both of its threads have work all the time, it hears the first 3 s of the recording in advance, and it computes at the priority of a live voice as long as none is live.
+Meanwhile neither the start-up test nor another live engine starts.
 
 **Pitch and expression in natural files.** The automatic match is left out, since the engine finds the voice's pitch by itself. The user's own change is made afterwards with `vc_dsp`'s `Psola`.
 Its own `melody` setting stretches every pulse and cost 0.4 to 1.3 mos, so `melody.rs` measures the melody of the whole recording, smooths it, and moves the pitch along that curve. Difference to the unchanged natural file, 5 sources x p237, p276, through the core:
@@ -217,7 +228,7 @@ Its own `melody` setting stretches every pulse and cost 0.4 to 1.3 mos, so `melo
 The live way loses about as much with the same setting (8 files each: natural minus live is +0.17 without a change, +0.00 to +0.03 at ±3, +0.31 at -6, +0.02 to +0.18 for expression). So the controls stay on.
 Only far up the live way wins, by 0.15 ± 0.08 at +6 and 0.32 ± 0.20 at +12, and the choice says so from +6 on.
 
-**One at a time.** Takes, files and copies share one turn (`turns.rs`). What somebody waits for goes first: a file in progress stands aside and goes on afterwards. All of it runs at ordinary priority.
+**One at a time.** Takes, files and copies share one turn (`turns.rs`). What somebody waits for goes first: a file in progress stands aside and goes on afterwards. Files run at ordinary priority, and so do takes while a voice is live.
 A live voice did not suffer measurably: beside a conversion 63 blocks were missing in 138 s, without one 95 in 190 s. Other programs caused most of that (load 3 to 11), so a small effect could hide in it. Lower priorities did not help and made conversions up to twice as long.
 
 **Memory.** Nothing for files is loaded at the start, except once: the start-up test of a new installation compiles two networks for the graphics processor, about 2 GB for some seconds. Each kind of engine is freed 60 s after its last use.
@@ -228,6 +239,18 @@ That alone did not help on macOS 27: its allocator kept 1 to 4 GB of what was fr
 | Most while converting natural files | 4.1 to 6.2 GB | 3.9 GB |
 | 60 s later | 1.2 GB | 0.7 GB |
 | File engine alone, after it was dropped three times | 1.8 to 4.2 GB | 0.05 GB |
+
+**Nobody there.** The engine that waits for "Start" takes about 600 MB. Three minutes after the window was hidden or minimised, with the voice off, a job frees all live engines within 10 ms, also the one that rests in
+the audio path, and an app that starts hidden builds none. `Start`, its shortcut or the window build one at once. The whole core, M5, load average 2 to 5:
+
+| | Memory | First sound after "Start" |
+|---|---|---|
+| Window there, voice off | 716 MB | 0.27 s |
+| Hidden for three minutes, and once more after speaking | 134 and 143 MB | 1.25 s |
+| Started hidden | 97 MB | 1.16 to 1.19 s |
+
+An engine that has heard the user's speech is ready after 2.8 to 3.0 s, one that has not after 1.2 s. So the first one after a rest does without, as at every start, and is replaced when it is not needed at once.
+This needs `MallocLargeCache=0` as well: without it the allocator kept between 90 and 540 MB of an engine that was dropped. On Windows all this was only compiled: `vc_audio::memory::trim` also asks the system to take back what its heap keeps, and nobody has measured what is left of the 1.3 GB.
 
 Both ways one after the other hold both engines for a minute: 5.5 GB at most. The setting costs about a quarter of the speed of conversions; the live voice was as punctual with it as without.
 
@@ -268,12 +291,13 @@ Watch for: graphics times that grow after some seconds (the card clocks down), "
 | `cargo run --release -p voice-changer --example convert -- OUT IN.wav ...` | files, takes and copies through the whole core, beside a live voice if you like, with memory and missed blocks |
 | `tools/ml/app/shrink.py`, `assemble.py`, `spec.py` | make the model folder and its list |
 | `tools/ml/app/check_shrunk.py DIR` | the small graphs against the originals |
+| `tools/ml/pc/cuts.py` | the nodes of a network that a graphics card refuses |
 
 ## Known gaps
 
 - Nobody has listened. `out/studio/approved` and `out/studio/best` hold the same 36 conversions from both engines, `out/studio/library` all voices.
 - No timing on a quiet Mac, on any other Mac, or on any PC. DirectML ran only on the software adapter (WARP), where one block takes seconds.
-- A driver update does not start the test again. Deleting the cache folder does.
+- A driver update does not start the test again. "Measure again" does, except for a graphics processor that took the program down twice: for that one the cache folder has to go.
 - The file engine itself ignores pitch and expression; `vc-core` adds them afterwards ([below](#files-takes-and-copies-in-the-app)).
 - Live clones only lean towards the person; see `clone.rs`.
 - `know_speaker` and then another voice: the first 4 s score mos 4.08 instead of 4.15 (12 files), which is next to nothing.

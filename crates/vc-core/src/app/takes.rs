@@ -64,6 +64,8 @@ pub(super) struct Takes {
     folder: PathBuf,
     trash: PathBuf,
     pub first: Option<TakeId>,
+    /// The line has been read, and its take is not in the list yet.
+    arriving: bool,
     reading: Option<ReadRun>,
     recording: Option<Recording>,
     /// Recordings so far.
@@ -87,7 +89,7 @@ pub(super) struct Takes {
 impl Takes {
     pub fn new(cfg: &Config, first: Option<TakeId>, meters: Arc<Meters>) -> Self {
         Self {
-            folder: cfg.data.join("takes"), trash: cfg.data.join("trash"), first, reading: None, recording: None, recorded: 0, render: None, unsaved: Vec::new(), failed: Vec::new(), saving: false, meters,
+            folder: cfg.data.join("takes"), trash: cfg.data.join("trash"), first, arriving: false, reading: None, recording: None, recorded: 0, render: None, unsaved: Vec::new(), failed: Vec::new(), saving: false, meters,
             deck: None, loading: Vec::new(), previews: Vec::new(), wanted: None,
         }
     }
@@ -125,6 +127,17 @@ fn load(folder: &Path) -> Result<Take, JobError> {
         return Err(codec::FileError::Missing.into());
     }
     Ok(t)
+}
+
+/// Whatever ended the app here did so before anything was recorded: there are only pieces of ours without a sound.
+fn is_hollow(folder: &Path) -> bool {
+    // The beginning of a WAV file with our notes in it is shorter than this, and so are three samples more.
+    const HOLLOW: u64 = 1024;
+    let ours = |e: std::fs::DirEntry| {
+        let name = file_name(&e.path());
+        name.ends_with(".tmp") || ([ORIGINAL, LIVE, SOUNDS].contains(&&*name) && e.metadata().is_ok_and(|m| m.is_file() && m.len() < HOLLOW))
+    };
+    std::fs::read_dir(folder).is_ok_and(|mut l| l.all(|e| e.is_ok_and(ours)))
 }
 
 /// A recording that a crash interrupted: the audio is there, the notes are not.
@@ -265,6 +278,18 @@ impl App {
     pub(super) fn read_line(&mut self) {
         let line = phrases::line(self.state.takes.len());
         self.start_reading(ReadFor::Welcome, line.into());
+        // The six voices are wanted as soon as the line is read. A failure will show when they are made.
+        let (studio, engines) = (self.cfg.studio.clone(), self.files.engines.clone());
+        self.spawn("get voices ready", move |job| engines.prepare(Way::AsLive, &*studio, job), |_, _| ());
+    }
+
+    pub(super) fn reads_first_line(&self) -> bool {
+        self.state.reading.as_ref().is_some_and(|r| r.purpose == ReadFor::Welcome)
+    }
+
+    /// Somebody waits for a take in another voice. Whatever can wait does, because it would take them twice as long.
+    pub(super) fn somebody_waits(&self) -> bool {
+        self.takes.arriving || self.takes.render.is_some() || self.state.takes.iter().any(|t| t.versions.iter().any(|v| v.progress == Progress::Waiting))
     }
 
     pub(super) fn start_reading(&mut self, purpose: ReadFor, line: String) {
@@ -322,12 +347,14 @@ impl App {
             self.show_shift();
         }
         self.introduce(audio.clone());
+        self.takes.arriving = true;
         let (folder, created, name) = (self.takes.folder.clone(), self.created(), self.next_name());
         self.start(
             "store take",
             Kind::Kept,
             move |_| new_take(&folder, created, |f| store_tracks(f, [&audio, &[], &[]], name, created, None)),
             move |app, r| {
+                app.takes.arriving = false;
                 if let Some(id) = app.took(r.map(|t| Take { report: Some(report), ..t })) {
                     app.takes.first = Some(id.clone());
                     for v in app.state.library.starters.clone().iter() {
@@ -504,11 +531,12 @@ impl App {
     // ---- the list ---------------------------------------------------------------------------------
 
     pub(super) fn load_takes(&mut self) {
-        let trash = self.takes.trash.clone();
         // Listed now: a folder that appears later belongs to a new recording.
         let folders: Vec<PathBuf> = std::fs::read_dir(&self.takes.folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        // What was deleted last time could have been restored until now.
-        self.store("empty the bin", move |_| Ok(std::fs::remove_dir_all(&trash)?), |_, _| ());
+        if !self.takes.first.as_ref().is_some_and(|id| self.takes.path(id).is_dir()) {
+            self.live.speaker = None;
+        }
+        self.tidy();
         self.spawn(
             "load takes",
             move |_| {
@@ -517,6 +545,7 @@ impl App {
                     let take = if folder.join(NOTES).exists() { load(&folder) } else { recover(&folder) };
                     match take {
                         Ok(t) => good.push(Arc::new(t)),
+                        Err(_) if is_hollow(&folder) => _ = std::fs::remove_dir_all(&folder),
                         Err(_) => bad = Some(folder),
                     }
                 }
@@ -534,6 +563,21 @@ impl App {
                 }
             },
         );
+    }
+
+    /// What was deleted could have been restored until now, when the app closes or, if it could not do this then, starts
+    /// again. The seconds that the engines know the user from are part of the first take and go with it: no list shows
+    /// them, so nobody would think of deleting them.
+    pub(super) fn tidy(&mut self) {
+        let (trash, speaker, first) = (self.takes.trash.clone(), self.cfg.data.join(live::SPEAKER), self.takes.first.as_ref().map(|id| self.takes.path(id)));
+        let work = move |_: &Job| {
+            let _ = std::fs::remove_dir_all(&trash);
+            if !first.is_some_and(|f| f.is_dir()) {
+                let _ = std::fs::remove_file(&speaker);
+            }
+            Ok(())
+        };
+        self.store("empty the bin", work, |_, _| ());
     }
 
     fn take(&self, id: &TakeId) -> Option<&Arc<Take>> {
@@ -704,7 +748,7 @@ impl App {
                 continue;
             };
             let (studio, engines, folder, cleanup, user) = (self.cfg.studio.clone(), self.files.engines.clone(), self.takes.path(&id), self.state.cleanup, self.state.own_pitch);
-            let (order, file, take, name) = (Order { voice, sound: v.sound.clone(), way: v.way, cleanup, user, first: true }, v.file.clone(), id.clone(), v.file.clone());
+            let (order, file, take, name) = (Order { voice, sound: v.sound.clone(), way: v.way, cleanup, user, first: true, hurry: !self.live.is_running() }, v.file.clone(), id.clone(), v.file.clone());
             let job = self.spawn(
                 "convert take",
                 move |job| {

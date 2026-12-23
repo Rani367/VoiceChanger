@@ -78,6 +78,18 @@ def as_convolutions(m, big):
     del g.node[:]; g.node.extend(out); return done
 
 
+def without_empty(m):
+    """leaves out what has length 0: DirectML takes no such tensor, and each of them would send the block to the processor and back.
+    Only 12_6 has any, because no token lies between its oldest and its newest ones"""
+    g = m.graph; empty = {v.name for v in onnx.shape_inference.infer_shapes(m).graph.value_info if any(d.HasField("dim_value") and d.dim_value == 0 for d in v.type.tensor_type.shape.dim)}
+    if not empty: return
+    for n in g.node:
+        if n.op_type == "Concat": n.input[:] = [i for i in n.input if i not in empty]
+    used = {i for n in g.node for i in n.input}; assert not used & empty, used & empty
+    [g.node.remove(n) for n in list(g.node) if empty & set(n.output)]; used = {i for n in g.node for i in n.input}
+    [g.value_info.remove(v) for v in list(g.value_info) if v.name in empty]; [g.initializer.remove(t) for t in list(g.initializer) if t.name not in used]
+
+
 def f32_ends(m):
     """inputs and the sound in f32; only the states stay in f16, because nobody but the graph looks at them"""
     g = m.graph; ins = [i for i in g.input if i.type.tensor_type.elem_type == TP.FLOAT16 and not i.name.startswith("s") or i.name in ("source", "seen")]; names = {i.name for i in ins}; casts = []
@@ -134,7 +146,7 @@ def main():
                 del m.graph.node[:]; m.graph.node.extend(nodes); [r.plain(t) for t in m.graph.initializer if t.name not in used]; report(r.save(out / f"{name}{'_q8' if eight else ''}.onnx"), was)
         for name in (f"decoder_{tag}", f"decoder_{tag}_sme"): was = pool.pos; r = Rebuild(load(name), pool); [r.plain(t) for t in r.m.graph.initializer]; report(r.save(out / f"{name}.onnx"), was)
         # the graph for graphics processors: the same matrices, in f16
-        was = pool.pos; f32 = {t.name: numpy_helper.to_array(t) for t in load(f"voice_{tag}").graph.initializer}; m = load(f"voice_{tag}_f16"); found, missed = {}, 0
+        was = pool.pos; f32 = {t.name: numpy_helper.to_array(t) for t in load(f"voice_{tag}").graph.initializer}; m = load(f"voice_{tag}_f16"); without_empty(m); found, missed = {}, 0
         for t in m.graph.initializer:
             w = f32.get(t.name)
             if w is None or w.size < 4096 or w.ndim not in (2, 3): continue

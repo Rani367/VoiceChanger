@@ -16,7 +16,7 @@ use vc_core::{
     AppAction, Command, State,
     chain::Cleanup,
     keys::HotAction,
-    state::{Choice, Device, MicSetup, Size, Way},
+    state::{Again, Choice, Device, MicSetup, Size, Way},
 };
 use vc_ui::{input::Cursor, prelude::*};
 use vc_voice::Quality;
@@ -420,17 +420,14 @@ impl Settings {
                     }
                 }
             });
-            let line = match q.loads {
-                _ if !q.automatic => "Picked by you.",
-                None if q.failed => "This computer could not be measured.",
-                None if !measuring => "This computer is measured as soon as it has a quiet moment.",
-                _ => "Picked for this computer, so that other programs have room.",
-            };
-            row(ui, "auto", line, "", |ui| {
+            let (line, news) = words::choice(s);
+            row(ui, "auto", line, &news, |ui| {
                 if measuring {
                     Progress::new("Measuring this computer", None).ring(ui, 20.0)
+                } else if q.again == Some(Again::Waiting) {
+                    // Asked for. The line says what it waits for.
                 } else if Button::new(if q.automatic { "Measure again" } else { "Pick for me" }).key("auto").height(34.0).show(ui).clicked() {
-                    cx.send(Command::SetQuality(None))
+                    cx.send(if q.automatic { Command::MeasureAgain } else { Command::SetQuality(None) })
                 }
             });
             if let Some(ms) = s.live.delay_ms.filter(|_| s.live.on) {
@@ -655,6 +652,9 @@ impl Settings {
                 ui.add(El::spacer());
                 *close |= Button::new("Keep the app").show(ui).clicked();
                 if Button::new("Close the app").selected(true).show(ui).clicked() {
+                    if cx.platform.opens_at_login() {
+                        let _ = cx.platform.open_at_login(false);
+                    }
                     if self.also_data {
                         cx.send(Command::Erase)
                     }
@@ -691,6 +691,10 @@ fn erase(ui: &mut Ui, cx: &mut Cx, open: &mut bool) {
             ui.add(El::spacer());
             *close |= Button::new("Keep everything").show(ui).clicked();
             if Button::new("Delete everything").icon(icon::TRASH).selected(true).show(ui).clicked() {
+                // A new app does not open with the computer.
+                if cx.platform.opens_at_login() {
+                    let _ = cx.platform.open_at_login(false);
+                }
                 cx.send(Command::Erase);
                 cx.quit();
                 *close = true

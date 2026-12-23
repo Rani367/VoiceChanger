@@ -12,7 +12,7 @@
 //! let Some(begun) = platform::begin(args) else { return };        // another one runs already
 //! let options = Options { hidden: platform::in_background, ..Default::default() };
 //! // in the closure that builds the app, with its `Waker`:
-//! let core = Arc::new(Core::start(config));                       // config.data = begun.folders.data
+//! let core = Arc::new(Core::start(config));                       // or start_hidden; config.data = begun.folders.data
 //! let platform = begun.start(backend, { let c = core.clone(); move |x| c.send(x) }, waker);
 //! // whenever the interface is drawn:
 //! for e in platform.events() { ... }
@@ -41,7 +41,7 @@ mod os;
 
 pub use folders::Folders;
 pub use native::{Args, Begun, Native, begin, in_background, self_test};
-pub use os::compute_thread;
+pub use os::{compute_thread, leave};
 pub use setup::{Offer, Step};
 pub use tray::Tray;
 
@@ -229,6 +229,9 @@ pub trait Platform {
     fn opens_at_login(&self) -> bool;
     /// Off until the user wants it.
     fn open_at_login(&self, on: bool) -> Result<(), String>;
+
+    /// The window is gone, and the program ends as soon as everything is saved.
+    fn ends(&self) {}
 
     /// The note about a crash of the last run. Only the first call returns it.
     fn crash(&self) -> Option<PathBuf>;

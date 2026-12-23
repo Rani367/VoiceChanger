@@ -46,6 +46,8 @@ check "both need only what macOS has${foreign:+: $foreign}" none "$foreign"
 least="$(otool -l "$program" | awk '/LC_BUILD_VERSION/ { found = 1 } found && /minos/ { print $2; exit }')"
 check "program built for macOS $(value LSMinimumSystemVersion) (it says $least)" is "$least" "$(value LSMinimumSystemVersion)"
 check "nothing in it reports to Microsoft" none "$(strings -a "$program" "$library" | grep -m1 -E 'events\.data\.microsoft|OneCollector')"
+# tools/onnxruntime/folders.patch: without it, networks that open at the same moment can get each other's weights.
+check "networks that open together keep their own weights" none "$(nm -u "$library" 2>/dev/null | grep -m1 '_dirname$')"
 check "no path of a home folder in the program" none "$(strings -a "$program" | grep -m1 -F "$HOME/")"
 
 check "icon can be read" iconutil -c iconset -o "$scratch/a.iconset" "$inside/Resources/AppIcon.icns"

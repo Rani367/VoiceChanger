@@ -1,7 +1,7 @@
 //! The real screens on the real core, used as a person would: with a pointer, or with keys alone.
 
-use std::sync::atomic::Ordering::Relaxed;
-use vc_audio::{Direction, sim::SimDevice};
+use std::{sync::atomic::Ordering::Relaxed, time::Duration};
+use vc_audio::{Backend, Direction, sim::SimDevice};
 use vc_core::{
     Command, Fact, InstallStep,
     keys::HotAction,
@@ -248,6 +248,22 @@ fn holding_and_clicking() {
     b.h.event(Event::WindowFocus(true));
     b.run(0.2);
     assert!(!b.state().live.as_me);
+    // Hidden for a while with the voice off, the window has no engine behind it. When it comes back there is one.
+    let engines = |b: &Bench| b.knobs.live.load(Relaxed);
+    b.send(Command::Power(false));
+    b.shell.in_sight(false);
+    for _ in 0..200 {
+        b.manual.step();
+        b.sim.sleep(Duration::from_secs(1));
+    }
+    b.finish_jobs();
+    assert_eq!(engines(&b), 0);
+    b.shell.in_sight(true);
+    b.finish_jobs();
+    assert_eq!(engines(&b), 1);
+    b.send(Command::Power(true));
+    b.until("live again", |s| s.live.silent.is_none());
+    b.run(0.5);
     // The key for comparing does nothing while nobody hears anything.
     b.h.event(Event::Key(KeyPress::typed('c')));
     b.run(0.1);

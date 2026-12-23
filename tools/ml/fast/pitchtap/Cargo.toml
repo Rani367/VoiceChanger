@@ -1,0 +1,7 @@
+[package]
+name = "pitchtap"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[dependencies]
+vc-dsp = { path = "../../../../crates/vc-dsp" }

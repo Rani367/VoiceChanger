@@ -284,12 +284,13 @@ fn an_interrupted_recording_is_recovered() {
     let mut w = codec::WavWriter::create(&broken.join("original.wav"), false).unwrap();
     w.write(&speech(140.0, 5.0, 0.3, 1)).unwrap();
     w.flush().unwrap();
-    std::fs::create_dir_all(dir.path().join("takes/empty")).unwrap();
+    std::fs::create_dir_all(dir.path().join("takes/other")).unwrap();
+    std::fs::write(dir.path().join("takes/other/notes.txt"), b"not a recording").unwrap();
     let mut r = Rig::bare(dir, ToneStudio::default());
     r.settle();
     let s = r.state();
     assert_eq!((s.takes.len(), s.takes[0].seconds), (1, 5.0));
-    assert!(r.notice(|p| matches!(p, Problem::TakeUnreadable(_))).is_some(), "the empty one is mentioned");
+    assert!(r.notice(|p| matches!(p, Problem::TakeUnreadable(_))).is_some(), "the other one is mentioned");
 }
 
 /// Trying out voices for months must not end in "too many versions".

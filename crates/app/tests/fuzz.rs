@@ -153,7 +153,8 @@ impl Fuzz {
                 let explains = text.contains("Hold it") || text.contains("hear the room") || text == "Others hear your real voice";
                 if text.contains("hear the sounds") {
                     use vc_core::state::Silent::*;
-                    let others = s.live.on && s.reading.is_none() && !matches!(s.live.silent, Some(NoMicrophone | NoVirtualMic));
+                    let there = matches!(s.setup, vc_core::state::MicSetup::Ready { .. } | vc_core::state::MicSetup::Outdated { .. });
+                    let others = s.live.on && there && s.reading.is_none() && !matches!(s.live.silent, Some(NoMicrophone | NoVirtualMic));
                     assert_eq!(!text.contains("only you"), others, "{text:?}, but {on:?}");
                     continue;
                 }

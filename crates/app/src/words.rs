@@ -6,7 +6,7 @@ use vc_core::{
     Fix, Notice, Part, Problem, State,
     chain::Cleanup,
     library::{Height, Sort, Tone},
-    state::{Blocked, Hear, Light, MicSetup, Silent, Size, Way},
+    state::{Again, Blocked, Hear, Light, MicSetup, Silent, Size, Way},
 };
 use vc_voice::{Kind, PitchRange, Presents, Quality, VoiceId};
 
@@ -41,11 +41,12 @@ pub fn status(s: &State) -> String {
     if real_voice(s) {
         return "Others hear your real voice.".into();
     }
+    let what = without_voice(s);
     match l.silent {
-        Some(Silent::Muted) => return "Muted. Others hear nothing.".into(),
-        Some(Silent::NoVoice) => return "Others hear nothing until you pick a voice.".into(),
-        Some(Silent::Fault) => return "Others hear nothing. Your real voice was not sent.".into(),
-        Some(Silent::NoMicrophone | Silent::DeadMicrophone) => return "Others hear nothing until the microphone works.".into(),
+        Some(Silent::Muted) => return format!("Muted. Others hear {what}."),
+        Some(Silent::NoVoice) => return format!("Others hear {what} until you pick a voice."),
+        Some(Silent::Fault) => return format!("Others hear {what}. Your real voice was not sent."),
+        Some(Silent::NoMicrophone | Silent::DeadMicrophone) => return format!("Others hear {what} until the microphone works."),
         Some(Silent::Starting) => return format!("{} is getting ready.", name.unwrap_or_else(|| "The voice".into())),
         Some(Silent::NoVirtualMic) if matches!(l.hear, Hear::On | Hear::Late) => return "Only you can hear this.".into(),
         Some(Silent::NoVirtualMic) => return "Nobody can hear this yet.".into(),
@@ -66,6 +67,18 @@ pub fn status(s: &State) -> String {
     }
 }
 
+/// What others hear while they do not hear the voice. A sound from the board goes on without it, and that must be said.
+fn without_voice(s: &State) -> &'static str {
+    if sounds_reach_others(s) && s.board.out && s.board.volumes.others > 0.0 { "only the sounds" } else { "nothing" }
+}
+
+/// Whether others hear what is played on the board. It goes at the pace of the microphone: a silent one will do, none will
+/// not.
+pub fn sounds_reach_others(s: &State) -> bool {
+    let there = matches!(s.setup, MicSetup::Ready { .. } | MicSetup::Outdated { .. });
+    s.live.on && there && s.reading.is_none() && s.live.silent != Some(Silent::NoMicrophone)
+}
+
 /// Whether others hear the user's real voice, and not only would if something worked.
 pub fn real_voice(s: &State) -> bool {
     let l = &s.live;
@@ -84,6 +97,10 @@ pub fn listening(s: &State, seen: &Seen) -> String {
         return format!("{who} can hear you.");
     }
     let (is, hears) = if seen.listeners.len() > 1 { ("are", "hear") } else { ("is", "hears") };
+    let what = without_voice(s);
+    if what != "nothing" {
+        return format!("{who} {is} listening, and {hears} {what}.");
+    }
     let until = match () {
         _ if !s.live.on => "until you start",
         _ if s.live.muted => "while you are muted",
@@ -123,7 +140,7 @@ pub fn light(s: &State, seen: &Seen, part: usize) -> (&'static str, String) {
             (None, _) => "Getting ready.".into(),
         }),
         _ => ("Output", match &s.setup {
-            _ if l.on && l.muted => "Muted. Others hear nothing.".into(),
+            _ if l.on && l.muted => format!("Muted. Others hear {}.", without_voice(s)),
             MicSetup::Ready { heard: Some(true), .. } => listening(s, seen),
             MicSetup::Ready { .. } | MicSetup::Outdated { .. } if !l.on => "Others hear nothing until you start.".into(),
             MicSetup::Ready { .. } | MicSetup::Outdated { .. } if l.silent.is_some() || s.reading.is_some() => status(s),
@@ -226,6 +243,26 @@ pub fn quality(q: Quality) -> (&'static str, &'static str) {
         Quality::Balanced => ("Balanced", "Good sound, little delay."),
         Quality::Best => ("Best", "The best sound, a little more delay."),
     }
+}
+/// Who has chosen the quality, and what becomes of measuring the computer again.
+pub fn choice(s: &State) -> (&'static str, String) {
+    let q = &s.quality;
+    let line = match q.loads {
+        _ if !q.automatic => "Picked by you.",
+        None if q.failed => "This computer could not be measured.",
+        None if !q.measuring => "This computer is measured as soon as it has a quiet moment.",
+        _ => "Picked for this computer, so that other programs have room.",
+    };
+    let news = match q.again.filter(|_| q.automatic) {
+        Some(Again::Waiting) if q.measuring => "Measuring again. That takes up to a minute.".into(),
+        Some(Again::Waiting) if s.live.on => "It is measured again as soon as your voice is off.".into(),
+        Some(Again::Waiting) => "It is measured again in a moment.".into(),
+        Some(Again::Done { other: true }) => format!("Measured again. {} fits this computer now.", quality(q.now).0),
+        Some(Again::Done { .. }) => "Measured again. The choice stays the same.".into(),
+        Some(Again::Failed) if q.loads.is_some() => "Measuring again did not work, perhaps because other programs were busy. The old result stays.".into(),
+        Some(Again::Failed) | None => String::new(),
+    };
+    (line, news)
 }
 pub fn cleanup(c: Cleanup) -> (&'static str, &'static str) {
     match c {
@@ -343,6 +380,34 @@ pub(crate) mod tests {
                 plain(&say(Live { silent: Some(why), hear, ..on() }));
             }
         }
+        // A sound from the board goes out all the same.
+        for (why, sounds, otherwise) in [
+            (Silent::Muted, "Muted. Others hear only the sounds.", "Muted. Others hear nothing."),
+            (Silent::NoVoice, "Others hear only the sounds until you pick a voice.", "Others hear nothing until you pick a voice."),
+            (Silent::Fault, "Others hear only the sounds. Your real voice was not sent.", "Others hear nothing. Your real voice was not sent."),
+            (Silent::DeadMicrophone, "Others hear only the sounds until the microphone works.", "Others hear nothing until the microphone works."),
+        ] {
+            let mut m = state(Live { silent: Some(why), muted: why == Silent::Muted, ..on() });
+            m.board.out = true;
+            for heard in [None, Some(false), Some(true)] {
+                m.setup = MicSetup::Ready { name: "Voice Changer Mic".into(), heard };
+                assert_eq!(status(&m), sounds);
+                let text = light(&m, &Seen::default(), 2).1;
+                assert!(!text.contains("nothing") && text.contains("only the sounds"), "{text}");
+                plain(&text);
+            }
+            plain(&listening(&m, &Seen::default()));
+            // Nothing goes out: too quiet, over, without a microphone for other apps, or without one that sets the pace.
+            let not = |f: fn(&mut State)| {
+                let mut m = m.clone();
+                f(&mut m);
+                status(&m)
+            };
+            assert_eq!([not(|m| m.board.volumes.others = 0.0), not(|m| m.board.out = false), not(|m| m.setup = MicSetup::Missing)], [otherwise; 3]);
+        }
+        let mut m = state(Live { silent: Some(Silent::NoMicrophone), ..on() });
+        (m.board.out, m.setup) = (true, MicSetup::Ready { name: "Voice Changer Mic".into(), heard: None });
+        assert_eq!(status(&m), "Others hear nothing until the microphone works.");
         let mut none = state(Live::default());
         none.sound = None;
         plain(&status(&none));
@@ -374,6 +439,32 @@ pub(crate) mod tests {
             let (label, _) = p.fix();
             assert!((2..=24).contains(&label.len()), "{label}");
         }
+    }
+
+    #[test]
+    fn measuring_again_is_told_from_the_start_to_the_end() {
+        use vc_core::state::QualityChoice;
+        let mut s = state(Live::default());
+        s.quality = QualityChoice { automatic: true, loads: Some([60, 50, 40]), now: Quality::Best, ..Default::default() };
+        assert_eq!(choice(&s).1, "");
+        let mut told = Vec::new();
+        for (on, measuring, again) in [
+            (true, false, Again::Waiting), (false, false, Again::Waiting), (false, true, Again::Waiting), (false, false, Again::Done { other: true }), (false, false, Again::Done { other: false }),
+            (false, false, Again::Failed),
+        ] {
+            (s.live.on, s.quality.measuring, s.quality.again) = (on, measuring, Some(again));
+            let (line, news) = choice(&s);
+            plain(line);
+            plain(&news);
+            assert!(!told.contains(&news), "{news}");
+            told.push(news);
+        }
+        assert!(told[3].contains("Best"));
+        // There is no old result, or nobody asks for one any more.
+        s.quality.loads = None;
+        assert_eq!(choice(&s).1, "");
+        (s.quality.loads, s.quality.automatic) = (Some([1, 2, 3]), false);
+        assert_eq!(choice(&s), ("Picked by you.", String::new()));
     }
 
     #[test]

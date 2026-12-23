@@ -77,7 +77,8 @@ pub enum Problem {
     ModelDamaged(String),
     /// The computer could not keep up; the block is larger now.
     Overloaded,
-    /// The same, but there is no larger block. `lighter` needs less computing.
+    /// The same, but there is no larger block. `lighter` needs less computing. On some computers the best quality is the
+    /// lightest one already, because its blocks are the longest.
     TooSlow { lighter: Option<Quality> },
     EngineCrashed,
     FarPitch { semitones: f32 },
@@ -217,16 +218,19 @@ impl Problem {
             BluetoothMic { better: Some(Choice::Device { name, .. }), .. } => format!("Its microphone switches to telephone quality and adds delay. {name} is better."),
             BluetoothMic { .. } => "Its microphone switches to telephone quality and adds delay.".into(),
             MicLost { using: Some(u), .. } => format!("Using {u} until it is back."),
-            MicLost { .. } => "Others hear silence until it is back.".into(),
+            MicLost { .. } => "Others cannot hear you until it is back.".into(),
             TooQuiet => "Come closer to the microphone or raise its level.".into(),
             Clipping => "Lower the input level or move back a little.".into(),
             Noisy => "Strong noise removal helps the voice stay clear.".into(),
-            NoVoice => "Others hear silence until you do.".into(),
-            VoiceFailed { why, .. } => format!("{why} The previous voice stays."),
-            ModelDamaged(why) => format!("Install the app again to repair it. ({why})"),
+            // They may hear a sound from the board.
+            NoVoice => "Others cannot hear you until you do.".into(),
+            VoiceFailed { why, .. } => why.clone(),
+            ModelDamaged(_) => "Install the app again to repair it.".into(),
             Overloaded => "The delay is a little longer now, so nothing crackles.".into(),
-            TooSlow { .. } => "Close heavy programs or use a lighter quality.".into(),
-            EngineCrashed => "Others hear silence. Your real voice was not sent.".into(),
+            TooSlow { lighter: Some(_) } => "Close heavy programs or use a lighter quality.".into(),
+            TooSlow { .. } => "Close heavy programs. A game in full screen can take what the voice needs.".into(),
+            // Also true for somebody who speaks as themselves at this moment.
+            EngineCrashed => "The changed voice is silent. Your real voice is never sent in its place.".into(),
             FarPitch { .. } => "Such a big change may sound less natural.".into(),
             NoVirtualMic => "Add a microphone that carries your new voice into calls and games.".into(),
             InstallFailed(why) => why.clone(),
@@ -273,7 +277,8 @@ impl Problem {
             VoiceFailed { voice, .. } => run("Try again", Command::Choose(voice.clone())),
             ModelDamaged(_) => app("Install again", Reinstall),
             Overloaded => run("Less delay", Command::LessDelay),
-            TooSlow { lighter } => run("Use a lighter quality", Command::SetQuality(Some(lighter.unwrap_or(Quality::Fastest)))),
+            TooSlow { lighter: Some(q) } => run("Use a lighter quality", Command::SetQuality(Some(*q))),
+            TooSlow { .. } => ("OK", Fix::Close),
             EngineCrashed => run("Start again", Command::TryAgain),
             FarPitch { .. } => app("Closer voices", ShowVoices),
             NoVirtualMic | InstallFailed(_) => app("Add microphone", InstallVirtualMic),

@@ -8,7 +8,7 @@
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use vc_voice::{
     LiveEngine,
-    runtime::{Device, GraphSpec, Places, Runtime, nearness},
+    runtime::{Device, GraphSpec, Places, Runtime, Shape, nearness},
     rvc::{Networks, Options, Plan, Rvc, spec::Role, tune},
 };
 
@@ -93,7 +93,8 @@ fn the_graph_gives_the_processors_numbers() {
                 drop(net);
                 let (device, others) = record.read();
                 println!("{size}: {device} pieces ran on the device, elsewhere {others:?}");
-                assert!(device > 0 && others.is_empty(), "{size}: {others:?}");
+                // One piece in each of the two runs.
+                assert!(device == 2 && others.is_empty(), "{size}: {device}, {others:?}");
             }
             sound
         });
@@ -103,8 +104,27 @@ fn the_graph_gives_the_processors_numbers() {
     }
 }
 
+/// What a network makes of noise.
+fn answer(rvc: &Rvc, folder: &str, g: &GraphSpec, shape: &Shape) -> vc_voice::Result<Vec<f32>> {
+    let mut net = rvc.runtime().graph(folder, g, shape)?;
+    let mut state = 1u32;
+    for (i, size) in shape.inputs.iter().enumerate() {
+        // The two times of a step of the flow lie between 0 and 1.
+        let one = size.iter().product::<usize>() == 1;
+        net.input(i).iter_mut().for_each(|y| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *y = if one { 0.5 } else { (state >> 8) as f32 / (1 << 23) as f32 - 1.0 };
+        });
+    }
+    let started = std::time::Instant::now();
+    net.run()?;
+    println!("{} on {:?}: {:.0} ms", g.model.file, g.device, 1e3 * started.elapsed().as_secs_f32());
+    Ok(net.output(0).to_vec())
+}
+
 /// The two networks of the file engine that may run on the device. The app compares them itself, once, before it uses them, and
-/// leaves to the processor what the device refuses. So an error is an answer here, and only a wrong sound is a fault.
+/// leaves to the processor what the device refuses. So an error is an answer from a real card, and only a wrong sound is a fault.
+/// Microsoft's software adapter must take both.
 #[test]
 #[cfg_attr(not(windows), ignore = "compiles for a minute and needs a graphics processor")]
 fn the_file_engines_networks_give_the_processors_numbers() {
@@ -119,21 +139,17 @@ fn the_file_engines_networks_give_the_processors_numbers() {
             println!("SKIPPED: no {}", g.model.file);
             continue;
         }
-        let run = |device: Device| -> vc_voice::Result<Vec<f32>> {
-            let mut net = rvc.runtime().graph(FOLDER, &GraphSpec { device, ..g.clone() }, &shape)?;
-            let mut state = 1u32;
-            for (i, size) in shape.inputs.iter().enumerate() {
-                // The two times of a step lie between 0 and 1.
-                let one = size.iter().product::<usize>() == 1;
-                net.input(i).iter_mut().for_each(|y| {
-                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    *y = if one { 0.5 } else { (state >> 8) as f32 / (1 << 23) as f32 - 1.0 };
-                });
+        let run = |device: Device| {
+            #[cfg(windows)]
+            let record = (device == Device::Gpu).then(card::record);
+            let y = answer(rvc, FOLDER, &GraphSpec { device, ..g.clone() }, &shape);
+            #[cfg(windows)]
+            if let (Some(record), Ok(_)) = (record, &y) {
+                let (device, others) = record.read();
+                println!("{role:?}: {device} pieces ran on the device, elsewhere {others:?}");
+                assert!(device == 1 && others.is_empty(), "{role:?}: {device}, {others:?}");
             }
-            let started = std::time::Instant::now();
-            net.run()?;
-            println!("{role:?} on {device:?}: {:.0} ms", 1e3 * started.elapsed().as_secs_f32());
-            Ok(net.output(0).to_vec())
+            y
         };
         let right = run(Device::Cpu).unwrap();
         match run(Device::Gpu) {
@@ -142,8 +158,34 @@ fn the_file_engines_networks_give_the_processors_numbers() {
                 println!("{role:?}: {near:.0} dB from the processor at {:.0} dB", level(&right));
                 assert!(near > 25.0, "{role:?}: {near}");
             }
-            Err(e) => println!("{role:?}: the device refuses it, so the processor does it. {e}"),
+            Err(e) => {
+                println!("{role:?}: the device refuses it, so the processor does it. {e}");
+                assert!(std::env::var_os("VC_SOFTWARE_GRAPHICS").is_none(), "{role:?}: {e}");
+            }
         }
+    }
+}
+
+/// For `tools/ml/pc/cuts.py`, which looks for the part of a network that a device refuses: opens every network of the list
+/// `VC_CUTS`, and compares those that are to run with the processor.
+#[test]
+#[ignore = "a tool, and proves nothing"]
+fn which_parts_the_device_accepts() {
+    type Cut = (GraphSpec, Vec<Vec<usize>>, Vec<Vec<usize>>, bool);
+    let Some(list) = std::env::var_os("VC_CUTS").map(std::path::PathBuf::from) else { return println!("SKIPPED: no list in VC_CUTS") };
+    let Some((rvc, _turn)) = rvc() else { return };
+    let cuts: Vec<Cut> = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+    // They lie beside it.
+    let folder = list.parent().unwrap().to_str().unwrap();
+    for (g, inputs, outputs, run) in cuts {
+        let shape = Shape { inputs, outputs, free: vec![] };
+        let said = if run { answer(rvc, folder, &g, &shape).map(Some) } else { rvc.runtime().graph(folder, &g, &shape).map(|_| None) };
+        let about = match said {
+            Ok(None) => "ok".into(),
+            Ok(Some(y)) => format!("ok, {:.0} dB", nearness(&answer(rvc, folder, &GraphSpec { device: Device::Cpu, ..g.clone() }, &shape).unwrap(), &y)),
+            Err(e) => format!("refused: {}", e.to_string().replace(['\r', '\n'], " ")),
+        };
+        println!("CUT {} {about}", g.model.file);
     }
 }
 

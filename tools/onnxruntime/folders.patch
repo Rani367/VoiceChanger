@@ -1,0 +1,38 @@
+--- a/onnxruntime/core/platform/path_lib.cc
++++ b/onnxruntime/core/platform/path_lib.cc
+@@ -26,6 +26,7 @@
+ #endif
+ #else
+ #include <libgen.h>
++#include <sys/param.h>
+ #include <stdlib.h>
+ #include <sys/stat.h>
+ #include <string.h>
+@@ -95,15 +96,27 @@
+ 
+ common::Status GetDirNameFromFilePath(const std::basic_string<ORTCHAR_T>& input,
+                                       std::basic_string<ORTCHAR_T>& output) {
++#ifdef __APPLE__
++  // dirname() answers from one buffer for all threads there: sessions that open at the same time got each other's folder.
++  char folder[MAXPATHLEN];
++  ORT_RETURN_IF(dirname_r(input.c_str(), folder) == nullptr, "dirname_r fails for ", input);
++  output = folder;
++#else
+   auto s = StrDup(input);
+   output = dirname(s.get());
++#endif
+   return Status::OK();
+ }
+ 
+ std::string GetLastComponent(const std::string& input) {
++#ifdef __APPLE__
++  char name[MAXPATHLEN];
++  return basename_r(input.c_str(), name) != nullptr ? name : input;
++#else
+   auto s = StrDup(input);
+   std::string ret = basename(s.get());
+   return ret;
++#endif
+ }
+ 
+ }  // namespace onnxruntime

@@ -186,6 +186,11 @@ impl RvcLive {
         wait.div_ceil(self.format.block).max(1) + 1
     }
 
+    /// From the next block on, the threads run at their higher priority. Sound that is asked for does the same.
+    pub fn hurry(&self) {
+        self.chain.hurry();
+    }
+
     pub fn format(&self) -> &Format {
         &self.format
     }
@@ -300,21 +305,25 @@ impl RvcLive {
         Ok(())
     }
 
-    /// Converts one whole block and waits for it, outside of any stream.
-    fn feed(&mut self, input: &[f32], restart: bool, keep: bool) -> Result<Times> {
-        while self.under_way > 0 {
+    /// Waits until at most `left` blocks are under way, outside of any stream.
+    fn drain(&mut self, left: usize) -> Result<()> {
+        while self.under_way > left {
             let job = self.collect(true)?;
             self.ready.extend(job);
         }
+        Ok(())
+    }
+
+    /// Hands over one whole block, outside of any stream. Both threads work if the one before is still under way.
+    fn feed(&mut self, input: &[f32], restart: bool, keep: bool) -> Result<()> {
+        self.drain(1)?;
         let mut job = self.ready.pop().ok_or_else(|| VoiceError::Internal("no free block".into()))?;
         job.input.fill(0.0);
         job.input.iter_mut().zip(input).for_each(|(y, x)| *y = sane(*x, 1.0));
         (job.controls, job.restart, job.keep, job.started) = (self.controls, restart, keep, Instant::now());
         self.chain.start(job)?;
         self.under_way += 1;
-        let job = self.collect(true)?;
-        self.ready.extend(job);
-        Ok(self.times)
+        Ok(())
     }
 
     /// Lets the engine hear the speaker and then half a second of silence. Every new stream starts from there.
@@ -335,6 +344,7 @@ impl RvcLive {
             }
             self.feed(x, i == 0, i + 1 == all)?;
         }
+        self.drain(0)?;
         self.reset();
         Ok(true)
     }
@@ -385,7 +395,9 @@ impl LiveEngine for RvcLive {
         let input: Vec<f32> = (0..self.format.block * HOP48).map(|i| if i % 343 == 0 { 0.5 } else { 0.0 }).collect();
         let (mut steady, mut best) = (0, f32::MAX);
         for i in 0..20 {
-            let t = self.feed(&input, i == 0, false)?.whole;
+            self.feed(&input, i == 0, false)?;
+            self.drain(0)?;
+            let t = self.times.whole;
             steady = if t < 1.25 * best { steady + 1 } else { 0 };
             best = best.min(t);
             if steady == 3 {

@@ -59,17 +59,26 @@ pub struct ShowStudio {
     engines: ToneStudio,
     cast: Vec<VoiceInfo>,
     starters: Vec<VoiceId>,
+    /// The voices are shown, but their models are missing: what every attempt answers.
+    broken: Option<VoiceError>,
 }
 
 impl ShowStudio {
     /// `count` voices; beyond forty, names repeat with a number and other measurements.
     pub fn new(count: usize) -> Self {
-        Self { engines: ToneStudio::default(), cast: (0..count).map(invented).collect(), starters: Vec::new() }
+        Self { engines: ToneStudio::default(), cast: (0..count).map(invented).collect(), starters: Vec::new(), broken: None }
     }
     /// The voices that come with the app, still answering with tones.
     pub fn library() -> Self {
         let l = library::Library::built_in();
-        Self { engines: ToneStudio::default(), cast: l.entries.iter().map(|e| e.info.clone()).collect(), starters: l.starters().cloned().collect() }
+        Self { engines: ToneStudio::default(), cast: l.entries.iter().map(|e| e.info.clone()).collect(), starters: l.starters().cloned().collect(), broken: None }
+    }
+    /// As the app is with a [`crate::silent::SilentStudio`].
+    pub fn broken(why: VoiceError) -> Self {
+        Self { broken: Some(why), ..Self::library() }
+    }
+    fn works(&self) -> Result<()> {
+        self.broken.clone().map_or(Ok(()), Err)
     }
     pub fn knobs(&self) -> Arc<Knobs> {
         self.engines.knobs.clone()
@@ -112,24 +121,31 @@ impl Studio for ShowStudio {
         self.starters.clone()
     }
     fn live(&self, q: Quality) -> Result<Box<dyn LiveEngine>> {
+        self.works()?;
         self.engines.live(q)
     }
     fn live_larger(&self, q: Quality, step: usize) -> Result<Option<Box<dyn LiveEngine>>> {
+        self.works()?;
         self.engines.live_larger(q, step)
     }
     fn file(&self) -> Result<Box<dyn FileEngine>> {
+        self.works()?;
         self.engines.file()
     }
     fn file_as_live(&self) -> Result<Box<dyn FileEngine>> {
+        self.works()?;
         self.engines.file_as_live()
     }
     fn clone_voice(&self, audio: &[f32], rate: u32, info: VoiceInfo) -> Result<Voice> {
+        self.works()?;
         self.engines.clone_voice(audio, rate, info)
     }
     fn clone_voice_while(&self, audio: &[f32], rate: u32, info: VoiceInfo, progress: &mut dyn FnMut(f32) -> std::ops::ControlFlow<()>) -> Result<Voice> {
+        self.works()?;
         self.engines.clone_voice_while(audio, rate, info, progress)
     }
     fn blend(&self, parts: &[(Arc<Voice>, f32)], info: VoiceInfo) -> Result<Voice> {
+        self.works()?;
         self.engines.blend(parts, info)
     }
 }

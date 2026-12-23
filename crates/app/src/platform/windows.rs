@@ -214,6 +214,15 @@ impl Drop for FullSpeed {
     }
 }
 
+/// Ends the program, after everything has been saved. The usual end lets every library clean up first, and the one that runs
+/// the voices may crash then if a thread is still in the middle of loading or computing.
+pub fn leave(code: i32) -> ! {
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    // SAFETY: ends this program and nothing else.
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+    std::process::exit(code)
+}
+
 /// Prepares a thread of the voice engine, for [`vc_voice::runtime::Runtime::open`]. Not "Pro Audio" as
 /// for the audio threads: Windows drops threads from there that compute for long.
 pub fn compute_thread() {

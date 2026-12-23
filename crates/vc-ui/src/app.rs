@@ -39,6 +39,9 @@ pub trait App {
     /// The window got the keyboard or lost it. Also when it is covered and nothing is drawn: end
     /// here what must last only as long as something is held down.
     fn focused(&mut self, _: bool) {}
+    /// The window was hidden or minimised, or is back. Another window in front of it does not count, because only
+    /// macOS tells that. A window that starts hidden is not reported.
+    fn in_sight(&mut self, _: bool) {}
     /// Return false to stay open.
     fn closing(&mut self) -> bool {
         true
@@ -190,6 +193,8 @@ struct Live<A> {
     hidden: bool,
     start_hidden: bool,
     shown: bool,
+    /// As last told to the app.
+    in_sight: bool,
     wake_at: Option<f64>,
     ime: bool,
     border: Option<crate::color::Color>,
@@ -263,6 +268,7 @@ impl<P, A: App> ApplicationHandler<Message> for Runner<P, A> {
         if live.quit {
             return event_loop.exit();
         }
+        live.look_for_window();
         let now = live.now();
         event_loop.set_control_flow(match live.wake_at {
             Some(at) if at <= now => {
@@ -328,6 +334,7 @@ impl<P, A: App> Runner<P, A> {
         let app = build(prepared, &mut renderer, Waker(self.proxy.clone()));
         let mut ui = Ui::new(TextSystem::default());
         ui.reduced_motion = native.as_ref().is_some_and(Native::reduced_motion);
+        let start_hidden = (o.hidden)();
         Ok(Live {
             surface,
             config,
@@ -346,8 +353,9 @@ impl<P, A: App> Runner<P, A> {
             mods: Mods::default(),
             files: Vec::new(),
             hidden: false,
-            start_hidden: (o.hidden)(),
+            start_hidden,
             shown: false,
+            in_sight: !start_hidden,
             wake_at: None,
             ime: false,
             border: None,
@@ -460,6 +468,15 @@ impl<A: App> Live<A> {
             self.redraw()
         } else if let Some(n) = &mut self.native {
             n.run(false)
+        }
+    }
+    /// Neither system reports every way in which a window goes and comes, so this asks.
+    fn look_for_window(&mut self) {
+        let there = self.window.is_visible() != Some(false) && self.window.is_minimized() != Some(true);
+        // Before the first picture it is not there yet.
+        if self.shown && there != self.in_sight {
+            self.in_sight = there;
+            self.app.in_sight(there)
         }
     }
     /// The display's clock is already asking for frames.
@@ -760,6 +777,7 @@ impl<A: App> Live<A> {
         };
         if !self.shown {
             self.shown = true;
+            log::info!("the first picture took {} ms", self.began.elapsed().as_millis());
             self.hidden = self.start_hidden;
             self.window.set_visible(!self.start_hidden);
             // macOS may bring a new window to the display in use; put it where it was asked to be.

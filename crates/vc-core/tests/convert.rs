@@ -5,6 +5,7 @@ mod common;
 use common::*;
 use std::sync::{Arc, atomic::Ordering::*};
 use vc_core::{
+    Command,
     Command::*,
     codec::{self, Format},
     pitch,
@@ -142,13 +143,33 @@ fn conversions_take_turns() {
     r.run(0.1);
     assert_eq!(r.state().takes[0].versions.iter().filter(|v| matches!(v.progress, Progress::Working(_))).count(), 1);
     r.knobs.slow.store(false, Relaxed);
-    let s = r.until("the takes", |s| s.takes[0].versions.iter().all(|v| v.progress == Progress::Done) && s.takes[0].versions.len() == 3);
-    assert!(s.files.iter().any(|f| f.progress != Progress::Done), "they did not wait for the files");
+    r.until("the takes", |s| s.takes[0].versions.iter().all(|v| v.progress == Progress::Done) && s.takes[0].versions.len() == 3);
     converted(&mut r);
+    let finished = r.knobs.finished.lock().unwrap().clone();
+    assert!(finished.len() == 5 && finished[0] < 48_000 * 10, "a take was asked for last and is done first: {finished:?}");
     // The file has stood aside inside its engine, so there are two of them, but only one computes.
     assert!(r.knobs.busy[1].load(Relaxed) <= 2);
     r.settle();
     assert!(r.knobs.files[0].load(Relaxed) <= 1, "one is enough to keep");
+}
+
+/// Somebody who waits for a take gets the whole computer, but never at the cost of a live voice, and files never do.
+#[test]
+fn only_what_somebody_waits_for_is_in_a_hurry() {
+    let mut r = Rig::new();
+    let (id, file) = (take(&mut r, 3.0), talk(&r, "Talk.wav", 200.0, 3.0));
+    let hurried = |r: &mut Rig, live: bool, c: Command| {
+        r.send(Power(live));
+        r.run(0.1);
+        let n = r.knobs.finished.lock().unwrap().len();
+        r.send(c);
+        let k = r.knobs.clone();
+        r.until("converted", move |_| k.finished.lock().unwrap().len() > n);
+        r.knobs.hurried.load(Relaxed)
+    };
+    assert!(hurried(&mut r, false, Revoice(id.clone(), sound(1))));
+    assert!(!hurried(&mut r, true, Revoice(id, sound(2))));
+    assert!(!hurried(&mut r, false, ConvertFiles(vec![file], sound(1), Format::Wav)));
 }
 
 /// Two gigabytes for something that nobody uses. A running recording is no reason to keep them.

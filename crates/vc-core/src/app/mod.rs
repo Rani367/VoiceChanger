@@ -20,7 +20,7 @@ use crate::{
     notice::{self, Notices, Part, Problem},
     pitch,
     settings::{self, Settings},
-    state::{Light, Pad, Silent, State, Tuning, Way},
+    state::{Light, List, Pad, Silent, State, Tuning, Way},
     store::{Recovery, Versioned},
 };
 use std::{collections::BTreeMap, sync::Arc, sync::mpsc::Sender};
@@ -67,10 +67,15 @@ pub(crate) struct App {
 
 /// Nobody should forget an open microphone, seconds.
 const CHECK: f64 = 60.0;
+/// In the data folder while everything is being deleted. If a start finds it, something was left.
+const DELETING: &str = "deleting";
 
 impl App {
     pub(crate) fn new(cfg: Config, tx: Sender<Msg>, published: Published, meters: Arc<Meters>, launch: Launch) -> Self {
         let created = std::fs::create_dir_all(&cfg.data);
+        if cfg.data.join(DELETING).exists() {
+            delete_all(&cfg.data);
+        }
         let file = Versioned::new(cfg.data.join("settings.json"), settings::VERSION);
         let (saved, recovery) = file.load::<Settings>();
         let saved = sane(saved);
@@ -101,8 +106,6 @@ impl App {
         st.quality.now = s.quality.unwrap_or(live::UNMEASURED);
         // It goes back by itself where it is not needed any more. Every engine has two steps.
         st.live.step = s.step.min(2);
-        st.library.favourites = s.favourites.into();
-        st.library.recents = s.recents.into();
         st.presets = s.presets.into();
         st.characters = chain::characters().into();
         st.board.volumes = s.volumes;
@@ -111,6 +114,10 @@ impl App {
         st.hotkeys = Arc::new(s.hotkeys);
         (st.devices.microphone, st.devices.headphones) = (s.microphone, s.headphones);
         self.load_library();
+        // A voice may have left the library since. Its shortcut would do nothing.
+        let there = |l: Vec<VoiceId>| -> List<VoiceId> { l.into_iter().filter(|id| self.voice(id).is_some()).collect::<Vec<_>>().into() };
+        (self.state.library.favourites, self.state.library.recents) = (there(s.favourites), there(s.recents));
+        self.refresh_library();
         if let Some(v) = s.voice {
             self.choose(v, false);
         }
@@ -159,6 +166,7 @@ impl App {
             UseCharacter(id) => self.use_character(&id),
             ResetTuning => self.tune(|t| *t = Tuning::default()),
             SetQuality(q) => self.set_quality(q),
+            MeasureAgain => self.measure_again(),
             SetCleanup(c) => {
                 self.state.cleanup = c;
                 self.notices.clear(|p| matches!(p, Problem::Noisy));
@@ -272,6 +280,7 @@ impl App {
             Fact::Driver { installed, bundled } => self.devices.driver = Some((installed, bundled)),
             Fact::Install(step) => self.devices.install = Some(step),
             Fact::Heard(h) => self.devices.heard = Some(h),
+            Fact::InSight(on) => self.live.in_sight = on,
         }
         self.look_at_devices();
     }
@@ -293,19 +302,6 @@ impl App {
         self.stop_pads(None);
         // They would start the app's work again while it closes.
         self.edit_hotkeys(|h| h.enabled = false);
-    }
-
-    /// Only what this app has made: the folder may have been chosen by hand and hold other things.
-    fn delete_all(&self) {
-        let ours = |p: &std::path::Path| {
-            let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            // Also what an interrupted save has left behind.
-            let file = |n: &str, end: &str| name.starts_with(n) && (name.ends_with(end) || name.ends_with(".tmp"));
-            ["takes", "trash", "sounds", "voices"].contains(&name.as_str()) || file("settings.", ".json") || file("speaker.", ".wav")
-        };
-        for p in std::fs::read_dir(&self.cfg.data).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| ours(p)) {
-            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
-        }
     }
 
     fn raise(&mut self, p: Problem) {
@@ -403,15 +399,48 @@ impl App {
         self.clone.iter_mut().for_each(voices::CloneRun::stop);
         if self.erase {
             std::mem::take(&mut self.unfinished).wait();
-            return self.delete_all();
+            return delete_all(&self.cfg.data);
         }
         self.save_takes(true);
+        self.tidy();
         let settings = self.remembered();
         if settings != self.saved || self.saving || self.save_failed {
             let file = self.file.clone();
             self.store("save", move |_| Ok(file.save(&settings)?), |_, _| ());
         }
         self.unfinished.wait();
+    }
+}
+
+/// Only what this app has made: the folder may have been chosen by hand and hold other things.
+fn delete_all(data: &std::path::Path) {
+    let ours = |p: &std::path::Path| {
+        let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        // Also what an interrupted save has left behind.
+        let file = |n: &str, end: &str| name.starts_with(n) && (name.ends_with(end) || name.ends_with(".tmp"));
+        ["takes", "trash", "sounds", "voices"].contains(&name.as_str()) || file("settings.", ".json") || file("speaker.", ".wav")
+    };
+    let left = || std::fs::read_dir(data).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| ours(p)).collect::<Vec<_>>();
+    let delete = |p: &std::path::Path| _ = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+    // Whatever happens from here on, the next start finishes it before it loads anything.
+    let mark = data.join(DELETING);
+    let _ = std::fs::write(&mark, "");
+    // Folders go to the bin first. A conversion that cannot stop at once may still write a file, and a folder that gets
+    // one while it is being deleted stays. In a folder that has moved away it cannot. Windows moves no folder with an open
+    // file in it, so there it takes more than one try.
+    let (bin, started) = (data.join("trash"), std::time::Instant::now());
+    while started.elapsed() < std::time::Duration::from_secs(2) {
+        let _ = std::fs::create_dir_all(&bin);
+        for p in left().into_iter().filter(|p| *p != bin) {
+            let binned = bin.join(format!("{:016x}", crate::store::random()));
+            delete(if std::fs::rename(&p, &binned).is_ok() { &binned } else { &p });
+        }
+        delete(&bin);
+        if left().is_empty() {
+            let _ = std::fs::remove_file(&mark);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 

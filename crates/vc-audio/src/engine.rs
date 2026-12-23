@@ -31,6 +31,8 @@ pub trait Processor: Send {
     }
     /// Input before and after this call is unrelated.
     fn reset(&mut self) {}
+    /// Between two blocks, and now and then while no input is open.
+    fn idle(&mut self) {}
 }
 
 #[derive(Default)]
@@ -114,6 +116,7 @@ impl Work for EngineWork {
             self.clock = c;
         }
         if self.clock.epoch == 0 {
+            self.processor.idle();
             return false;
         }
         let n = self.x.len();
@@ -127,6 +130,7 @@ impl Work for EngineWork {
             self.restart(self.clock.start);
         }
         if self.needed_end() > end {
+            self.processor.idle();
             return false;
         }
         if (end - self.pos) / self.clock.rate > self.max_backlog {

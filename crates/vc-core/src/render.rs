@@ -47,6 +47,14 @@ impl Pool {
             (None, Way::AsLive) => studio.file_as_live()?,
         })
     }
+    /// Opens an engine before it is needed. A conversion that comes meanwhile waits for it instead of opening another.
+    pub fn prepare(&self, way: Way, studio: &dyn Studio, job: &Job) -> Result<(), JobError> {
+        let _turn = self.turns.wait(true, job).ok_or(JobError::Cancelled)?;
+        let mut engine = self.take(way, studio)?;
+        engine.warm_up()?;
+        self.keep(way, engine);
+        Ok(())
+    }
     fn keep(&self, way: Way, engine: Box<dyn FileEngine>) {
         let mut l = self.idle();
         let extra = if l.iter().any(|(w, _)| *w == way) { Some(engine) } else { l.push((way, engine)); None };
@@ -77,6 +85,8 @@ pub struct Order {
     pub user: Option<PitchRange>,
     /// Somebody waits for this one, so it goes before the queue of files.
     pub first: bool,
+    /// And no voice is live that needs the computer more.
+    pub hurry: bool,
 }
 
 /// Returns mono audio at [`RATE`] with the length of the input.
@@ -97,6 +107,7 @@ pub fn render(studio: &dyn Studio, pool: &Pool, audio: &Audio, o: &Order, job: &
     let mut progress = |p: f32| if step(0.3, 0.85, p) { ControlFlow::Continue(()) } else { ControlFlow::Break(()) };
     // After an error the engine may be in any state, so it is not used again.
     let mut engine = pool.take(o.way, studio)?;
+    engine.hurry(o.hurry);
     let made = engine.convert(&x, RATE, voice, params, &mut progress)?;
     pool.keep(o.way, engine);
     let mut y = convert(&made.audio, made.rate, RATE);

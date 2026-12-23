@@ -1,0 +1,7 @@
+rvc 146 ms, running pitch  n 20 mos 4.18 min 3.41 below 4:  5 ovrl 3.28 tgt 0.63 src 0.14 f0r 0.83 | wer 8 sources 22.0, without Glenn 11.2 median 7.6 | mos follows source mos r=0.28 | >8k p276 1.30%
+chatterbox 520 ms          n 20 mos 4.38 min 3.09 below 4:  2 ovrl 3.27 tgt 0.68 src 0.14 f0r 0.61 | wer 8 sources 32.9, without Glenn 23.3 median 21.4 | mos follows source mos r=0.60 | >8k p276 0.16%
+chatterbox 320 ms          n 20 mos 4.33 min 3.08 below 4:  3 ovrl 3.31 tgt 0.69 src 0.15 f0r 0.51 | wer 8 sources 30.3, without Glenn 20.4 median 17.9 | mos follows source mos r=0.48 | >8k p276 0.14%
+meanvc2 145 ms             n 20 mos 4.00 min 3.19 below 4:  6 ovrl 3.24 tgt 0.66 src 0.10 f0r 0.58 | wer 8 sources 40.4, without Glenn 28.1 median 20.1 | mos follows source mos r=0.27 | >8k p276 0.00%
+real p276 >8k 5.18
+chatterbox-offline >8k p276+p300: 0.22 real 5.1
+rvc-offline >8k p276+p300: 2.24 real 5.1

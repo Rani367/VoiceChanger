@@ -1,0 +1,86 @@
+ref Andrea                 0 words: 
+ref Antoni                24 words: to my voice being used for voice cloning they were indecisive and frightened by government hours for their lea
+ref Blake                 25 words: five voices being used for voice coding once was the fifth of seven children all boys adult's beetle is entire
+ref Butter                16 words: i would like to buy an avocado one that is green on the outside and green
+ref Darius                30 words: have fun with it the dts is good at reproducing the tone and mannerisms of the voice the last 10 seconds of th
+ref Deepak                 9 words: and you know that's it i think it's good
+ref Erick                  0 words: 
+ref Glenn                 21 words: i don't know how to do this again please finish the recording because only the first 10 seconds are being used
+ref Midlands_Bedfordshir  21 words: though he quit playing trombone and focused on piano the invention of certain drugs enabled human passengers t
+ref english_with_german_  18 words: to get some sleep the rain falls mostly in the winter with relatively little rain in the summer
+real voice: half a vs half b {'p227': 0.83, 'p311': 0.83, 'p276': 0.85, 'p300': 0.77} mean 0.82
+DistillMOS variant 7 weights loaded from: tools/ml/.venv/lib/python3.12/site-packages/distillmos/weights/distill_mos_v7.pt
+real target clips: mos {'p227': np.float64(4.53), 'p311': np.float64(4.61), 'p276': np.float64(4.49), 'p300': np.float64(4.6)} mean 4.56 ovrl 3.41
+sources: mos {'Andrea': 4.3, 'Antoni': 3.53, 'Blake': 3.45, 'Butter': 4.27, 'Darius': 3.27, 'Deepak': 2.88, 'Erick': 3.8, 'Glenn': 4.22, 'Midlands_B': 4.25, 'english_wi': 4.29}
+energy above 8 kHz %, real targets: {'p227': np.float32(0.05), 'p311': np.float32(0.11), 'p276': np.float32(5.18), 'p300': np.float32(5.05)}
+
+folder                     n   mos  p10  min  ovrl  tgt  min  src  | wer n  mean  med  max | f0r | unseen  %>8k | by source mos / wer
+cb-320-new                 12  4.24 3.39 3.08  3.27  0.67 0.49  0.12  | 10   40.9  33.3  100 | 0.49 | 0.65   0.08 | Darius 4.58/35 Deepak 3.20/39 Erick 4.51/- Glenn 4.27/100 Midlan 4.64/17 englis 4.22/14
+cb-520-half                16  4.56 4.42 4.27  3.42  0.66 0.52  0.17  | 12   16.4  12.5   52 | 0.76 | 0.61   0.11 | Andrea 4.63/- Antoni 4.65/12 Blake 4.40/35 Butter 4.55/2
+cb-520-new                 12  4.30 3.39 3.09  3.22  0.67 0.46  0.11  | 10   41.0  30.0  100 | 0.49 | 0.65   0.09 | Darius 4.57/33 Deepak 3.20/28 Erick 4.59/- Glenn 4.16/100 Midlan 4.70/21 englis 4.56/22
+chatterbox-offline-std10   16  4.61 4.51 4.48  3.39  0.67 0.47  0.16  | 12   10.7   4.2   32 | 0.61 | 0.64   0.17 | Andrea 4.72/- Antoni 4.62/4 Blake 4.52/28 Butter 4.60/0
+chatterbox-offline         16  4.61 4.48 4.38  3.37  0.67 0.52  0.17  | 12   10.7   0.0   36 | 0.60 | 0.64   0.17 | Andrea 4.71/- Antoni 4.63/1 Blake 4.49/31 Butter 4.62/0
+chatterbox-stream-320      16  4.46 4.28 4.24  3.41  0.72 0.63  0.16  | 12   13.8   8.3   40 | 0.62 | 0.69   0.10 | Andrea 4.37/- Antoni 4.55/8 Blake 4.43/33 Butter 4.51/0
+chatterbox-stream-800      16  4.55 4.40 4.24  3.42  0.70 0.56  0.16  | 12   13.4   8.3   36 | 0.55 | 0.67   0.13 | Andrea 4.66/- Antoni 4.63/4 Blake 4.45/33 Butter 4.48/3
+chatterbox-stream          16  4.54 4.33 4.16  3.41  0.70 0.57  0.16  | 12   17.5  16.7   52 | 0.76 | 0.67   0.12 | Andrea 4.65/- Antoni 4.65/15 Blake 4.34/38 Butter 4.53/0
+meanvc2-offline-memory32   16  4.40 4.28 4.09  3.40  0.68 0.45  0.12  | 12   24.3  20.8   52 | 0.60 | 0.64   0.00 | Andrea 4.46/- Antoni 4.41/23 Blake 4.47/50 Butter 4.27/0
+meanvc2-offline            16  4.34 4.17 3.95  3.39  0.67 0.46  0.13  | 12   27.7  16.7   80 | 0.63 | 0.63   0.00 | Andrea 4.41/- Antoni 4.37/17 Blake 4.29/65 Butter 4.30/2
+meanvc2-stream-125ms       16  4.09 3.67 3.37  3.32  0.67 0.56  0.12  | 12   26.7   5.2   96 | 0.62 | 0.63   0.00 | Andrea 4.34/- Antoni 4.10/12 Blake 3.92/66 Butter 3.98/2
+meanvc2-stream-165ms       16  4.21 3.82 3.46  3.33  0.67 0.55  0.12  | 12   26.5   6.2   96 | 0.63 | 0.64   0.00 | Andrea 4.49/- Antoni 4.27/11 Blake 4.01/68 Butter 4.06/0
+meanvc2-stream-225ms       16  4.22 3.91 3.71  3.34  0.67 0.47  0.12  | 12   21.2  16.7   60 | 0.57 | 0.63   0.00 | Andrea 4.28/- Antoni 4.28/16 Blake 4.22/48 Butter 4.09/0
+meanvc2-stream             16  4.16 3.75 3.44  3.35  0.67 0.57  0.12  | 12   26.0   7.3   96 | 0.64 | 0.63   0.00 | Andrea 4.41/- Antoni 4.15/11 Blake 4.03/65 Butter 4.04/2
+mv-145-half                16  4.05 3.60 3.56  3.32  0.64 0.54  0.13  | 12   25.8   4.2   88 | 0.60 | 0.59   0.00 | Andrea 4.35/- Antoni 3.98/10 Blake 3.84/67 Butter 4.05/0
+mv-145-new                 12  3.97 3.52 3.19  3.21  0.65 0.50  0.07  | 10   45.7  36.7  152 | 0.57 | 0.62   0.00 | Darius 4.23/37 Deepak 3.53/50 Erick 4.06/- Glenn 3.60/126 Midlan 4.06/7 englis 4.33/8
+rvc-146-causal             16  4.22 4.12 3.96  3.35  0.63 0.48  0.13  | 12   13.3  10.4   32 | 0.82 | 0.61   1.00 | Andrea 4.31/- Antoni 4.24/8 Blake 4.20/27 Butter 4.14/5
+rvc-146-new                12  4.14 3.65 3.41  3.28  0.63 0.48  0.13  | 10   28.0  12.2  100 | 0.81 | 0.60   0.65 | Darius 4.31/20 Deepak 3.75/22 Erick 4.35/- Glenn 3.67/98 Midlan 4.37/0 englis 4.39/0
+rvc-offline                16  4.36 4.23 4.11  3.37  0.61 0.45  0.14  | 12    6.3   0.0   24 | 0.93 | 0.58   1.16 | Andrea 4.37/- Antoni 4.23/0 Blake 4.53/19 Butter 4.34/0
+rvc-stream-106             16  4.26 4.12 4.07  3.29  0.62 0.45  0.14  | 12   14.6   5.2   48 | 0.88 | 0.60   0.97 | Andrea 4.30/- Antoni 4.20/4 Blake 4.37/35 Butter 4.18/5
+rvc-stream-76              16  4.16 4.07 3.97  3.25  0.63 0.49  0.14  | 12   13.1   6.2   36 | 0.88 | 0.61   1.08 | Andrea 4.17/- Antoni 4.17/5 Blake 4.22/31 Butter 4.10/3
+rvc-stream                 16  4.27 4.16 4.11  3.35  0.62 0.45  0.14  | 12   12.3   9.4   32 | 0.86 | 0.61   0.97 | Andrea 4.33/- Antoni 4.24/7 Blake 4.31/25 Butter 4.19/5
+
+cb-320-new                 worst mos: Deepak__p227 3.08, Deepak__p276 3.32, Glenn__p227 3.99 | tgt: Deepak__p227 0.49, Deepak__p276 0.52, Glenn__p227 0.54 | wer: Glenn__p227 100.00, Glenn__p276 100.00, Deepak__p276 44.44
+cb-520-half                worst mos: Blake__p300 4.27, Blake__p311 4.41, Blake__p227 4.44 | tgt: Butter__p300 0.52, Blake__p276 0.53, Blake__p300 0.55 | wer: Blake__p276 52.00, Blake__p311 36.00, Blake__p300 28.00
+cb-520-new                 worst mos: Deepak__p276 3.09, Deepak__p227 3.32, Glenn__p227 4.05 | tgt: Deepak__p276 0.46, Deepak__p227 0.49, Glenn__p227 0.57 | wer: Glenn__p227 100.00, Glenn__p276 100.00, Deepak__p227 55.56
+chatterbox-offline-std10   worst mos: Blake__p227 4.48, Blake__p311 4.51, Antoni__p276 4.52 | tgt: Blake__p300 0.47, Blake__p276 0.54, Butter__p276 0.60 | wer: Blake__p300 32.00, Blake__p227 28.00, Blake__p276 28.00
+chatterbox-offline         worst mos: Blake__p276 4.38, Blake__p300 4.48, Blake__p227 4.49 | tgt: Blake__p300 0.52, Blake__p276 0.53, Butter__p311 0.61 | wer: Blake__p276 36.00, Blake__p227 32.00, Blake__p300 32.00
+chatterbox-stream-320      worst mos: Andrea__p311 4.24, Andrea__p227 4.28, Butter__p276 4.28 | tgt: Blake__p300 0.63, Antoni__p276 0.63, Blake__p276 0.64 | wer: Blake__p300 40.00, Blake__p276 36.00, Blake__p311 32.00
+chatterbox-stream-800      worst mos: Butter__p227 4.24, Blake__p227 4.39, Blake__p300 4.41 | tgt: Blake__p300 0.56, Blake__p276 0.58, Butter__p276 0.60 | wer: Blake__p300 36.00, Blake__p227 32.00, Blake__p276 32.00
+chatterbox-stream          worst mos: Blake__p227 4.16, Blake__p300 4.23, Butter__p276 4.42 | tgt: Blake__p276 0.57, Blake__p300 0.60, Butter__p276 0.62 | wer: Blake__p276 52.00, Blake__p300 40.00, Blake__p227 32.00
+meanvc2-offline-memory32   worst mos: Butter__p300 4.09, Butter__p227 4.27, Blake__p227 4.29 | tgt: Blake__p300 0.45, Andrea__p300 0.59, Blake__p276 0.62 | wer: Blake__p227 52.00, Blake__p276 52.00, Blake__p300 52.00
+meanvc2-offline            worst mos: Butter__p227 3.95, Blake__p227 4.08, Blake__p300 4.25 | tgt: Blake__p300 0.46, Andrea__p300 0.58, Blake__p276 0.59 | wer: Blake__p227 80.00, Blake__p300 68.00, Blake__p276 56.00
+meanvc2-stream-125ms       worst mos: Butter__p227 3.37, Blake__p300 3.48, Antoni__p300 3.85 | tgt: Blake__p276 0.56, Blake__p300 0.58, Blake__p227 0.64 | wer: Blake__p276 96.00, Blake__p300 64.00, Blake__p227 56.00
+meanvc2-stream-165ms       worst mos: Butter__p227 3.46, Blake__p300 3.75, Blake__p227 3.88 | tgt: Blake__p276 0.55, Blake__p300 0.57, Andrea__p300 0.61 | wer: Blake__p276 96.00, Blake__p227 64.00, Blake__p300 60.00
+meanvc2-stream-225ms       worst mos: Blake__p227 3.71, Butter__p300 3.84, Butter__p227 3.98 | tgt: Blake__p300 0.47, Blake__p276 0.55, Andrea__p300 0.56 | wer: Blake__p227 60.00, Blake__p300 56.00, Blake__p276 44.00
+meanvc2-stream             worst mos: Butter__p227 3.44, Blake__p300 3.74, Antoni__p300 3.77 | tgt: Blake__p276 0.57, Andrea__p300 0.58, Blake__p300 0.61 | wer: Blake__p276 96.00, Blake__p227 56.00, Blake__p300 56.00
+mv-145-half                worst mos: Blake__p300 3.56, Butter__p276 3.60, Blake__p276 3.61 | tgt: Blake__p227 0.54, Blake__p276 0.54, Blake__p300 0.57 | wer: Blake__p311 88.00, Blake__p276 68.00, Blake__p227 56.00
+mv-145-new                 worst mos: Glenn__p227 3.19, Deepak__p276 3.52, Deepak__p227 3.53 | tgt: Deepak__p276 0.50, Glenn__p276 0.51, Deepak__p227 0.57 | wer: Glenn__p227 152.38, Glenn__p276 100.00, Deepak__p276 55.56
+rvc-146-causal             worst mos: Butter__p276 3.96, Andrea__p311 4.12, Blake__p300 4.12 | tgt: Blake__p300 0.48, Andrea__p300 0.51, Blake__p276 0.56 | wer: Blake__p311 32.00, Blake__p276 28.00, Blake__p227 24.00
+rvc-146-new                worst mos: Glenn__p276 3.41, Deepak__p227 3.62, Deepak__p276 3.87 | tgt: Erick__p276 0.48, Glenn__p276 0.49, Deepak__p276 0.57 | wer: Glenn__p276 100.00, Glenn__p227 95.24, Deepak__p227 33.33
+rvc-offline                worst mos: Antoni__p311 4.11, Andrea__p311 4.22, Antoni__p276 4.23 | tgt: Blake__p300 0.45, Andrea__p300 0.49, Blake__p276 0.51 | wer: Blake__p300 24.00, Blake__p311 20.00, Blake__p227 16.00
+rvc-stream-106             worst mos: Butter__p276 4.07, Butter__p300 4.10, Antoni__p311 4.15 | tgt: Blake__p300 0.45, Blake__p276 0.52, Andrea__p300 0.52 | wer: Blake__p300 48.00, Blake__p276 44.00, Blake__p227 24.00
+rvc-stream-76              worst mos: Butter__p300 3.97, Andrea__p311 4.06, Butter__p276 4.08 | tgt: Blake__p300 0.49, Blake__p276 0.53, Andrea__p300 0.53 | wer: Blake__p276 36.00, Blake__p300 32.00, Blake__p311 32.00
+rvc-stream                 worst mos: Butter__p276 4.11, Butter__p300 4.15, Antoni__p311 4.17 | tgt: Blake__p300 0.45, Andrea__p300 0.51, Butter__p300 0.56 | wer: Blake__p311 32.00, Blake__p227 24.00, Blake__p276 24.00
+
+target means (mos/tgt):
+cb-320-new                 p227 4.15/0.71 p276 4.33/0.62
+cb-520-half                p227 4.61/0.73 p311 4.55/0.71 p276 4.58/0.60 p300 4.49/0.58
+cb-520-new                 p227 4.31/0.72 p276 4.28/0.62
+chatterbox-offline-std10   p227 4.61/0.71 p311 4.64/0.73 p276 4.58/0.63 p300 4.63/0.61
+chatterbox-offline         p227 4.61/0.72 p311 4.67/0.71 p276 4.54/0.63 p300 4.62/0.63
+chatterbox-stream-320      p227 4.45/0.77 p311 4.43/0.75 p276 4.47/0.67 p300 4.50/0.68
+chatterbox-stream-800      p227 4.50/0.75 p311 4.63/0.74 p276 4.53/0.64 p300 4.56/0.66
+chatterbox-stream          p227 4.51/0.74 p311 4.63/0.74 p276 4.53/0.64 p300 4.50/0.67
+meanvc2-offline-memory32   p227 4.36/0.71 p311 4.49/0.71 p276 4.45/0.71 p300 4.31/0.60
+meanvc2-offline            p227 4.16/0.71 p311 4.56/0.70 p276 4.35/0.68 p300 4.30/0.59
+meanvc2-stream-125ms       p227 3.83/0.68 p311 4.35/0.68 p276 4.11/0.67 p300 4.05/0.66
+meanvc2-stream-165ms       p227 4.04/0.69 p311 4.45/0.69 p276 4.19/0.67 p300 4.15/0.66
+meanvc2-stream-225ms       p227 4.08/0.71 p311 4.34/0.70 p276 4.30/0.70 p300 4.15/0.59
+meanvc2-stream             p227 3.98/0.69 p311 4.45/0.68 p276 4.11/0.66 p300 4.10/0.65
+mv-145-half                p227 3.83/0.60 p311 4.52/0.66 p276 3.83/0.65 p300 4.03/0.65
+mv-145-new                 p227 3.88/0.67 p276 4.06/0.63
+rvc-146-causal             p227 4.29/0.66 p311 4.20/0.71 p276 4.19/0.60 p300 4.20/0.54
+rvc-146-new                p227 4.25/0.68 p276 4.02/0.58
+rvc-offline                p227 4.43/0.64 p311 4.30/0.69 p276 4.36/0.58 p300 4.38/0.51
+rvc-stream-106             p227 4.36/0.65 p311 4.25/0.71 p276 4.24/0.59 p300 4.21/0.54
+rvc-stream-76              p227 4.24/0.66 p311 4.15/0.71 p276 4.13/0.60 p300 4.12/0.55
+rvc-stream                 p227 4.35/0.66 p311 4.24/0.70 p276 4.26/0.61 p300 4.22/0.52

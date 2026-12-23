@@ -341,7 +341,7 @@ fn files_like_the_live_voice_with_the_approved_networks() {
     for (name, from) in [("rvc", s.rvc().runtime().models().join("rvc")), ("files", s.rvc().runtime().models().join("files")), ("rvc-approved", approved)] {
         std::fs::create_dir_all(models.join(name)).unwrap();
         for f in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
-            std::fs::hard_link(f.path(), models.join(name).join(f.file_name())).unwrap();
+            std::fs::copy(f.path(), models.join(name).join(f.file_name())).unwrap();
         }
     }
     // What the start-up test leaves where the approved networks keep up.
@@ -396,7 +396,7 @@ fn damaged_model_files_are_named() {
             std::fs::create_dir_all(to.join(part)).unwrap();
             for f in std::fs::read_dir(good.join(part)).unwrap() {
                 let f = f.unwrap();
-                std::fs::hard_link(f.path(), to.join(part).join(f.file_name())).unwrap();
+                std::fs::copy(f.path(), to.join(part).join(f.file_name())).unwrap();
             }
         }
         to
@@ -441,7 +441,7 @@ fn damaged_model_files_are_named() {
     let models = folder("swapped");
     for (to, from) in [("rvc/decoder_8_6_sme.onnx", "rvc/decoder_4_3_sme.onnx"), ("rvc/decoder_8_6.onnx", "rvc/decoder_4_3.onnx")] {
         std::fs::remove_file(models.join(to)).unwrap();
-        std::fs::hard_link(good.join(from), models.join(to)).unwrap();
+        std::fs::copy(good.join(from), models.join(to)).unwrap();
     }
     let why = open(models).unwrap_err().to_string();
     println!("{why}");

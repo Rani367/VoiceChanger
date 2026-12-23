@@ -1,0 +1,70 @@
+# Networks on Microsoft's software adapter, as a graphics card would run them: whether every operator is accepted, and whether the
+# numbers are those of the processor. The part "gpu" of windows-app.yml by itself. The weights are random numbers (tools/ml/pc/stand_in.py).
+#
+# Push to the branch windows-gpu. A line "cuts: files/vocoder.onnx 132" in the message of the newest commit looks for the node of that
+# network that the adapter refuses (tools/ml/pc/cuts.py).
+name: windows-gpu
+on:
+  push:
+    branches: [windows-gpu]
+  workflow_dispatch:
+concurrency:
+  group: windows-gpu
+  cancel-in-progress: true
+permissions:
+  contents: read
+  actions: read # to load the ONNX Runtime that another workflow built
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+  ORT_DISABLE_TELEMETRY: 1
+jobs:
+  graphics:
+    runs-on: windows-2025
+    timeout-minutes: 24
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      VC_MODELS: ${{ github.workspace }}\stand-in
+      VC_CACHE: ${{ github.workspace }}\cache-gpu
+      VC_SOFTWARE_GRAPHICS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Load the ONNX Runtime that reports nothing, and make random voices
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $run = gh run list --workflow onnxruntime.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId'
+          if (-not $run) { throw "the workflow onnxruntime has not succeeded yet" }
+          gh run download $run --name onnxruntime-windows-x64 --dir vendor/onnxruntime/windows-x64
+          python -m pip install -q numpy==2.5.5 onnx==1.24.0
+          python tools/ml/pc/stand_in.py fill stand-in --files
+          New-Item -ItemType Directory -Force out | Out-Null
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Build the test
+        run: cargo test --profile ci -p vc-voice --test graphics --no-run
+      - name: Look for the node that is refused
+        if: contains(github.event.head_commit.message, 'cuts:')
+        continue-on-error: true
+        timeout-minutes: 12
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          $what = [regex]::Match($env:MESSAGE, '(?m)^cuts:(.*)$').Groups[1].Value.Trim() -split '\s+'
+          python tools/ml/pc/cuts.py stand-in $what -- cargo test --profile ci -p vc-voice --test graphics -- --nocapture --ignored which_parts 2>&1 | Tee-Object out/cuts.txt
+      - name: The voice on the software adapter
+        timeout-minutes: 15
+        run: |
+          # The adapter needs seconds for a block of 80 ms, so this proves that it is right and not that it is fast.
+          cargo test --profile ci -p vc-voice --test graphics --no-fail-fast -- --nocapture --test-threads 1 2>&1 | Tee-Object out/graphics.txt
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-gpu
+          path: out/*.txt
+          retention-days: 14

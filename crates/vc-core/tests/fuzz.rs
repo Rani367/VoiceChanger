@@ -146,7 +146,7 @@ impl Fuzz {
         let (talk, bad, pad) = (path("talk.wav"), path("bad.mp3"), path("pad.wav"));
         let (a, b) = (self.coin(), self.coin());
         let x = self.rng.uniform() as f32;
-        Some(match self.below(67) {
+        Some(match self.below(69) {
             0..=6 => Choose(voice(i)),
             7..=11 => Power(true),
             12..=13 => Power(false),
@@ -200,6 +200,8 @@ impl Fuzz {
             63 => DeleteVersion(take?.id.clone(), i % 3),
             64 => TrimTake(take?.id.clone(), Some([0.7 * x, if a { 0.8 } else { f32::NAN }])),
             65 => SetWay(if a { Way::Natural } else { Way::AsLive }),
+            66 => Tell(Fact::InSight(a)),
+            67 => MeasureAgain,
             _ => {
                 let n = s.notices.get(i % s.notices.len().max(1))?.id;
                 if a { Fix(n) } else { Dismiss(n) }
@@ -359,7 +361,8 @@ impl Fuzz {
                 if l.on && l.silent.is_none() && self.speaks && !l.as_me {
                     assert!(loud > 1e-3, "others hear nothing, but the state says that all is well: {l:?}");
                     let i = voice.as_ref().and_then(|v| v.strip_prefix("mock")).and_then(|v| v.parse::<usize>().ok());
-                    if let Some(i) = i.filter(|_| plain && !sounds) {
+                    // A single word at the end of the second is too little to tell a voice by.
+                    if let Some(i) = i.filter(|_| plain && !sounds && loud > 0.01) {
                         assert_eq!(who(&x), Some(i), "another voice is heard than the state says");
                     }
                 }

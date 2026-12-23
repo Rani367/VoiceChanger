@@ -101,6 +101,17 @@ fn the_graph_never_allocates() {
         // Freed here, on the control side.
         back += link.from.try_iter().inspect(|m| stepped += matches!(m, FromGraph::Stepped(_, true)) as usize).filter(|m| !matches!(m, FromGraph::Howl | FromGraph::Stepped(..))).count();
     }
+    // While nobody needs the voice, all engines go to the control side, also one that has not had its turn yet.
+    studio.knobs.panic.store(false, Relaxed);
+    assert!(link.to.try_send(ToGraph::Voice { path: path(3, 0), colour: colour(3), overlap: true }).is_ok());
+    link.controls.rest.store(true, Relaxed);
+    let there = studio.knobs.live.load(Relaxed);
+    WATCHED.set(true);
+    g.idle();
+    g.idle();
+    WATCHED.set(false);
+    let rested: Vec<_> = link.from.try_iter().filter_map(|m| if let FromGraph::Rested(all) = m { Some(all.iter().flatten().count()) } else { None }).collect();
+    assert_eq!((rested, there, studio.knobs.live.load(Relaxed)), (vec![2], 2, 0));
     assert!(stepped >= 8, "{stepped} changes of the delay");
     assert_eq!(COUNT.get(), 0, "allocations or frees on the audio thread");
     assert!(back >= 60, "{back} parts came back");

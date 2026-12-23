@@ -208,10 +208,11 @@ mod tests {
         note(&t.0, false, "caught");
         assert_eq!(last_crash(&t.0), None, "the app went on after that one");
         note(&t.0, true, "What: test");
+        // Files on Windows get their time from a clock that ticks 64 times a second. Nobody starts the app again that soon.
+        std::thread::sleep(Duration::from_millis(40));
         let found = last_crash(&t.0).unwrap();
         let text = fs::read_to_string(&found).unwrap();
         assert!(text.contains(NAME) && text.contains("What: test"), "{text}");
-        std::thread::sleep(Duration::from_millis(20));
         assert_eq!(last_crash(&t.0), None);
         for i in 0..NOTES + 5 {
             fs::write(t.0.join(format!("crash {i}.txt")), "").unwrap();

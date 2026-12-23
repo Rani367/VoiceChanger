@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering::*}},
     time::Duration,
 };
-use vc_core::{Command::*, codec, level, state::Progress, store::Scratch, testing::{Knobs, ToneStudio, speech}};
+use vc_core::{Command::*, Fact, codec, level, state::{Again, Progress}, store::Scratch, testing::{Knobs, ToneStudio, speech}};
 use vc_voice::*;
 
 /// A studio with a start-up test of its own, which takes as long as the test wants.
@@ -19,10 +19,14 @@ struct Slow {
     endless: AtomicBool,
     /// It has an answer from an earlier start.
     known: AtomicBool,
+    /// Even then it looks whether something is left to do, as the real one does for the networks of files.
+    looks: AtomicBool,
     fails: AtomicBool,
     begun: AtomicUsize,
     /// Tests that run now.
     runs: AtomicUsize,
+    /// What another test finds.
+    newer: Mutex<Option<[f32; 3]>>,
     speaker: Mutex<Vec<f32>>,
 }
 
@@ -38,6 +42,10 @@ impl Studio for Slow {
     }
     fn tune(&self, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Option<[f32; 3]>> {
         if self.known.load(Relaxed) {
+            if self.looks.load(Relaxed) {
+                self.begun.fetch_add(1, Relaxed);
+                let _ = progress(0.97);
+            }
             return Ok(Some([0.25, 0.375, 0.75]));
         }
         self.begun.fetch_add(1, Relaxed);
@@ -57,11 +65,20 @@ impl Studio for Slow {
             }
         }
     }
+    fn tune_again(&self, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Option<[f32; 3]>> {
+        self.known.store(false, Relaxed);
+        let found = self.tune(progress);
+        self.known.store(true, Relaxed);
+        Ok(found?.map(|old| self.newer.lock().unwrap().unwrap_or(old)))
+    }
     fn know_speaker(&self, speech: &[f32]) {
         *self.speaker.lock().unwrap() = speech.to_vec();
     }
     fn file(&self) -> Result<Box<dyn FileEngine>> {
         self.tones.file()
+    }
+    fn file_as_live(&self) -> Result<Box<dyn FileEngine>> {
+        self.tones.file_as_live()
     }
     fn clone_voice(&self, audio: &[f32], rate: u32, info: VoiceInfo) -> Result<Voice> {
         self.tones.clone_voice(audio, rate, info)
@@ -195,6 +212,21 @@ fn the_computer_is_measured_in_a_quiet_moment() {
     assert_eq!((r.state().quality.now, r.state().quality.loads), (Quality::Balanced, Some([25, 38, 75])));
 }
 
+/// A start-up test that ends with the answer of last time is no news: the engine that is ready stays, and so does the
+/// extra time that the voice needed beside the user's other programs. It was forgotten three seconds after every start.
+#[test]
+fn a_test_without_news_changes_nothing() {
+    let (dir, studio) = (Arc::new(Scratch::new("no-news")), Arc::new(Slow::default()));
+    [&studio.known, &studio.looks].into_iter().for_each(|k| k.store(true, Relaxed));
+    std::fs::write(dir.path().join("settings.json"), r#"{"version": 1, "welcomed": true, "loads": [25, 38, 75], "step": 1, "voice": "mock3"}"#).unwrap();
+    let mut r = rig(&dir, &studio);
+    r.until("tested", |_| studio.begun.load(Relaxed) > 0);
+    r.settle();
+    r.run(2.0);
+    r.settle();
+    assert_eq!((r.state().live.step, r.state().quality.loads, r.knobs.built.load(Relaxed)), (1, Some([25, 38, 75]), 1));
+}
+
 #[test]
 fn a_test_that_fails_is_not_repeated_for_ever() {
     let (dir, studio) = (Arc::new(Scratch::new("no-answer")), Arc::new(Slow::default()));
@@ -206,6 +238,80 @@ fn a_test_that_fails_is_not_repeated_for_ever() {
     studio.fails.store(false, Relaxed);
     r.send(SetQuality(None));
     r.until("asked for", |s| s.quality.loads.is_some() && !s.quality.failed);
+}
+
+/// "Measure again" measures, although there is an answer. That one stays until there is another, whether somebody speaks in
+/// the middle of it or nothing comes out.
+#[test]
+fn the_computer_is_measured_again_when_somebody_asks() {
+    let (dir, studio) = (Arc::new(Scratch::new("again")), Arc::new(Slow::default()));
+    studio.known.store(true, Relaxed);
+    let mut r = rig(&dir, &studio);
+    r.patient = false;
+    r.say(hum(300));
+    r.until("known", |s| s.quality.loads.is_some());
+    r.settle();
+    let quality = |r: &Rig| (r.state().quality.now, r.state().quality.loads, r.state().quality.again);
+    let old = (Quality::Balanced, Some([25, 38, 75]));
+    assert_eq!((studio.begun.load(Relaxed), quality(&r)), (0, (old.0, old.1, None)));
+
+    // Somebody speaks: it waits, and says so.
+    r.go_live(2);
+    r.send(MeasureAgain);
+    r.run(5.0);
+    assert_eq!((studio.begun.load(Relaxed), quality(&r)), (0, (old.0, old.1, Some(Again::Waiting))));
+    studio.endless.store(true, Relaxed);
+    r.send(Power(false));
+    r.until("measuring", |s| s.quality.measuring);
+    assert_eq!(quality(&r), (old.0, old.1, Some(Again::Waiting)));
+    r.send(Power(true));
+    r.until("stopped", |s| !s.quality.measuring);
+    r.run(1.0);
+    assert_eq!(quality(&r), (old.0, old.1, Some(Again::Waiting)));
+
+    // It comes back when it is quiet again, and other numbers may lead to another choice.
+    *studio.newer.lock().unwrap() = Some([0.125, 0.25, 0.375]);
+    r.send(Power(false));
+    r.until("measuring", |s| s.quality.measuring);
+    studio.endless.store(false, Relaxed);
+    r.until("measured", |s| s.quality.again != Some(Again::Waiting));
+    assert_eq!(quality(&r), (Quality::Best, Some([13, 25, 38]), Some(Again::Done { other: true })));
+    let begun = studio.begun.load(Relaxed);
+    r.run(30.0);
+    assert_eq!((studio.begun.load(Relaxed), r.state().quality.measuring), (begun, false), "once is enough");
+
+    // The same once more, and one that fails.
+    r.send(MeasureAgain);
+    r.until("measured", |s| s.quality.again != Some(Again::Waiting));
+    assert_eq!(quality(&r), (Quality::Best, Some([13, 25, 38]), Some(Again::Done { other: false })));
+    studio.fails.store(true, Relaxed);
+    r.send(MeasureAgain);
+    r.until("failed", |s| s.quality.again != Some(Again::Waiting));
+    assert_eq!((quality(&r), r.state().quality.failed), ((Quality::Best, Some([13, 25, 38]), Some(Again::Failed)), false));
+}
+
+/// Opened at login, while nobody looks: the computer is measured once and later, when the other programs have started,
+/// and no engine stays behind, neither of the test nor for the voice.
+#[test]
+fn a_hidden_app_is_measured_and_keeps_nothing() {
+    for known in [false, true] {
+        let (dir, studio) = (Arc::new(Scratch::new("login")), Arc::new(Slow::default()));
+        studio.known.store(known, Relaxed);
+        let mut r = rig(&dir, &studio);
+        r.send(Tell(Fact::InSight(false)));
+        r.run(170.0);
+        assert_eq!((studio.begun.load(Relaxed), r.knobs.built.load(Relaxed)), (0, 0));
+        let s = r.until("measured", |s| s.quality.loads.is_some());
+        r.run(60.0);
+        r.settle();
+        assert_eq!((studio.begun.load(Relaxed), r.knobs.built.load(Relaxed)), (!known as usize, 0));
+        assert_eq!((r.knobs.live.load(Relaxed), s.live.loading.clone()), (0, None));
+        // With the window it is as always.
+        r.send(Tell(Fact::InSight(true)));
+        r.settle();
+        r.run(30.0);
+        assert_eq!((studio.begun.load(Relaxed), r.knobs.live.load(Relaxed)), (!known as usize, 1));
+    }
 }
 
 /// Engines hear how the user speaks before the first sound: from the line that was read last, cleaned, at this start
@@ -254,6 +360,22 @@ fn the_engine_knows_the_user() {
     let again = studio.speaker.lock().unwrap().clone();
     assert!(again.len() == newer.len() && again.iter().zip(&newer).all(|(a, b)| (a - b).abs() < 1e-3));
     assert_eq!(studio.tones.knobs.built.load(Relaxed), built + 2, "one for somebody in a hurry, and one that knows the user");
+
+    // The same after a rest: an engine that knows the user takes longer to get ready.
+    let knows = |r: &Rig| (!studio.speaker.lock().unwrap().is_empty(), r.knobs.live.load(Relaxed));
+    r.send(Tell(Fact::InSight(false)));
+    r.run(200.0);
+    r.settle();
+    assert_eq!(knows(&r), (false, 0));
+    r.knobs.hold(true);
+    r.send(Tell(Fact::InSight(true)));
+    r.run(1.0);
+    assert_eq!(knows(&r), (false, 0));
+    r.knobs.hold(false);
+    r.settle();
+    r.run(0.1);
+    r.settle();
+    assert_eq!(knows(&r), (true, 1));
 
     std::fs::write(r.data("speaker.0123456789abcdef.tmp"), b"left by a crash").unwrap();
     r.send(Erase);
@@ -326,4 +448,31 @@ fn reading_while_live_goes_on_with_the_same_engine() {
     r.forget();
     r.run(0.3);
     assert_eq!((who(&r.others()), r.knobs.built.load(Relaxed)), (Some(3), built + 1));
+}
+
+/// Somebody waits for the six voices after reading the line. Until they are there, the computer computes nothing else:
+/// neither the start-up test nor another live engine that nobody needs yet.
+#[test]
+fn the_first_voices_have_the_computer_for_themselves() {
+    let (dir, studio) = (Arc::new(Scratch::new("alone")), Arc::new(Slow::default()));
+    let mut r = rig(&dir, &studio);
+    r.settle();
+    let built = r.knobs.built.load(Relaxed);
+    r.send(ReadLine);
+    r.run(0.4);
+    assert_eq!(r.knobs.files[1].load(Relaxed), 1, "the engine opens while the line is read");
+    r.knobs.slow.store(true, Relaxed);
+    r.say(speech(120.0, 7.0, 0.05, 1).into_iter().chain(vec![0.0; 96_000]).collect());
+    r.until("read", |s| s.takes.first().is_some_and(|t| t.versions.len() == 6));
+    r.run(10.0);
+    r.knobs.slow.store(false, Relaxed);
+    let done = |r: &Rig| r.state().takes[0].versions.iter().filter(|v| v.progress == Progress::Done).count();
+    while done(&r) < 6 {
+        assert_eq!((studio.begun.load(Relaxed), r.knobs.built.load(Relaxed)), (0, built), "{} voices are done", done(&r));
+        r.run(0.02);
+    }
+    assert_eq!(r.knobs.files[1].load(Relaxed), 1, "one engine made them all");
+    r.until("measured afterwards", |s| s.quality.loads.is_some());
+    r.settle();
+    assert!(r.knobs.built.load(Relaxed) > built, "an engine that knows the user");
 }

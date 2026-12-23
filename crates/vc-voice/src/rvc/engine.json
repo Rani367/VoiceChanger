@@ -33,7 +33,7 @@
     "latent_4_6_q8": {"file": "latent_4_6_q8.onnx", "bytes": 273230, "sha256": "7eb32fd767978c6151f1bbb1b2b43a5e3919dbe29706ce8724fcf4364e131699"},
     "latent_8_6": {"file": "latent_8_6.onnx", "bytes": 322815, "sha256": "0bc65fbd277903415c1bbd2e2c3f66c9b4d5c11998a9b742b81acade611c8525"},
     "latent_8_6_q8": {"file": "latent_8_6_q8.onnx", "bytes": 275154, "sha256": "e917bfab40cff3d833dd7aff1e0b7ae1232a9ab32af4e4e15f9f370e977df5af"},
-    "voice_12_6": {"file": "voice_12_6.onnx", "bytes": 799891, "sha256": "247c88894ed57ecae70f1ccd51441008384e79ab31b2e732dd0d9aba928041cb"},
+    "voice_12_6": {"file": "voice_12_6.onnx", "bytes": 794804, "sha256": "fb905528f534c3cfd0350c71ea7ae7d1cb7258f504c19dd4f107b307654331ed"},
     "voice_4_3": {"file": "voice_4_3.onnx", "bytes": 799877, "sha256": "cbb46c2fbcb2fff6facab1061e0b560c1553d2ee431be82a552ac5e56f29c7e9"},
     "voice_4_6": {"file": "voice_4_6.onnx", "bytes": 799890, "sha256": "99955f192b9515ba1c8894df91cbc757d6b23fb7cd5d7eb45136be8b570ceec7"},
     "voice_8_6": {"file": "voice_8_6.onnx", "bytes": 799921, "sha256": "1eea1d85c7ea0ee382784fa4e0571c03d43022ab1da3e4395ee533d2625f40d2"}

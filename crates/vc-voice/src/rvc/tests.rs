@@ -208,6 +208,39 @@ fn the_priority_is_raised_when_sound_is_wanted() {
     assert_eq!(RAISED.load(Relaxed), 2, "once for each of its threads");
 }
 
+/// Somebody waits for a recording: while the second thread speaks a block, the first one listens to the next.
+#[test]
+fn a_recording_keeps_both_threads_at_work() {
+    use std::sync::atomic::AtomicUsize;
+    for prime in [true, false] {
+        let (heard, together) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (h, h2, t) = (heard.clone(), heard.clone(), together.clone());
+        let listen: stage::Work<live::Job> = Box::new(move |_| {
+            h.fetch_add(1, Relaxed);
+            Ok(())
+        });
+        // The first block is not finished before the second one has arrived, or after a long time.
+        let speak: stage::Work<live::Job> = Box::new(move |j| {
+            let began = std::time::Instant::now();
+            while !t.load(Relaxed) && began.elapsed().as_secs() < 2 {
+                t.fetch_or(h2.load(Relaxed) > 1, Relaxed);
+                std::thread::yield_now();
+            }
+            j.output.copy_from_slice(&j.input);
+            Ok(())
+        });
+        let format = Format { block: 12, look: 0, said: 1, hz: 1 };
+        let mut e = RvcLive::new(format, Meeting { wait: 12, patient: true }, || {}, vec![("listen", listen), ("speak", speak)], vec![], Controls::default(), None).unwrap();
+        let x = vec![0.1; 12 * HOP48 * 4];
+        if prime {
+            e.prime(&x).unwrap();
+        } else {
+            assert_eq!(e.convert_all(&x, |_| true).unwrap().len(), x.len());
+        }
+        assert!(together.load(Relaxed), "prime {prime}");
+    }
+}
+
 /// More time is a moment of silence, less time is a jump, and neither loses anything else or clicks.
 #[test]
 fn the_delay_changes_while_sound_flows() {
@@ -478,7 +511,7 @@ fn stream(name: &str, g: &Golden, mut engine: RvcLive, limit: f32) {
 }
 
 fn as_recorded(g: &Golden, block: usize) -> Options {
-    Options { gate: Threshold::Fixed(g.f64("gate_db")[0] as f32), noise: noise_of(g, block), patient: true, glide: Some(0) }
+    Options { gate: Threshold::Fixed(g.f64("gate_db")[0] as f32), noise: noise_of(g, block), patient: true, hurry: false, glide: Some(0) }
 }
 
 /// 1.2 s in 30 blocks.

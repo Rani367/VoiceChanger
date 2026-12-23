@@ -161,6 +161,13 @@ pub trait LiveEngine: Send {
 
 /// Converts a whole recording at the best quality, in bounded memory.
 pub trait FileEngine: Send {
+    /// Opens the networks that [`FileEngine::convert`] needs, so that the next recording is done sooner.
+    fn warm_up(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Whether somebody looks at the screen and waits, while no voice is live: then the next recordings are computed
+    /// at the priority of a live voice, otherwise at the one of any program.
+    fn hurry(&mut self, _on: bool) {}
     /// Mono in, mono out, same length and start. `progress` gets 0..1 and may stop the job.
     fn convert(
         &mut self,
@@ -197,7 +204,12 @@ pub trait Studio: Send + Sync {
     fn tune(&self, _progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Option<[f32; 3]>> {
         Ok(None)
     }
-    /// 3 to 5 s of the user's own clean speech at 48 kHz. Engines made afterwards start better.
+    /// The same although there is an answer already. That one stays if this is stopped or fails.
+    fn tune_again(&self, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Option<[f32; 3]>> {
+        self.tune(progress)
+    }
+    /// 3 to 5 s of the user's own clean speech at 48 kHz. Engines made afterwards start better, but take longer to get
+    /// ready. Nothing: they do without again.
     fn know_speaker(&self, _speech: &[f32]) {}
     fn file(&self) -> Result<Box<dyn FileEngine>>;
     /// Converts a recording with the engine of the live voice: it sounds like the user does live, and it follows

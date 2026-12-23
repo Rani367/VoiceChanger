@@ -7,7 +7,7 @@ use vc_core::{
     chain::Cleanup,
     codec::Format,
     keys::{Chord, HotAction, HotMode},
-    state::{Choice, MicSetup, Progress, Side, Take, Way},
+    state::{Again, Choice, MicSetup, Progress, Side, Take, Way},
     store::Scratch,
     testing::speech,
 };
@@ -135,6 +135,8 @@ fn record_then_hear_it_in_another_voice() {
     b.run(0.2);
     b.click("Export 2 files");
     b.until("saved", |s| s.notices.iter().any(|n| matches!(&n.problem, Problem::Saved { path, .. } if path.extension().is_some_and(|e| e == "flac"))));
+    // The second file moves the note about the first one.
+    b.finish_jobs();
     b.run(0.6);
     b.click("Show");
     assert!(matches!(b.platform.did.borrow().last(), Some(Did::Reveal(p)) if p.exists()));
@@ -199,8 +201,12 @@ fn many_voices_at_once() {
     b.click("Osgood, Cavernous");
     b.run(0.2);
     b.click("Try 2 voices");
-    b.until("converted", |s| s.takes[0].versions.len() == 2 && done(&s.takes[0]));
-    b.until("plays the first", |s| s.player.playing && s.player.side == Side::Version(0));
+    // On a busy computer the first one may have ended before the second one is there.
+    let played = std::cell::Cell::new(false);
+    b.until("converted, and the first one plays", |s| {
+        played.set(played.get() || (s.player.playing && s.player.side == Side::Version(0)));
+        played.get() && s.takes[0].versions.len() == 2 && done(&s.takes[0])
+    });
     assert_eq!(take(&b).versions[0].sound.voice, b.voice("Juno"));
     // Nothing picked, nothing done.
     b.click("Pick more voices");
@@ -768,7 +774,20 @@ fn quality_in_plain_words() {
     // It begins when everything else has ended, for example saving what was chosen before.
     b.until("measured", |s| s.quality.automatic && s.quality.loads.is_some());
     b.run(0.3);
-    assert!(b.sees("Measure again"));
+
+    // The button measures, and says how it goes. While somebody speaks it has to wait.
+    b.send(Command::Choose(b.voice("Saoirse")));
+    b.send(Command::Power(true));
+    b.until("live", |s| s.live.voice.is_some());
+    b.click("Measure again");
+    b.run(4.0);
+    let page = |b: &Bench| b.h.ui.texts().iter().map(|(t, _)| format!("{t} ")).collect::<String>();
+    assert!(page(&b).contains("as soon as your voice is off") && !b.sees("Measure again"), "{}", page(&b));
+    assert!(b.state().quality.loads.is_some(), "the old result stays");
+    b.send(Command::Power(false));
+    b.until("measured again", |s| matches!(s.quality.again, Some(Again::Done { .. })));
+    b.run(0.3);
+    assert!(page(&b).contains("Measured again.") && b.sees("Measure again"), "{}", page(&b));
 }
 
 #[test]
@@ -850,8 +869,10 @@ fn the_app_opens_with_the_computer_and_goes_without_a_trace() {
     assert!(b.h.ui.take_commands().contains(&WindowCommand::Close));
     assert!(b.shell.closing(), "it really ends, although the voice was on");
     assert!(!b.state().live.on);
+    assert!(!b.platform.at_login.get(), "like new when you open it: a new app does not open by itself");
 
     let mut b = at(Place::Settings);
+    b.platform.at_login.set(true);
     part(&mut b, "This app");
     b.click("Remove the app");
     b.run(0.6);
@@ -861,6 +882,7 @@ fn the_app_opens_with_the_computer_and_goes_without_a_trace() {
     b.run(0.2);
     assert!(b.platform.did.borrow().contains(&Did::Reveal("app".into())));
     assert!(b.h.ui.take_commands().contains(&WindowCommand::Close));
+    assert!(!b.platform.at_login.get());
 }
 
 /// Until the user chooses a folder, exports go where the system keeps music, not into a hidden folder.

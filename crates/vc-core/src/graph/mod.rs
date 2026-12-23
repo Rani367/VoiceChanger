@@ -85,6 +85,8 @@ pub enum FromGraph {
     Colour(Box<Fx<Colour>>),
     Shot(Shot),
     Howl,
+    /// The answer to [`Controls::rest`]: every engine that was here.
+    Rested([Option<Box<Path>>; 2]),
 }
 
 /// Switches and volumes. Changes are smoothed by the graph.
@@ -94,6 +96,8 @@ pub struct Controls {
     pub as_me: AtomicBool,
     pub compare: AtomicBool,
     pub hear: AtomicBool,
+    /// Nobody needs the voice: the graph gives it back, but only while no sound flows. Take the wish back before the input opens.
+    pub rest: AtomicBool,
     others: AtomicU32,
     me: AtomicU32,
     duck: AtomicU32,
@@ -427,6 +431,14 @@ impl Processor for Graph {
     fn monitor(&mut self, out: &mut [f32]) -> bool {
         out.copy_from_slice(&self.a[6]);
         true
+    }
+
+    fn idle(&mut self) {
+        if self.controls.rest.swap(false, Relaxed) {
+            // An engine that came last may still wait there.
+            self.receive();
+            give(&self.to, FromGraph::Rested(self.voice.take()));
+        }
     }
 
     fn reset(&mut self) {

@@ -77,9 +77,24 @@ fn a_fast_processor_gets_what_was_asked_for() {
     let (t, bench) = found(Fake { processor: vec![(Networks::Matrix, Outcome::Works(35.0)), (Networks::Plain, Outcome::Works(70.0))], graphics: Some(Outcome::Works(5.0)), ..Fake::default() });
     assert_eq!(sizes(&t), ["4_3", "4_6", "8_6"]);
     assert!(t.plans.iter().all(|p| p.networks == Networks::Matrix));
-    // 35 ms and a margin; a shorter block has less to compute.
-    assert_eq!(t.plans.each_ref().map(|p| p.wait), [4, 4, 4]);
+    // 35 ms, half as much again for the time when other programs work too, and a shorter block has less to compute.
+    assert_eq!(t.plans.each_ref().map(|p| p.wait), [5, 5, 6]);
     assert!(!bench.asked.iter().any(|a| a.contains("Graphics")), "nothing is compiled for no reason");
+}
+
+/// Four threads for each network are a little faster than one on the matrix unit of a quiet Mac. They cost 2.5 times as much,
+/// and beside four busy programs 152 of 183 blocks were missing instead of 7.
+#[test]
+fn more_threads_have_to_be_worth_it() {
+    let with = |plain| found(Fake { processor: vec![(Networks::Matrix, Outcome::Works(35.0)), (Networks::Plain, Outcome::Works(plain))], ..Fake::default() }).0;
+    // A computer with two cores has no more threads to give.
+    assert!(threads() == 1 || with(30.0).plans.iter().all(|p| (p.networks, p.threads) == (Networks::Matrix, 1)));
+    assert!(with(20.0).plans.iter().all(|p| p.networks == Networks::Plain));
+    // An answer of a version that chose them for a small advantage is no answer.
+    let m = |networks, threads| Measured { networks, size: "8_6".into(), threads, block: 80.0, p20: 33.0, p50: 33.0, p95: 34.0 };
+    let old = |m: Measured, refused: &[&str]| Tuning { plans: [1, 2, 3].map(|_| m.plan()), loads: [0.4; 3], steady: true, processor: None, measured: vec![m], refused: refused.iter().map(|r| r.to_string()).collect() };
+    assert!(old(m(Networks::Plain, 4), &[]).is_wasteful(true) && !old(m(Networks::Plain, 4), &[]).is_wasteful(false));
+    assert!(!old(m(Networks::Matrix, 1), &[]).is_wasteful(true) && !old(m(Networks::Plain, 4), &["Matrix 8_6: its sound is wrong"]).is_wasteful(true));
 }
 
 #[test]
@@ -111,14 +126,27 @@ fn a_very_slow_computer_gets_the_largest_block_and_two_of_them_at_once() {
 fn a_busy_computer_is_judged_by_its_undisturbed_blocks() {
     let m = |p20, p50, p95| Measured { networks: Networks::Matrix, size: "8_6".into(), threads: 1, block: 80.0, p20, p50, p95 };
     assert!(m(34.0, 35.0, 36.0).steady() && !m(36.0, 90.0, 260.0).steady());
-    assert_eq!(m(34.0, 35.0, 36.0).plan().wait, 5);
-    // 36 ms and what a quiet computer adds to it, not the 260 of this moment.
+    // On a quiet M5 a block takes 34 ms, beside two busy programs 44 and beside four of them up to 58, because the
+    // processor runs slower then. With 40 ms every second block was missing beside two.
+    assert_eq!(m(33.3, 33.6, 34.3).plan().wait, 6);
+    // 36 ms and what other programs add to it, not the 260 of this moment.
     assert!(m(36.0, 90.0, 260.0).fits() && m(36.0, 90.0, 260.0).plan().wait == 6);
     // What is not good enough while others are busy is no answer; what is good enough counts.
     let t = |steady, load| Tuning { plans: [1, 2, 3].map(|_| m(34.0, 35.0, 36.0).plan()), loads: [load; 3], steady, processor: None, measured: vec![], refused: vec![] };
     assert!(t(false, 1.5).plan(Quality::Best).is_none() && t(true, 1.5).plan(Quality::Best).is_some() && t(false, 0.8).plan(Quality::Best).is_some());
     // Busy or not, this one is too slow.
     assert!(!m(75.0, 90.0, 260.0).fits() && m(75.0, 90.0, 260.0).plan().wait == 16);
+}
+
+/// Answers from before that rule get its time without another test.
+#[test]
+fn an_older_answer_gets_the_time_of_today() {
+    let m = Measured { networks: Networks::Matrix, size: "8_6".into(), threads: 1, block: 80.0, p20: 33.3, p50: 33.6, p95: 34.3 };
+    let plan = |size: &str, wait| Plan { size: size.into(), wait, ..m.plan() };
+    let old = Tuning { plans: [plan("4_3", 4), plan("8_6", 4), plan("8_6", 4)], loads: [0.7; 3], steady: true, processor: Some(plan("8_6", 4)), measured: vec![m.clone()], refused: vec![] };
+    let new = old.of_today();
+    assert_eq!(new.plans.each_ref().map(|p| p.wait), [4, 6, 6], "what was not measured stays");
+    assert_eq!(new.processor.unwrap().wait, 6);
 }
 
 /// Another program that computes all the time makes every block slower by the same amount. That is no slow computer, so
@@ -136,6 +164,19 @@ fn an_answer_that_could_be_better_is_not_final() {
     assert!(slow.steady && slow.plan(Quality::Best).is_some());
     assert_eq!(quiet.clone().or_lighter(Some(busy.clone())), quiet);
     assert_eq!(busy.or_lighter(Some(quiet.clone())), quiet);
+}
+
+/// Whoever asks for another test gets its answer, also a heavier one. Only one that was disturbed is worth less than before.
+#[test]
+fn another_test_replaces_the_answer_unless_it_was_disturbed() {
+    let with = |n, ms| found(Fake { processor: vec![(n, Outcome::Works(ms))], ..Fake::default() }).0;
+    let (light, heavy, game) = (with(Networks::Eight, 35.0), with(Networks::Eight, 60.0), with(Networks::Matrix, 200.0));
+    assert!(light.steady && heavy.steady && !game.steady);
+    assert_eq!(heavy.clone().instead_of(Some(light.clone())), Ok(heavy.clone()));
+    assert!(game.clone().instead_of(Some(light.clone())).unwrap_err().to_string().contains("disturbed"));
+    assert_eq!(game.clone().instead_of(None), Ok(game));
+    let better = Tuning { steady: false, ..light };
+    assert_eq!(better.clone().instead_of(Some(heavy)), Ok(better));
 }
 
 #[test]

@@ -355,3 +355,65 @@ fn with_less_motion() {
     assert!(b.sees("Search voices"));
     b.rest(4.0);
 }
+
+/// A copy of the app without its models, or with damaged ones. It opens, says what is wrong in words that people
+/// understand, nobody gets stuck, and nobody hears anything.
+#[test]
+fn without_the_voice_models() {
+    use vc_voice::VoiceError;
+    let why = "/Applications/Voice Changer.app/Contents/Resources/models/rvc/content.onnx is damaged: its checksum is 528a8f00aa";
+    let mut b = Bench::first(1180.0, 760.0, 1.0, ShowStudio::broken(VoiceError::Model(why.into())), ALL);
+    let plain = |b: &Bench, when: &str| {
+        for text in b.names() {
+            assert!(!text.contains("onnx") && !text.contains("checksum") && !text.contains("model problem"), "{when}: {text}");
+        }
+    };
+    read(&mut b);
+    b.run(1.0);
+    plain(&b, "six voices");
+    assert!(b.names().iter().any(|t| t.contains("Install the app again")), "nobody says what to do: {:?}", b.names());
+    if let Ok(to) = std::env::var("SHOTS") {
+        b.shot(format!("{to}/no-models-six.png"));
+    }
+    b.click("Skip");
+    b.run(1.5);
+    let any = b.state().library.voices[3].info.id.clone();
+    b.send(Command::Choose(any));
+    b.send(Command::Power(true));
+    b.run(1.5);
+    plain(&b, "live");
+    if let Ok(to) = std::env::var("SHOTS") {
+        b.shot(format!("{to}/no-models-live.png"));
+    }
+    assert!(b.state().live.silent.is_some());
+    assert!(b.sees("A voice model is damaged") && b.sees("Install again"), "{:?}", b.names());
+    b.send(Command::PreviewAs(b.state().library.voices[4].info.id.clone(), vc_core::state::Way::Natural));
+    b.run(1.0);
+    b.finish_jobs();
+    b.run(0.5);
+    plain(&b, "a preview");
+}
+
+/// No microphone at all: the first step says so, goes on by itself when one is plugged in, and the way out works.
+#[test]
+fn without_a_microphone() {
+    let mut b = first(Plugged { mic: false, ..ALL });
+    b.click("Read a line");
+    b.run(2.0);
+    assert!(b.sees("No microphone found"), "{:?}", b.names());
+    if let Ok(to) = std::env::var("SHOTS") {
+        b.shot(format!("{to}/no-microphone.png"));
+    }
+    b.sim.plug(vc_audio::sim::SimDevice::new(voice_changer::testing::MIC, vc_audio::Direction::Input, 48_000.0));
+    b.run(1.5);
+    assert!(!b.sees("No microphone found"));
+    b.say(speech(140.0, 6.0, 0.4, 1));
+    b.until("the voices come apart", |s| s.takes.first().is_some_and(|t| t.versions.len() == 6));
+
+    let mut b = first(Plugged { mic: false, ..ALL });
+    b.click("Read a line");
+    b.run(1.0);
+    b.click("Skip");
+    b.run(1.5);
+    assert!(!b.state().first_run && b.state().reading.is_none());
+}

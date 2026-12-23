@@ -285,6 +285,9 @@ impl Platform for Native {
     fn open_at_login(&self, on: bool) -> Result<(), String> {
         os::open_at_login(on, &self.folders.program).inspect_err(|e| log::warn!("open at login: {e}"))
     }
+    fn ends(&self) {
+        instance::ends()
+    }
     fn crash(&self) -> Option<PathBuf> {
         self.crash.take()
     }

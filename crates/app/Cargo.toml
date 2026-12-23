@@ -61,6 +61,10 @@ wgpu = { version = "31", default-features = false }
 block2 = "0.6"
 objc2-metal = { version = "0.3", features = ["MTLDrawable", "block2"] }
 
+[[test]]
+name = "leaving"
+harness = false
+
 [[example]]
 name = "app-icon"
 path = "../../packaging/icon.rs"

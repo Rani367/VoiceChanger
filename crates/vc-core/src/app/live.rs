@@ -9,13 +9,14 @@ use crate::{
     graph::{
         FromGraph, Fx, Graph, HOP, Link, Meters, ToGraph,
         path::{EngineHealth, Path, Spec},
+        slot::Stage,
     },
     jobs::{Job, JobError, Kind},
     level::from_db,
     notice::Problem,
     pitch,
     render::params,
-    state::{Blocked, Choice, Hear, Light, MicSetup, ReadFor, Shift, Silent, Tuning},
+    state::{Again, Blocked, Choice, Hear, Light, MicSetup, ReadFor, Shift, Silent, Tuning},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -55,6 +56,8 @@ pub const QUALITIES: [Quality; 3] = [Quality::Fastest, Quality::Balanced, Qualit
 pub const UNMEASURED: Quality = Quality::Best;
 /// The computer is measured this long after the last thing that happened, seconds.
 const REST: f64 = 3.0;
+/// The engines are given back when nobody has seen the window or used the microphone for so long, seconds.
+const AWAY: f64 = 180.0;
 /// The best quality below this load is the automatic choice.
 const COMFORTABLE_LOAD: u32 = 45;
 
@@ -105,6 +108,14 @@ pub(super) struct Engine {
     ready: Option<Box<Path>>,
     /// The previous engine, warm: makes the next exchange quick for engines that cannot change their voice.
     spare: Option<Box<Path>>,
+    /// The window is there, as far as the app has told.
+    pub in_sight: bool,
+    /// When it was there last, or the microphone was wanted.
+    used: f64,
+    /// Too long ago: no engine is kept or built.
+    resting: bool,
+    /// A job frees the engines. The input stays closed until it is done.
+    freeing: bool,
     /// Grows with everything new about the computer and the user. While nobody speaks, an engine that does not
     /// know it is replaced.
     pub round: u32,
@@ -175,6 +186,7 @@ impl Engine {
         Self {
             session: open(&cfg.backend, graph).ok(), backend: cfg.backend.clone(), link, health, routes: ROUTES,
             running: false, silence: false, settled: 0.0, playing: None, playing_failed: Arc::default(), agile: false, elastic: false, before: None, stepping: false, refused: None, occupied: false, exchanging: false, preparing: None, ready: None, spare: None, failed: None, most_steps: None,
+            in_sight: true, used: f64::NEG_INFINITY, resting: false, freeing: false,
             round: 0, speaker: Some(cfg.data.join(SPEAKER)), test_at: None, test: None,
             params: Params::default(), colour: Tuning::default(), colour_busy: false, cleanup: None, clean_ready: None, clean_busy: false, gains, wants_hear: false, anyway: false, listens_to: None,
             howled: false, had_private: None, strain: Strain::default(), counted: 0, crashes: VecDeque::new(), broken: false, denied: false, interrupted: false,
@@ -236,17 +248,17 @@ fn prepare(studio: &dyn Studio, spare: Option<Box<Path>>, cast: &Cast, voice: &A
 }
 
 /// Percent of real time that each quality needs on this computer, and whether new engines will be other ones. The
-/// progress of the job stays 0 as long as an earlier answer is good enough.
-fn measure(studio: &dyn Studio, voice: &Arc<Voice>, known: Option<[u32; 3]>, job: &Job) -> Result<([u32; 3], bool), JobError> {
+/// progress of the job stays 0 as long as an earlier answer is good enough. It never is for somebody who has `asked`.
+fn measure(studio: &dyn Studio, voice: &Arc<Voice>, known: Option<[u32; 3]>, asked: bool, job: &Job) -> Result<([u32; 3], bool), JobError> {
     let mut begun = false;
     let mut go_on = |share: f32| {
         begun = true;
         if job.go_on(share.max(0.02)) { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
     };
-    if let Some(loads) = studio.tune(&mut go_on)? {
+    if let Some(loads) = if asked { studio.tune_again(&mut go_on)? } else { studio.tune(&mut go_on)? } {
         return Ok((loads.map(|l| (100.0 * l).ceil() as u32), begun));
     }
-    if let Some(known) = known {
+    if let Some(known) = known.filter(|_| !asked) {
         return Ok((known, false));
     }
     let mut loads = [0; 3];
@@ -345,7 +357,7 @@ impl App {
     }
 
     pub(super) fn set_quality(&mut self, q: Option<Quality>) {
-        self.state.quality.automatic = q.is_none();
+        (self.state.quality.automatic, self.state.quality.again) = (q.is_none(), None);
         (self.state.live.step, self.live.most_steps, self.live.strain) = (0, None, Strain::default());
         self.notices.clear(|p| matches!(p, Problem::Overloaded | Problem::TooSlow { .. }));
         match q {
@@ -355,6 +367,11 @@ impl App {
                 self.live.test_at = Some(self.now);
             }
         }
+    }
+
+    pub(super) fn measure_again(&mut self) {
+        self.state.quality.again = Some(Again::Waiting);
+        self.live.test_at = Some(self.now);
     }
 
     /// Uses what an earlier start has found out about this computer. The test still comes, once: the studio knows
@@ -373,7 +390,7 @@ impl App {
     /// The start-up test. It has the computer for itself, or its answer would be wrong, and a voice would stutter: it
     /// begins when nothing else is going on, and stops as soon as somebody wants to speak.
     fn step_test(&mut self) {
-        let wanted = self.live.running || self.live.preparing.is_some();
+        let wanted = self.live.running || self.live.preparing.is_some() || self.somebody_waits();
         self.state.quality.measuring = false;
         if wanted {
             self.live.test_at = self.live.test_at.map(|t| t.max(self.now + REST));
@@ -392,23 +409,37 @@ impl App {
         let Some(voice) = self.state.library.voices.first().cloned() else { return };
         self.live.test_at = None;
         self.state.quality.failed = false;
-        let (studio, known) = (self.cfg.studio.clone(), self.state.quality.loads);
+        let (studio, known, asked) = (self.cfg.studio.clone(), self.state.quality.loads, self.state.quality.again == Some(Again::Waiting));
         // Quitting waits until the test has stopped, which takes a moment only: a program that ends in the middle of it
         // looks like one that a driver took down.
-        let job = self.start("measure", Kind::Kept, move |job| measure(&*studio, &voice, known, job), |app, r| {
+        let work = move |job: &Job| {
+            let r = measure(&*studio, &voice, known, asked, job);
+            // Its engines are gone. Whoever has stopped it speaks now.
+            if !job.is_cancelled() {
+                vc_audio::memory::trim();
+            }
+            r
+        };
+        let job = self.start("measure", Kind::Kept, work, move |app, r| {
             let stopped = app.live.test.take().is_some_and(|j| j.is_cancelled());
+            let (before, failed) = (app.state.quality.now, r.is_err());
             match r {
                 Ok((loads, new)) => {
-                    if new {
+                    // The same answer as last time changes nothing, however long it took.
+                    if new && app.state.quality.loads != Some(loads) {
                         // The steps begin somewhere else now.
                         app.live.round += 1;
                         (app.state.live.step, app.live.most_steps) = (0, None);
                     }
                     app.set_loads(Some(loads));
                 }
-                Err(_) if stopped => app.test_later(),
+                Err(_) if stopped => return app.test_later(),
                 // The reason shows up again when a voice is loaded, with a name.
-                Err(_) => app.state.quality.failed = true,
+                Err(_) => app.state.quality.failed = known.is_none() || !asked,
+            }
+            if asked {
+                let other = app.state.quality.now != before;
+                app.state.quality.again = Some(if failed { Again::Failed } else { Again::Done { other } });
             }
         });
         self.live.test = Some(job);
@@ -426,6 +457,7 @@ impl App {
         self.listen_to_session();
         self.watch_devices();
         self.listen_to_graph();
+        self.step_rest();
         self.exchange_voice();
         self.remember_speaker();
         self.exchange_clean();
@@ -530,8 +562,54 @@ impl App {
                     self.live.howled = true;
                     self.raise(Problem::Howl);
                 }
+                FromGraph::Rested(all) => {
+                    let e = &mut self.live;
+                    (e.playing, e.before, e.stepping, e.occupied, e.exchanging) = (None, None, false, false, false);
+                    for mut p in all.into_iter().flatten() {
+                        // Somebody may have pressed Start at this moment. Then it goes back there, without its old sound.
+                        p.reset();
+                        let old = if p.failed.load(Relaxed) { Some(p) } else { self.live.ready.replace(p) };
+                        old.into_iter().for_each(|p| self.keep_or_free(p));
+                    }
+                }
             }
         }
+    }
+
+    /// An engine takes hundreds of megabytes, perhaps beside a game that needs them, and is built again in two seconds. So
+    /// nobody gets one who has been away for a while, and an app that starts hidden has none. The memory is freed by a job,
+    /// and only while no sound flows.
+    fn step_rest(&mut self) {
+        let e = &mut self.live;
+        if e.in_sight || e.running || self.state.live.on {
+            e.used = self.now;
+        }
+        let rest = self.now - e.used > AWAY;
+        if rest != e.resting {
+            e.resting = rest;
+            e.link.controls.rest.store(rest && e.occupied, Relaxed);
+            // At login many programs start, and would disturb the test.
+            e.test_at = e.test_at.map(|t| if rest { t.max(self.now + AWAY) } else { t.min(self.now + REST) });
+        }
+        if e.freeing {
+            e.settled = self.now;
+        }
+        // The graph gives its engine back within a tenth of a second.
+        if !e.resting || (e.ready.is_none() && e.spare.is_none()) || e.occupied || e.freeing {
+            return;
+        }
+        let old = [e.ready.take(), e.spare.take()];
+        e.freeing = true;
+        // The next engine is for somebody in a hurry, see `remember_speaker`.
+        e.speaker = Some(self.cfg.data.join(SPEAKER));
+        let studio = self.cfg.studio.clone();
+        let work = move |_: &Job| {
+            drop(old);
+            studio.know_speaker(&[]);
+            vc_audio::memory::trim();
+            Ok(())
+        };
+        self.spawn("rest", work, |app, _| app.live.freeing = false);
     }
 
     /// Keeps an engine that fits the current settings and cannot change its voice for the next exchange. Freeing one
@@ -586,7 +664,7 @@ impl App {
             let c = Cast { spec: Spec { round: p.spec.round, ..c.spec }, ..c.clone() };
             *p == c || (e.can_become(p, &c) && (!e.running || p.voice == c.voice))
         };
-        let waits = !e.broken && (e.running || e.ready.is_none());
+        let waits = !e.broken && (e.running || (e.ready.is_none() && !e.resting));
         self.state.live.loading = chosen.filter(|w| waits && !there(w) && e.failed.as_ref() != Some(w)).map(|w| w.voice);
         self.state.live.voice = e.playing.as_ref().map(|c| c.voice.clone());
 
@@ -596,7 +674,9 @@ impl App {
             (_, Some(p)) => cast_of(p) == *c,
             _ => e.playing.as_ref().is_some_and(|p| p == c || e.can_become(p, c)),
         };
-        let next = wanted.filter(|c| !coming(c) && e.preparing.is_none() && e.failed.as_ref() != Some(c) && !e.broken);
+        // An engine that only knows less than a new one would is good enough for the moment.
+        let later = !e.running && e.ready.is_some() && self.somebody_waits();
+        let next = wanted.filter(|c| !coming(c) && e.preparing.is_none() && e.failed.as_ref() != Some(c) && !e.broken && !later && !e.resting && !e.freeing);
         let Some((cast, voice)) = next.and_then(|c| self.voice(&c.voice).map(|v| (c, v))) else {
             unwanted.into_iter().for_each(|p| self.keep_or_free(p));
             return;
@@ -703,9 +783,10 @@ impl App {
             Err(_) if wanted && self.state.sound.is_none() => self.live.failed = Some(cast),
             Err(e) if wanted => {
                 let name = self.voice(&cast.voice).map_or(String::new(), |v| v.info.name.clone());
+                let stays = if self.live.playing.is_some() { " The previous voice stays." } else { "" };
                 self.raise(match e {
                     JobError::Voice(VoiceError::Model(why)) => Problem::ModelDamaged(why),
-                    e => Problem::VoiceFailed { voice: cast.voice.clone(), name, why: e.to_string() },
+                    e => Problem::VoiceFailed { voice: cast.voice.clone(), name, why: format!("{e}{stays}") },
                 });
                 if cast.spec.step > 0 {
                     // Not again at the next dropout.
@@ -867,7 +948,7 @@ impl App {
         let reading = self.state.reading.is_some();
         let sending = self.state.live.on && !reading;
         let allowed = !self.live.denied && !matches!(self.devices.permission, Permission::NotAsked | Permission::Denied);
-        let input = (self.state.live.on || reading || self.state.recording.is_some() || self.state.checking) && allowed;
+        let input = (self.state.live.on || reading || self.state.recording.is_some() || self.state.checking) && allowed && !self.live.freeing;
         let hears = matches!(self.state.live.hear, Hear::Checking | Hear::On | Hear::Late);
         // Pads need the headphones too. Keeping them open saves the wait at every pad.
         let monitor = !reading && (hears || (sending && !self.state.board.pads.is_empty() && self.state.board.volumes.me > 0.0));
@@ -1016,7 +1097,8 @@ impl App {
             let using = self.state.devices.microphone_now.clone();
             self.raise(Problem::MicLost { name: lost, using });
         }
-        let no_voice = self.state.sound.is_none() && self.state.live.on;
+        // Somebody who speaks as themselves is heard without one.
+        let no_voice = self.state.sound.is_none() && self.state.live.on && !self.state.live.as_me;
         self.notices.set(no_voice, Problem::NoVoice, now);
         if self.state.live.step == 0 && self.live.strain.calm() > FINE {
             self.notices.clear(|p| matches!(p, Problem::Overloaded | Problem::TooSlow { .. }));
