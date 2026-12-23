@@ -142,3 +142,17 @@ If only ten minutes are possible: steps 1, 3 and 4.
 
 ## What was checked without a PC
 
+On GitHub's Windows Server 2025 (build 26100, one core, no sound card, no graphics card), 23 December 2026, with random numbers in place
+of the voices. `.github/workflows/windows-app.yml` does all of it again when it is started.
+
+| Checked | Result |
+|---|---|
+| Tests | 665 pass, none fails. 53 of them need the real voices and say that they tested nothing there; 2 more compare with a recording of a person and were left out |
+| Installer | Installs without a question and without an administrator, brings every library that Windows lacks, replaces a running app, and removes everything but takes and settings |
+| At rest | The app stays in the background without using the processor and without any network connection, by Windows' own record as well, and ends within a second when asked |
+| Pictures | 128 screens drawn there and on the Mac are the same, apart from words that differ on purpose and new blends, which look different every time |
+| Graph for graphics cards | Every operator of the live voice runs on DirectML, on Microsoft's software adapter. The sound is 36 dB from that of the processor. When the device is taken away, the voice goes on with the processor after four to five seconds |
+| VB-CABLE | The app recognises the real package. Its setup ran there without its window; no restart was needed, and Windows switched its default devices to the cable |
+
+What that cannot show: any real speed, any real card, how it sounds, how it moves, a real microphone, games, sleep, two displays, and
+the questions that Windows asks about programs without a signature.

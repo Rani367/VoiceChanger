@@ -36,8 +36,9 @@ echo "$count files of the voices are complete"
 from="${INSTALLER:-}"
 if [ -z "$from" ]; then
   command -v gh > /dev/null || fail "gh is missing. Load \"windows-installer\" from the project's Actions page, unpack it, and set INSTALLER to that folder"
-  run="${1:-$(cd "$root" && gh run list --workflow windows-app.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')}"
-  [ -n "$run" ] || fail "no run of the workflow windows-app has succeeded yet"
+  # A run keeps its installer only if all its checks have passed.
+  run="${1:-$(cd "$root" && gh api 'repos/{owner}/{repo}/actions/artifacts?name=windows-installer&per_page=20' --jq '[.artifacts[] | select(.expired | not)][0].workflow_run.id // empty')}"
+  [ -n "$run" ] || fail "no installer has passed its checks yet, or it is older than 30 days. Start one: gh workflow run windows-app.yml"
   from="$stage/installer"
   (cd "$root" && gh run download "$run" --name windows-installer --dir "$from")
   echo "installer of run $run"

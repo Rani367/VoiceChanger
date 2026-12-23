@@ -185,7 +185,9 @@ For graphics cards there is no figure of ours at all; w-okada's own DirectX engi
 - Every operator of all four `voice_B_R` runs on the device, none on the processor. The sound is 36 dB from the processor's, over the whole engine as well, with the states in the device's memory.
 - `4_3`, `4_6` and `8_6` run as one piece. **`voice_12_6` runs in 268 pieces**, because 24 `Concat` nodes have an input of length 0 (the middle tokens, which that size does not have). Leaving those inputs out
   in `shrink.py` gives bit for bit the same result on the processor. Do it with the next change of the models.
-- When the device is removed in the middle of a word: an error within a block, silence, and the next engine on the processor speaks again, 3.7 s later on one core.
+- When the device is removed in the middle of a word: an error within a block, silence, and the next engine on the processor speaks again, 4 to 5 s later on one core.
+- The file engine: its flow is 113 dB from the processor's sound. **DirectML refuses its vocoder** ("The parameter is incorrect", while the network is opened), so the processor computes that one. Whether a real card
+  refuses it too is unknown; `tools/graphics-test.exe` in the folder for a PC tells.
 - Without a card the library says "No devices detected", the start-up test notes it, and the processor does the work.
 
 ## Files, takes and copies in the app
