@@ -95,7 +95,7 @@ pub enum Problem {
     OutputFailed(String),
     HeadphonesLost(String),
     HearNeedsHeadphones { name: String, uid: String },
-    HearTooLate { ms: u32 },
+    HearLate { ms: u32 },
     Howl,
     // Rest
     SettingsRepaired(PathBuf),
@@ -122,7 +122,7 @@ impl Problem {
             MicNotAsked | MicDenied | MicDead(_) | NoMicrophone | MicBusy(_) | MicIsOurs | BluetoothMic { .. } | MicLost { .. } | TooQuiet | Clipping | Noisy => Part::Microphone,
             NoVoice | VoiceFailed { .. } | ModelDamaged(_) | Overloaded | TooSlow { .. } | EngineCrashed | FarPitch { .. } => Part::Voice,
             NoVirtualMic | InstallFailed(_) | NotLoaded | NeedsRestart | OtherCable { .. } | Outdated | NobodyListens { .. } | CableIsDefaultOutput(_)
-            | OutputFailed(_) | HeadphonesLost(_) | HearNeedsHeadphones { .. } | HearTooLate { .. } | Howl => Part::Output,
+            | OutputFailed(_) | HeadphonesLost(_) | HearNeedsHeadphones { .. } | HearLate { .. } | Howl => Part::Output,
             SettingsRepaired(_) | CannotSave { .. } | TakeUnreadable(_) | NotDeleted(_) | RecordingFailed(_) | FileFailed { .. } | Saved { .. } | TakeDeleted(_) | Unusable { .. }
             | ShortcutTaken { .. } | CannotDo(_) | Crashed => Part::Other,
         }
@@ -134,7 +134,7 @@ impl Problem {
         match self {
             MicNotAsked | MicDenied | MicDead(_) | NoMicrophone | MicBusy(_) | NoVoice | ModelDamaged(_) | EngineCrashed | NoVirtualMic | InstallFailed(_)
             | NotLoaded | NeedsRestart | OtherCable { .. } | CableIsDefaultOutput(_) | OutputFailed(_) | CannotSave { .. } | RecordingFailed(_) | Crashed => Light::Red,
-            Saved { .. } | TakeDeleted(_) => Light::Green,
+            Saved { .. } | TakeDeleted(_) | HearLate { .. } => Light::Green,
             _ => Light::Amber,
         }
     }
@@ -155,6 +155,7 @@ impl Problem {
         use Problem::*;
         match self {
             Saved { .. } | TakeDeleted(_) | ShortcutTaken { .. } | CannotDo(_) | FarPitch { .. } | MicIsOurs | Unusable { .. } => Some(8.0),
+            HearLate { .. } => Some(15.0),
             Howl | Overloaded => Some(20.0),
             _ => None,
         }
@@ -192,7 +193,7 @@ impl Problem {
             OutputFailed(_) => "Sound cannot be played".into(),
             HeadphonesLost(name) => format!("{name} disconnected"),
             HearNeedsHeadphones { .. } => "Plug in headphones to hear yourself".into(),
-            HearTooLate { ms } => format!("You would hear yourself {ms} ms late"),
+            HearLate { ms } => format!("You hear yourself {ms} ms late"),
             Howl => "Feedback was stopped".into(),
             SettingsRepaired(_) => "Your settings were damaged and have been repaired".into(),
             CannotSave { .. } => "Your changes cannot be saved".into(),
@@ -246,7 +247,7 @@ impl Problem {
             OutputFailed(why) => why.clone(),
             HeadphonesLost(_) => "You no longer hear yourself, so nothing feeds back.".into(),
             HearNeedsHeadphones { name, .. } => format!("{name} would feed back into the microphone."),
-            HearTooLate { .. } => "That makes speaking hard. Record something and play it back instead.".into(),
+            HearLate { .. } => "That makes speaking hard. Say one sentence, then listen. Or record something and play it back.".into(),
             Howl => "Your headphones reached the microphone, so \"Hear myself\" was switched off.".into(),
             SettingsRepaired(_) => "The damaged file was kept.".into(),
             CannotSave { why, .. } => why.to_string(),
@@ -295,7 +296,7 @@ impl Problem {
             OutputFailed(_) => run("Try again", Command::TryAgain),
             HeadphonesLost(_) => run("Use the default", Command::Headphones(Choice::System)),
             HearNeedsHeadphones { uid, .. } => run("These are headphones", Command::Private { uid: uid.clone(), private: true }),
-            HearTooLate { .. } => run("Record", Command::Record(true)),
+            HearLate { .. } => run("Record", Command::Record(true)),
             Howl => run("Turn on again", Command::HearMyself { on: true, anyway: false }),
             SettingsRepaired(p) | TakeUnreadable(p) => app("Show file", Reveal(p.clone())),
             CannotSave { folder, .. } | NotDeleted(folder) => app("Show folder", Reveal(folder.clone())),

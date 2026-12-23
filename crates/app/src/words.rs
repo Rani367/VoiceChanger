@@ -174,7 +174,6 @@ fn effort(load: u32) -> &'static str {
 pub fn blocked(b: &Blocked) -> String {
     match b {
         Blocked::Speakers(name) => format!("{name} would feed back. Plug in headphones."),
-        Blocked::TooLate(_) => "You would hear yourself too late to speak.".into(),
         Blocked::NoDevice => "Plug in headphones first.".into(),
         Blocked::Howl => "Switched off because of feedback.".into(),
     }
@@ -427,7 +426,7 @@ pub(crate) mod tests {
             MicNotAsked, MicDenied, MicDead(n()), NoMicrophone, MicBusy(n()), MicIsOurs, BluetoothMic { name: n(), better: None }, MicLost { name: n(), using: Some(n()) }, TooQuiet, Clipping, Noisy, NoVoice,
             VoiceFailed { voice: VoiceId("a".into()), name: n(), why: w() }, ModelDamaged("a.onnx".into()), Overloaded, TooSlow { lighter: None }, EngineCrashed, FarPitch { semitones: 13.0 }, NoVirtualMic,
             InstallFailed(w()), NotLoaded, NeedsRestart, OtherCable { name: n(), uid: n() }, Outdated, NobodyListens { name: n() }, CableIsDefaultOutput(n()), OutputFailed(w()), HeadphonesLost(n()),
-            HearNeedsHeadphones { name: n(), uid: n() }, HearTooLate { ms: 140 }, Howl, SettingsRepaired(file()), TakeUnreadable(file()), NotDeleted(file()), RecordingFailed(w()), FileFailed { id: 1, name: n(), why: w() },
+            HearNeedsHeadphones { name: n(), uid: n() }, HearLate { ms: 140 }, Howl, SettingsRepaired(file()), TakeUnreadable(file()), NotDeleted(file()), RecordingFailed(w()), FileFailed { id: 1, name: n(), why: w() },
             Saved { name: n(), path: file() }, Unusable { name: n(), why: w() }, ShortcutTaken { with: "Mute".into() }, Crashed, CannotDo("Record yourself once to hear voices".into()),
         ];
         for p in all {

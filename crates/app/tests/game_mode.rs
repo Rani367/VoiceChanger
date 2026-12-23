@@ -16,12 +16,14 @@ fn the_role_of_a_program_outranks_the_priority_of_its_threads() {
         // Then macOS holds down the app that this program belongs to, and with it everything that it started.
         return println!("SKIPPED: a game fills the screen");
     }
+    let inside = std::process::Command::new("sysctl").args(["-n", "kern.hv_vmm_present"]).output().unwrap().stdout;
+    if inside.starts_with(b"1") {
+        return println!("SKIPPED: a virtual Mac gives its programs other roles");
+    }
     let started = std::sync::Barrier::new(2);
     let seen = std::sync::Barrier::new(2);
-    let priority = |role: fn() -> bool| {
-        assert!(role());
-        mac::voice_priority().unwrap()
-    };
+    // Nothing may panic before the thread is let go: the scope would wait for it for ever.
+    let priority = |role: fn() -> bool| role().then(mac::voice_priority).flatten();
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("voice-test".into())
@@ -34,10 +36,11 @@ fn the_role_of_a_program_outranks_the_priority_of_its_threads() {
         started.wait();
         let high = priority(|| mac::take_role(mac::BEHIND));
         let low = priority(mac::go_to_background);
-        assert_eq!(mac::role(), mac::BACKGROUND);
+        let role = mac::role();
         let again = priority(|| mac::take_role(mac::BEHIND));
         seen.wait();
-        assert!(high > 50 && low <= 4 && again == high, "{high}, {low}, {again}");
+        assert_eq!(role, mac::BACKGROUND);
+        assert!(high > Some(50) && low.is_some_and(|p| p <= 4) && again == high, "{high:?}, {low:?}, {again:?}");
     });
 }
 

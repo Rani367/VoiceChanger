@@ -31,9 +31,10 @@ use vc_voice::{Params, Quality, Studio, Voice, VoiceError, VoiceId};
 
 /// The user's own speech, in the data folder.
 pub const SPEAKER: &str = "speaker.wav";
-/// Hearing oneself: comfortable up to the first limit, with a note up to the second, then refused.
+/// Hearing oneself: comfortable up to the first limit. Above the second it is hard to go on speaking, and the user is told once.
+/// It is never refused: every voice that is computed on this computer takes 200 ms or more.
 const COMFORTABLE_MS: u32 = 50;
-const TOO_LATE_MS: u32 = 120;
+const HARD_MS: u32 = 120;
 /// Dropouts right after a start or an exchange are part of it.
 const SETTLE: f64 = 1.5;
 /// Somebody who was heard this recently still speaks, seconds.
@@ -144,6 +145,7 @@ pub(super) struct Engine {
     pub wants_hear: bool,
     /// The user wants to hear it in spite of the guard, through the device that was used then.
     anyway: bool,
+    told_late: bool,
     listens_to: Option<String>,
     howled: bool,
     had_private: Option<String>,
@@ -190,7 +192,7 @@ impl Engine {
             running: false, silence: false, settled: 0.0, playing: None, playing_failed: Arc::default(), agile: false, elastic: false, before: None, stepping: false, refused: None, occupied: false, exchanging: false, preparing: None, ready: None, spare: None, failed: None, most_steps: None,
             in_sight: true, saves_power: false, used: f64::NEG_INFINITY, resting: false, freeing: false,
             round: 0, speaker: Some(cfg.data.join(SPEAKER)), test_at: None, test: None,
-            params: Params::default(), colour: Tuning::default(), colour_busy: false, cleanup: None, clean_ready: None, clean_busy: false, gains, wants_hear: false, anyway: false, listens_to: None,
+            params: Params::default(), colour: Tuning::default(), colour_busy: false, cleanup: None, clean_ready: None, clean_busy: false, gains, wants_hear: false, anyway: false, told_late: false, listens_to: None,
             howled: false, had_private: None, strain: Strain::default(), counted: 0, crashes: VecDeque::new(), broken: false, denied: false, interrupted: false,
             pitch: Default::default(), profile: Default::default(), heard_to: 0, spoke: 0.0,
         }
@@ -350,7 +352,7 @@ impl App {
     pub(super) fn hear_myself(&mut self, on: bool, anyway: bool) {
         (self.live.wants_hear, self.live.anyway, self.live.howled) = (on, on && anyway, false);
         self.state.live.hear = Hear::Off;
-        self.notices.clear(|p| matches!(p, Problem::HearNeedsHeadphones { .. } | Problem::HearTooLate { .. } | Problem::Howl | Problem::HeadphonesLost(_)));
+        self.notices.clear(|p| matches!(p, Problem::HearNeedsHeadphones { .. } | Problem::HearLate { .. } | Problem::Howl | Problem::HeadphonesLost(_)));
     }
 
     pub(super) fn less_delay(&mut self) {
@@ -935,10 +937,7 @@ impl App {
         }
         self.state.live.hear = match device {
             _ if self.live.howled => Hear::Blocked(Blocked::Howl),
-            _ if !self.live.wants_hear => match &self.state.live.hear {
-                Hear::Blocked(Blocked::TooLate(ms)) => Hear::Blocked(Blocked::TooLate(*ms)),
-                _ => Hear::Off,
-            },
+            _ if !self.live.wants_hear => Hear::Off,
             None => Hear::Blocked(Blocked::NoDevice),
             Some((uid, name, false)) if !self.live.anyway => {
                 if !self.notices.has(|p| matches!(p, Problem::HeadphonesLost(_))) {
@@ -948,12 +947,12 @@ impl App {
             }
             Some(_) => match self.state.live.hear_ms {
                 None => Hear::Checking,
-                Some(ms) if ms > TOO_LATE_MS && !self.live.anyway => {
-                    self.live.wants_hear = false;
-                    self.raise(Problem::HearTooLate { ms });
-                    Hear::Blocked(Blocked::TooLate(ms))
+                Some(ms) if ms > COMFORTABLE_MS => {
+                    if ms > HARD_MS && !std::mem::replace(&mut self.live.told_late, true) {
+                        self.raise(Problem::HearLate { ms });
+                    }
+                    Hear::Late
                 }
-                Some(ms) if ms > COMFORTABLE_MS => Hear::Late,
                 Some(_) => Hear::On,
             },
         };

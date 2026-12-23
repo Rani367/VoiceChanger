@@ -569,7 +569,7 @@ impl Stage {
             // The box above the buttons says it already.
             Hear::Blocked(_) if words::trouble(cx.state).is_some() => ui.tooltip(&unless(r, true), ""),
             Hear::Blocked(b) => ui.tooltip(&r, words::blocked(b)),
-            Hear::Late => ui.tooltip(&r, "A little late. Turn it off if it disturbs you."),
+            Hear::Late => ui.tooltip(&r, "You hear yourself a little late. Turn it off if it disturbs you."),
             Hear::Checking if cx.state.live.on => ui.tooltip(&r, "Measuring the delay first."),
             Hear::Checking => ui.tooltip(&r, "You will hear yourself when you start."),
             Hear::On => ui.tooltip(&r, "You hear what others hear."),
@@ -615,6 +615,6 @@ fn unless(r: Response, silent: bool) -> Response {
 /// The command behind "Hear myself": on if nothing is heard, off if something is, or is meant to be.
 pub fn hear_myself(s: &State) -> Command {
     use vc_core::state::Blocked;
-    let on = matches!(s.live.hear, Hear::Off | Hear::Blocked(Blocked::Howl | Blocked::TooLate(_)));
+    let on = matches!(s.live.hear, Hear::Off | Hear::Blocked(Blocked::Howl));
     Command::HearMyself { on, anyway: false }
 }

@@ -221,7 +221,6 @@ pub enum Hear {
 pub enum Blocked {
     /// These would feed back into the microphone.
     Speakers(String),
-    TooLate(u32),
     NoDevice,
     /// Feedback was heard and cut off.
     Howl,

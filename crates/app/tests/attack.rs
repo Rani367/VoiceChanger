@@ -845,7 +845,7 @@ fn the_menu_bar_tells_whether_you_hear_yourself() {
     self::hears(&mut b);
     assert!(hears(&b));
     let mut s = (*b.state()).clone();
-    for (hear, on) in [(vc_core::state::Blocked::Howl, false), (vc_core::state::Blocked::TooLate(300), false), (vc_core::state::Blocked::Speakers("Speakers".into()), true)] {
+    for (hear, on) in [(vc_core::state::Blocked::Howl, false), (vc_core::state::Blocked::Speakers("Speakers".into()), true)] {
         s.live.hear = Hear::Blocked(hear);
         assert_eq!(voice_changer::platform::Tray::of(&s, String::new()).hearing_myself, on);
     }

@@ -716,9 +716,10 @@ fn hearing_myself_needs_headphones() {
     r.until("they are headphones", |s| s.live.hear == Hear::Late);
 }
 
-/// Far too late to speak with: refused, with a better idea.
+/// Too late to go on speaking. It is said once, with another idea, and never refused: with real voices nobody could ever hear
+/// themselves then.
 #[test]
-fn hearing_myself_too_late_is_refused() {
+fn hearing_myself_late_is_allowed() {
     let studio = ToneStudio { block: 4800, latency: 2400, ..Default::default() };
     let mut r = Rig::bare(Arc::new(Scratch::new("late")), studio);
     r.sim.plug(sink());
@@ -727,13 +728,18 @@ fn hearing_myself_too_late_is_refused() {
     r.go_live(1);
     r.forget();
     r.send(HearMyself { on: true, anyway: false });
-    let s = r.until("refused", |s| matches!(s.live.hear, Hear::Blocked(Blocked::TooLate(_))));
-    assert!(r.phones().iter().all(|v| *v == 0.0), "nothing was audible while measuring");
-    assert!(matches!(s.live.hear, Hear::Blocked(Blocked::TooLate(ms)) if ms > 120));
-    let p = r.notice(|p| matches!(p, Problem::HearTooLate { .. })).unwrap();
+    r.until("heard", |s| s.live.hear == Hear::Late);
+    let p = r.notice(|p| matches!(p, Problem::HearLate { ms } if *ms > 120)).unwrap();
     assert!(matches!(p.fix(), (_, Fix::Do(c)) if *c == Record(true)));
-    r.send(HearMyself { on: true, anyway: true });
-    r.until("on purpose", |s| s.live.hear == Hear::Late);
+    r.run(1.0);
+    assert_eq!(who(&r.phones()), Some(1));
+    // Once is enough.
+    r.send(HearMyself { on: false, anyway: false });
+    r.run(0.1);
+    assert!(r.notice(|p| matches!(p, Problem::HearLate { .. })).is_none());
+    r.send(HearMyself { on: true, anyway: false });
+    r.until("heard again", |s| s.live.hear == Hear::Late);
+    assert!(r.notice(|p| matches!(p, Problem::HearLate { .. })).is_none());
 }
 
 /// Comparing is for the headphones only.
