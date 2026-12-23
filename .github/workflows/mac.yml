@@ -3,7 +3,7 @@
 name: mac
 on:
   push:
-    branches: [main, windows-app]
+    branches: [main, windows-app, mac-tests]
     paths: ["crates/**", "Cargo.*", "tools/ml/pc/**", "testdata/public-speech.txt", ".github/workflows/mac.yml"]
   workflow_dispatch:
 concurrency:
@@ -34,9 +34,14 @@ jobs:
       - name: Speech, references and a library for the tests
         run: |
           python3 -m venv "$RUNNER_TEMP/py"
-          "$RUNNER_TEMP/py/bin/pip" install -q numpy==2.5.5 onnx==1.24.0 onnxruntime==1.32.0
+          "$RUNNER_TEMP/py/bin/pip" install -q numpy==2.5.5 onnx==1.24.0
+          # Only the library inside is needed, so it does not matter for which Python it was packed.
+          "$RUNNER_TEMP/py/bin/pip" download -q --no-deps --only-binary=:all: --python-version 3.12 --platform macosx_14_0_arm64 -d "$RUNNER_TEMP/ort" onnxruntime==1.32.0
+          unzip -q "$RUNNER_TEMP"/ort/*.whl -d "$RUNNER_TEMP/ort"
           "$RUNNER_TEMP/py/bin/python" tools/ml/pc/golden.py testdata/golden
-          echo "VC_ONNXRUNTIME=$(find "$RUNNER_TEMP/py" -name 'libonnxruntime.1*.dylib' | head -1)" >> "$GITHUB_ENV"
+          library="$(find "$RUNNER_TEMP/ort" -name 'libonnxruntime.1*.dylib' | head -1)"
+          [ -n "$library" ] || { echo "no library in the package"; exit 1; }
+          echo "VC_ONNXRUNTIME=$library" >> "$GITHUB_ENV"
           grep -v '^#' testdata/public-speech.txt | while read -r sha dest url; do
             mkdir -p "$(dirname "$dest")"
             curl -sSfL --retry 4 -o "$dest" "$url"
