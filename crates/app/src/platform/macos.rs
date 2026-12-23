@@ -133,6 +133,11 @@ pub fn version() -> String {
     format!("macOS {}, {}", v.to_string().trim_start_matches("Version "), std::env::consts::ARCH)
 }
 
+/// Low Power Mode. It makes the matrix unit almost half as fast.
+pub fn saves_power() -> bool {
+    NSProcessInfo::processInfo().isLowPowerModeEnabled()
+}
+
 pub fn look() -> Look {
     let accent = NSColor::controlAccentColor().colorUsingColorSpace(&NSColorSpace::sRGBColorSpace());
     let byte = |x: f64| (x.clamp(0.0, 1.0) * 255.0).round() as u8;

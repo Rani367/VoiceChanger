@@ -281,6 +281,7 @@ impl App {
             Fact::Install(step) => self.devices.install = Some(step),
             Fact::Heard(h) => self.devices.heard = Some(h),
             Fact::InSight(on) => self.live.in_sight = on,
+            Fact::SavesPower(on) => self.live.saves_power = on,
         }
         self.look_at_devices();
     }

@@ -164,6 +164,8 @@ pub enum Fact {
     Heard(bool),
     /// Whether the window is there: not hidden, and not minimised. One that is covered counts as seen.
     InSight(bool),
+    /// The computer works slower to make its battery last: Low Power Mode, Battery Saver.
+    SavesPower(bool),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

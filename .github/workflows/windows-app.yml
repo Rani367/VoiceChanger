@@ -200,7 +200,7 @@ jobs:
           packaging/windows/build.ps1 -Models stand-in -NoBuild -Beside
       - name: Install it, watch it, remove it
         if: always() && steps.build.outcome == 'success'
-        timeout-minutes: 15
+        timeout-minutes: 28
         run: |
           $setup = Get-ChildItem out/voice-changer-*.exe | Where-Object Name -notlike '*beside*'
           packaging/windows/check.ps1 -Setup $setup.FullName -Sound speech.wav

@@ -102,7 +102,7 @@ if ($admin) { auditpol /set /subcategory:"$filter" /success:enable /failure:enab
 $from = Get-Date
 $app = Start-Process $exe -ArgumentList '--background', '--data', (Quoted $scratch) -PassThru
 $null = $app.Handle
-# The first start measures the computer, which takes a minute or more. Quiet for ten seconds means that it is over.
+# In the background it loads no voice engine and measures nothing for three minutes. Quiet for ten seconds is rest.
 $quiet = 0
 $last = 0.0
 while ($quiet -lt 5 -and ((Get-Date) - $from).TotalMinutes -lt 10 -and -not $app.HasExited) {
@@ -134,21 +134,32 @@ if (-not $app.HasExited) {
 }
 if (-not $app.HasExited) { $app.Kill() }
 Check 'opens no connection' (-not $open) (($open | ForEach-Object { "$($_.LocalAddress):$($_.LocalPort) $($_.RemoteAddress)" } | Select-Object -Unique) -join ', ')
-Copy-Item "$scratch\cache\tuning.json" $Report -ErrorAction SilentlyContinue
+Check 'loads no voice engine while it is hidden' (-not (Test-Path "$scratch\cache\tuning.json"))
 
-# ---- somebody quits while the computer is being measured ----
-Remove-Item "$scratch\cache\tuning.json" -ErrorAction SilentlyContinue
-$settings = Get-Content -Raw "$scratch\settings.json"
-Remove-Item "$scratch\settings*.json"
-$app = Start-Process $exe -ArgumentList '--background', '--data', (Quoted $scratch) -PassThru
+# ---- the start-up test, which begins when the window is there ----
+$notes = "$scratch\cache\tuning.json"
+# What it has found out: nothing yet, that it has begun, or the answer.
+function Measured { if (Test-Path $notes) { try { if ((Get-Content -Raw $notes | ConvertFrom-Json).tuning) { 'done' } else { 'begun' } } catch { 'begun' } } else { 'nothing' } }
+function Wait-Measured($app, $what, $minutes) { $from = Get-Date; while ((Measured) -notin $what -and ((Get-Date) - $from).TotalMinutes -lt $minutes -and -not $app.HasExited) { Start-Sleep -Milliseconds 500 }; ((Get-Date) - $from).TotalSeconds }
+# Somebody quits in the middle of it. Without a graphics card a picture takes seconds, and the app finishes the ones it has begun.
+$app = Start-Process $exe -ArgumentList '--data', (Quoted $scratch) -PassThru
 $null = $app.Handle
-Start-Sleep 12
-$app.Refresh()
-$busy = $app.TotalProcessorTime.TotalSeconds
-$took = Stop-Politely $app
-Check 'ends in the middle of the start-up test' ($null -ne $took -and $took -lt 5 -and $app.ExitCode -eq 0) $(if ($null -ne $took) { "end code $($app.ExitCode) after $took s, $([int]$busy) s of work until then" } else { 'still running' })
+$null = Wait-Measured $app @('begun', 'done') 4
+Start-Sleep 2
+$then = Measured
+taskkill /PID $app.Id | Out-Null
+$took = Wait-End $app 60
+Check 'ends in the middle of the start-up test' ($then -eq 'begun' -and $null -ne $took -and $app.ExitCode -eq 0) $(if ($null -ne $took) { "the test was: $then; end code $($app.ExitCode) after $took s" } else { 'still running' })
 if (-not $app.HasExited) { $app.Kill() }
-Set-Content "$scratch\settings.json" $settings -NoNewline
+$app = Start-Process $exe -ArgumentList '--data', (Quoted $scratch) -PassThru
+$null = $app.Handle
+$waited = Wait-Measured $app @('done') 8
+Check 'the voice engine opened and was tested' ((Measured) -eq 'done') ("{0:N0} s after the start" -f $waited)
+Copy-Item $notes $Report -ErrorAction SilentlyContinue
+$open = @(Get-NetTCPConnection -OwningProcess $app.Id -ErrorAction SilentlyContinue) + @(Get-NetUDPEndpoint -OwningProcess $app.Id -ErrorAction SilentlyContinue)
+Check 'opens no connection with an engine either' (-not $open)
+taskkill /PID $app.Id | Out-Null
+if ($null -eq (Wait-End $app 60)) { $app.Kill() }
 
 # ---- a second start with a file belongs to the first one ----
 $app = Start-Process $exe -ArgumentList '--background', '--data', (Quoted $scratch) -PassThru
@@ -185,7 +196,6 @@ if (Test-Path "$Report\tuning.json") {
     $t.refused | ForEach-Object { Note "    not used: $_" }
     $t.plans | ForEach-Object { Note "    plan: $($_.networks) $($_.size), $($_.threads) threads, wait $($_.wait)" }
 }
-Check 'the voice engine opened and was tested' (Test-Path "$Report\tuning.json")
 
 # ---- in sight, and closed like any program ----
 $app = Start-Process $exe -ArgumentList '--data', (Quoted $scratch) -PassThru

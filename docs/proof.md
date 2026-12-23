@@ -103,3 +103,20 @@ proof/app.sh "../../out/next/Voice Changer.app" SCRATCH           # start, memor
 
 `examples/prove.rs` plays any script of commands to the whole core. An empty `VC_CACHE` folder is a computer that has not been measured. The scorer takes digital silence for a trait of a voice,
 so `cut` adds a noise of one step, as the other sets have.
+
+## A quiet Mac, on battery
+
+23 December 2026, 08:33 to 08:45, the same M5 on battery (96 to 98 %), nothing else working (load average 1.6 to 3.3, counting this test). "Best", whole core in the test tool, one run each.
+
+| Low Power Mode | Start-up test | Load | Blocks missing | Delay | First sound |
+|---|---|---|---|---|---|
+| off | not yet | 41 % | 0 in 20 s | 284 ms | 1.2 s |
+| off | done on mains power | 42 % | 0 in 20 s | 264 ms | 1.1 s |
+| on | not yet | 72 % | 0 in 20 s | 285 ms | 2.0 s |
+| on | done in Low Power Mode | 73 % | 0 in 18 s | 296 ms | not noted |
+| on | **done on mains power** | 75 % | **27 in the first 12 s**, then the run was stopped | 265, then 285 ms | not noted |
+
+- **What was wrong:** a Mac that was measured on mains power has 60 ms to spare, and a block takes about 60 ms in Low Power Mode. So the voice stuttered after somebody
+  switched it on, until the app added delay. A Mac measured in Low Power Mode kept 30 ms more delay than it needs once the mode is off.
+- **Since then** the app asks the system once a second whether it saves power (`Fact::SavesPower`; Battery Saver on Windows). While it does, the engine has one step more, 20 ms at "Best",
+  and the automatic start-up test waits. Tested with simulated engines (`a_computer_that_saves_power` in `crates/vc-core/tests/start.rs`), **not yet with the real one in Low Power Mode**.

@@ -110,6 +110,8 @@ pub(super) struct Engine {
     spare: Option<Box<Path>>,
     /// The window is there, as far as the app has told.
     pub in_sight: bool,
+    /// The computer is slower than when it was measured.
+    pub saves_power: bool,
     /// When it was there last, or the microphone was wanted.
     used: f64,
     /// Too long ago: no engine is kept or built.
@@ -186,7 +188,7 @@ impl Engine {
         Self {
             session: open(&cfg.backend, graph).ok(), backend: cfg.backend.clone(), link, health, routes: ROUTES,
             running: false, silence: false, settled: 0.0, playing: None, playing_failed: Arc::default(), agile: false, elastic: false, before: None, stepping: false, refused: None, occupied: false, exchanging: false, preparing: None, ready: None, spare: None, failed: None, most_steps: None,
-            in_sight: true, used: f64::NEG_INFINITY, resting: false, freeing: false,
+            in_sight: true, saves_power: false, used: f64::NEG_INFINITY, resting: false, freeing: false,
             round: 0, speaker: Some(cfg.data.join(SPEAKER)), test_at: None, test: None,
             params: Params::default(), colour: Tuning::default(), colour_busy: false, cleanup: None, clean_ready: None, clean_busy: false, gains, wants_hear: false, anyway: false, listens_to: None,
             howled: false, had_private: None, strain: Strain::default(), counted: 0, crashes: VecDeque::new(), broken: false, denied: false, interrupted: false,
@@ -404,6 +406,10 @@ impl App {
             return;
         }
         if wanted || self.running > 0 || self.live.test_at.is_none_or(|t| self.now < t) {
+            return;
+        }
+        // The answer would be about a slower computer, for good. Somebody who asks for it gets it.
+        if self.live.saves_power && self.state.quality.again != Some(Again::Waiting) {
             return;
         }
         let Some(voice) = self.state.library.voices.first().cloned() else { return };
@@ -625,11 +631,19 @@ impl App {
         }
     }
 
+    /// The step that the engine works with. A computer that saves power needs 72 instead of 41 % of the time for a block (an M5
+    /// in Low Power Mode), so what the test has found out is too little, and one step is enough. Before the test the engines
+    /// have that time anyway.
+    fn step_now(&self) -> usize {
+        let least = (self.live.saves_power && self.state.quality.loads.is_some()) as usize;
+        self.state.live.step.max(least).min(self.live.most_steps.unwrap_or(usize::MAX))
+    }
+
     /// The engine that is wanted. One that has begun to speak is not replaced because something new is known.
     fn spec(&self) -> Spec {
         let e = &self.live;
         let there = e.ready.as_ref().map(|p| p.spec).or(e.playing.as_ref().map(|c| c.spec)).filter(|_| e.running);
-        Spec { quality: self.state.quality.now, step: self.state.live.step, round: there.map_or(e.round, |s| s.round) }
+        Spec { quality: self.state.quality.now, step: self.step_now(), round: there.map_or(e.round, |s| s.round) }
     }
 
     /// Brings the voice that the user has chosen into the audio path. An engine of the same kind takes it over while it
@@ -1103,16 +1117,17 @@ impl App {
         if self.state.live.step == 0 && self.live.strain.calm() > FINE {
             self.notices.clear(|p| matches!(p, Problem::Overloaded | Problem::TooSlow { .. }));
         }
+        let step = self.step_now();
         let e = &mut self.live;
         if e.preparing.is_some() || e.ready.is_some() || e.exchanging || e.stepping || e.playing.is_none() {
             return;
         }
         match advice {
             Advice::More => {
-                if e.most_steps.is_some_and(|m| self.state.live.step >= m) {
+                if e.most_steps.is_some_and(|m| step >= m) {
                     self.too_slow();
                 } else {
-                    self.state.live.step += 1;
+                    self.state.live.step = step + 1;
                     self.raise(Problem::Overloaded);
                 }
             }

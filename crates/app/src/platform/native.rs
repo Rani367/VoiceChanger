@@ -316,11 +316,16 @@ struct Watch {
     microphone: Option<Permission>,
     /// `None` while there is no microphone of ours, or the system does not tell.
     listeners: Option<Vec<String>>,
+    saves_power: bool,
 }
 
 impl Watch {
     /// Passes on what changed.
-    fn see(&mut self, microphone: Permission, listeners: Option<Vec<String>>, out: &Outlet) {
+    fn see(&mut self, microphone: Permission, listeners: Option<Vec<String>>, saves_power: bool, out: &Outlet) {
+        if self.saves_power != saves_power {
+            self.saves_power = saves_power;
+            out.tell(Fact::SavesPower(saves_power));
+        }
         if self.microphone != Some(microphone) {
             self.microphone = Some(microphone);
             out.tell(Fact::Microphone(microphone));
@@ -348,7 +353,7 @@ fn watch(out: Weak<Outlet>, backend: &dyn Backend) {
         }
         let listeners = mic.as_deref().and_then(os::listeners);
         let Some(out) = out.upgrade() else { return };
-        seen.see(os::microphone(), listeners, &out);
+        seen.see(os::microphone(), listeners, os::saves_power(), &out);
         drop(out);
         thread::sleep(Duration::from_secs(1));
     }
@@ -374,13 +379,16 @@ mod tests {
         let (got, out) = (Arc::new(Mutex::new(Vec::new())), Outlet::default());
         let g = got.clone();
         out.connect(move |c| g.lock().unwrap().push(c), |_| {});
+        use Permission::*;
         let tell = Command::Tell;
         let mut w = Watch::default();
-        let mut see = |p, l: Option<&[&str]>| {
-            w.see(p, l.map(|l| l.iter().map(|s| s.to_string()).collect()), &out);
+        let mut look = |p, l: Option<&[&str]>, saves| {
+            w.see(p, l.map(|l| l.iter().map(|s| s.to_string()).collect()), saves, &out);
             (std::mem::take(&mut *got.lock().unwrap()), out.take())
         };
-        use Permission::*;
+        assert_eq!(look(Unknown, None, true).0, [tell(Fact::SavesPower(true)), tell(Fact::Microphone(Unknown))]);
+        assert_eq!(look(Unknown, None, false).0, [tell(Fact::SavesPower(false))]);
+        let mut see = |p, l| look(p, l, false);
         assert_eq!(see(NotAsked, None), (vec![tell(Fact::Microphone(NotAsked))], vec![]));
         assert_eq!(see(NotAsked, None), (vec![], vec![]));
         // Our microphone appears, nobody listens.

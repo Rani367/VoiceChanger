@@ -314,6 +314,50 @@ fn a_hidden_app_is_measured_and_keeps_nothing() {
     }
 }
 
+/// Low Power Mode makes a computer much slower than it was when it was measured. The engine gets one step more at once, not
+/// after a stutter, and gives it back afterwards. A test would find out something that is wrong as soon as the mode ends.
+#[test]
+fn a_computer_that_saves_power() {
+    let (dir, studio) = (Arc::new(Scratch::new("saver")), Arc::new(Slow::default()));
+    let mut r = rig(&dir, &studio);
+    r.send(Tell(Fact::SavesPower(true)));
+    r.run(60.0);
+    assert_eq!((studio.begun.load(Relaxed), r.state().quality.loads), (0, None), "measured while it was slow");
+    r.send(Tell(Fact::SavesPower(false)));
+    r.until("measured", |s| s.quality.loads.is_some());
+    r.settle();
+
+    r.say(speech(140.0, 200.0, 0.3, 1));
+    r.go_live(3);
+    r.run(3.0);
+    let usual = r.state().live.delay_ms.unwrap();
+    r.send(Tell(Fact::SavesPower(true)));
+    r.until("more time", |s| s.live.delay_ms.is_some_and(|ms| ms > usual + 10));
+    r.run(5.0);
+    let s = r.state();
+    assert!(s.live.voice.is_some() && s.live.step == 0 && s.notices.is_empty(), "nothing went wrong, so nothing is said: {:?}", s.notices);
+    let slower = s.live.delay_ms.unwrap();
+    // It is still too little: the next step comes on top.
+    r.sim.set_cost(Box::new(|_| 0.02));
+    r.until("a second step", |s| s.live.step == 2);
+    r.sim.set_cost(Box::new(|_| 0.001));
+    r.until("exchanged", |s| s.live.delay_ms.is_some_and(|ms| ms > slower + 10));
+    r.send(LessDelay);
+    r.send(LessDelay);
+    r.until("back to one", |s| s.live.step == 0 && s.live.delay_ms.is_some_and(|ms| ms.abs_diff(slower) <= 1));
+    r.send(Tell(Fact::SavesPower(false)));
+    r.until("as before", |s| s.live.delay_ms.is_some_and(|ms| ms.abs_diff(usual) <= 1));
+
+    // Whoever asks for a test gets one.
+    r.send(Power(false));
+    r.send(Tell(Fact::SavesPower(true)));
+    r.settle();
+    let before = studio.begun.load(Relaxed);
+    r.send(MeasureAgain);
+    r.until("measured again", |s| matches!(s.quality.again, Some(Again::Done { .. })));
+    assert_eq!(studio.begun.load(Relaxed), before + 1);
+}
+
 /// Engines hear how the user speaks before the first sound: from the line that was read last, cleaned, at this start
 /// and at every later one. "Delete everything" takes it away.
 #[test]

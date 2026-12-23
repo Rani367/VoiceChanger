@@ -26,6 +26,7 @@ use windows::{
             Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
             Diagnostics::Debug::{EXCEPTION_POINTERS, SetUnhandledExceptionFilter},
             LibraryLoader::GetModuleHandleW,
+            Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
             SystemInformation::GetSystemDirectoryW,
             Threading::*,
         },
@@ -150,6 +151,13 @@ pub fn version() -> String {
     // The registry calls Windows 11 "Windows 10" as well.
     let name = if build.parse::<u32>().is_ok_and(|b| b >= 22_000) { "Windows 11" } else { "Windows" };
     format!("{name} {}, build {build}.{}, {}", k.get_string("DisplayVersion").unwrap_or_default(), k.get_u32("UBR").unwrap_or(0), std::env::consts::ARCH)
+}
+
+/// Battery Saver, called Energy Saver in newer versions.
+pub fn saves_power() -> bool {
+    let mut now = SYSTEM_POWER_STATUS::default();
+    // SAFETY: the call fills the structure.
+    unsafe { GetSystemPowerStatus(&mut now) }.is_ok() && now.SystemStatusFlag == 1
 }
 
 pub fn look() -> Look {
