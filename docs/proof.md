@@ -1,7 +1,7 @@
 # What the assembled app does on this Mac
 
 Measured on 23 December 2026, 02:40 to 05:45, and the four rows from "At rest" on until 08:00, on the M5 (10 cores, 32 GB, macOS 27.3) with the real voice engine. **Nobody has listened**: every
-statement about quality is an automatic score. The microphone was a recording, and the headphones got digital silence. Unity, Blender and other
+statement about quality is an automatic score. The microphone was a recording, and the headphones got digital silence. Other
 programs ran all the time, so the load average stands beside every number. No other voice network ran, except where it says so.
 
 ## Claims and numbers
@@ -28,7 +28,7 @@ programs ran all the time, so the load average stands beside every number. No ot
 | Start to the first sound, when an engine has to be built for it | 1.16 to 1.25 s (4 times), otherwise 0.27 s. The window has an engine 0.9 s after it is shown again | 2 |
 | "Measure again" | 13 s, with new numbers: 61, 62 and 44 % of the time | 2 |
 | Size | 636 MB: 409 for files, 212 for live, 22 for the program, 21 for the library | |
-| The new app | `out/next/Voice Changer.app`, all 24 checks of `check.sh` and `--self-test` pass | |
+| The new app | `out/next/Voice Changer.app` of 06:27: all 24 checks of `check.sh` and `--self-test` passed. Two networks and the library have changed since, so it has to be made again: `check.sh` refuses it now | |
 
 Scores of all three qualities, 48 files each, differences to the engine alone at "Best", file by file:
 

@@ -67,15 +67,18 @@ pub(crate) struct App {
 
 /// Nobody should forget an open microphone, seconds.
 const CHECK: f64 = 60.0;
-/// In the data folder while everything is being deleted. If a start finds it, something was left.
-const DELETING: &str = "deleting";
+/// An empty file in the data folder while everything is being deleted. If a start finds it, something was left. The folder may
+/// have been chosen by hand, so the file has a name that nobody else uses.
+const DELETING: &str = ".deleting-everything";
 
 impl App {
     pub(crate) fn new(cfg: Config, tx: Sender<Msg>, published: Published, meters: Arc<Meters>, launch: Launch) -> Self {
         let created = std::fs::create_dir_all(&cfg.data);
-        if cfg.data.join(DELETING).exists() {
-            delete_all(&cfg.data);
-        }
+        // Once more, and only if the note can go: it must never meet what is recorded after this start.
+        let note = cfg.data.join(DELETING);
+        let asked = note.is_file();
+        let gone = asked && std::fs::remove_file(&note).is_ok() && delete_all(&cfg.data);
+        let _ = std::fs::remove_file(&note);
         let file = Versioned::new(cfg.data.join("settings.json"), settings::VERSION);
         let (saved, recovery) = file.load::<Settings>();
         let saved = sane(saved);
@@ -87,6 +90,9 @@ impl App {
         };
         if let Err(e) = created {
             app.raise(Problem::CannotSave { why: e.into(), folder: app.cfg.data.clone() });
+        }
+        if asked && !gone {
+            app.raise(Problem::NotDeleted(app.cfg.data.clone()));
         }
         if let Some(Recovery::Partly { kept } | Recovery::Backup { kept } | Recovery::Reset { kept }) = recovery {
             app.raise(Problem::SettingsRepaired(kept));
@@ -399,8 +405,11 @@ impl App {
         self.files.shut_down();
         self.clone.iter_mut().for_each(voices::CloneRun::stop);
         if self.erase {
+            // Whatever happens from here on, the next start finishes it before it loads anything.
+            let _ = std::fs::write(self.cfg.data.join(DELETING), "");
             std::mem::take(&mut self.unfinished).wait();
-            return delete_all(&self.cfg.data);
+            delete_all(&self.cfg.data);
+            return;
         }
         self.save_takes(true);
         self.tidy();
@@ -413,19 +422,20 @@ impl App {
     }
 }
 
-/// Only what this app has made: the folder may have been chosen by hand and hold other things.
-fn delete_all(data: &std::path::Path) {
+/// Only what this app has made: the folder may have been chosen by hand and hold other things. Whether nothing is left.
+fn delete_all(data: &std::path::Path) -> bool {
     let ours = |p: &std::path::Path| {
         let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        // Also what an interrupted save has left behind.
-        let file = |n: &str, end: &str| name.starts_with(n) && (name.ends_with(end) || name.ends_with(".tmp"));
-        ["takes", "trash", "sounds", "voices"].contains(&name.as_str()) || file("settings.", ".json") || file("speaker.", ".wav")
+        // What an interrupted save has left behind, see `store::into_place`.
+        let rest = |of: &str| name.strip_prefix(of).and_then(|n| n.strip_suffix(".tmp")).is_some_and(|n| n.len() == 16);
+        ["takes", "trash", "sounds", "voices", live::SPEAKER, "settings.json", "settings.backup.json", "settings.damaged.json", "settings.newer.json"].contains(&&*name)
+            || rest("settings.")
+            || rest("speaker.")
     };
     let left = || std::fs::read_dir(data).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| ours(p)).collect::<Vec<_>>();
     let delete = |p: &std::path::Path| _ = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
-    // Whatever happens from here on, the next start finishes it before it loads anything.
-    let mark = data.join(DELETING);
-    let _ = std::fs::write(&mark, "");
+    let note = data.join(DELETING);
+    let _ = std::fs::write(&note, "");
     // Folders go to the bin first. A conversion that cannot stop at once may still write a file, and a folder that gets
     // one while it is being deleted stays. In a folder that has moved away it cannot. Windows moves no folder with an open
     // file in it, so there it takes more than one try.
@@ -438,11 +448,12 @@ fn delete_all(data: &std::path::Path) {
         }
         delete(&bin);
         if left().is_empty() {
-            let _ = std::fs::remove_file(&mark);
-            return;
+            let _ = std::fs::remove_file(&note);
+            return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    false
 }
 
 /// Settings may come from a damaged or edited file.

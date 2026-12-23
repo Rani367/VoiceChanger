@@ -61,7 +61,8 @@ Write the answers down as you go. "Fine" is an answer.
 
 ### 3. Measure (5 minutes)
 
-1. Quit the app: click its sign beside the clock with the right button, then **Quit**. Close games and calls.
+1. Quit the app: click its sign beside the clock with the right button, then **Quit**. Close games and calls. Plug a laptop in and
+   switch its battery saver off: it slows the PC down, and the app does not measure while it is on.
 2. Start **Measure this PC.cmd** and wait a few minutes. It plays and records nothing. It writes `This PC.txt` beside itself.
 
 - [ ] Keep `This PC.txt`. It is the most important result of the hour. Under "the voice" stands what the app itself found
@@ -147,7 +148,7 @@ of the voices. `.github/workflows/windows-app.yml` does all of it again when it 
 
 | Checked | Result |
 |---|---|
-| Tests | 665 pass, none fails. 53 of them need the real voices and say that they tested nothing there; 2 more compare with a recording of a person and were left out |
+| Tests | 697 pass, none fails. 53 of them need the real voices and say that they tested nothing there; 2 more compare with a recording of a person and were left out |
 | Installer | Installs without a question and without an administrator, brings every library that Windows lacks, replaces a running app, and removes everything but takes and settings |
 | At rest | The app stays in the background without using the processor and without any network connection, by Windows' own record as well, and ends within a second when asked |
 | Pictures | 128 screens drawn there and on the Mac are the same, apart from words that differ on purpose and new blends, which look different every time |

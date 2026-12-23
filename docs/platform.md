@@ -70,7 +70,7 @@ fn main() {
 | Crashes | Our note after a panic, or the system's report | Our note after a panic or an exception. No memory dump: it would contain sound |
 | Folders | `Application Support`, `Logs` and `Caches`, each with `Voice Changer` | `%LOCALAPPDATA%\Voice Changer` |
 
-A thread looks once a second at the permission and at who listens, and passes on changes only.
+A thread looks once a second at the permission, at who listens and whether the computer saves power, and passes on changes only.
 
 **Folders on Windows** differ from `docs/windows.md`, which put settings into the roaming folder. The core
 keeps takes and settings in one folder, and takes are far too large to be copied at every sign-in.
@@ -78,6 +78,7 @@ keeps takes and settings in one folder, and takes are far too large to be copied
 **What the app keeps of the user** is all in the data folder: takes, sounds, own voices with the sentence that was read for them, settings,
 and `speaker.wav`, up to five seconds of the line from the first run, for the engines. No list shows that file, so it goes with its take:
 when the app closes, everything deleted is really deleted. "Delete everything" removes all of it, and the login item. Exported files, logs and the cache stay.
+While it deletes, an empty file `.deleting-everything` lies in the folder. A start that finds it tries once more, takes the file away in any case, and says so if something is still there.
 
 **Logs** hold at most four files of 512 KB. The home folder and the user's name are cut out of every line.
 Who logs must leave out names of devices, voices and files.

@@ -3,7 +3,7 @@
 #   app.sh "out/next/Voice Changer.app" SCRATCH [seconds at rest]
 # The first of the starts has an empty data folder, as on a new computer; the others know the models already.
 set -euo pipefail
-program="$1/Contents/MacOS/voice-changer"; mkdir -p "$2"; scratch="$(cd "$2" && pwd)"; rest="${3:-60}"
+program="$1/Contents/MacOS/voice-changer"; mkdir -p "$2"; scratch="$(cd "$2" && pwd -P)"; rest="${3:-60}"
 export MallocLargeCache=0
 now() { perl -MTime::HiRes=time -e 'printf "%.3f\n", time'; }
 start() {

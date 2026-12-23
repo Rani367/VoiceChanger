@@ -101,6 +101,8 @@ pub enum Problem {
     SettingsRepaired(PathBuf),
     CannotSave { why: FileError, folder: PathBuf },
     TakeUnreadable(PathBuf),
+    /// "Delete everything" has left something in this folder, also at the next start.
+    NotDeleted(PathBuf),
     RecordingFailed(String),
     FileFailed { id: u32, name: String, why: String },
     Saved { name: String, path: PathBuf },
@@ -121,7 +123,7 @@ impl Problem {
             NoVoice | VoiceFailed { .. } | ModelDamaged(_) | Overloaded | TooSlow { .. } | EngineCrashed | FarPitch { .. } => Part::Voice,
             NoVirtualMic | InstallFailed(_) | NotLoaded | NeedsRestart | OtherCable { .. } | Outdated | NobodyListens { .. } | CableIsDefaultOutput(_)
             | OutputFailed(_) | HeadphonesLost(_) | HearNeedsHeadphones { .. } | HearTooLate { .. } | Howl => Part::Output,
-            SettingsRepaired(_) | CannotSave { .. } | TakeUnreadable(_) | RecordingFailed(_) | FileFailed { .. } | Saved { .. } | TakeDeleted(_) | Unusable { .. }
+            SettingsRepaired(_) | CannotSave { .. } | TakeUnreadable(_) | NotDeleted(_) | RecordingFailed(_) | FileFailed { .. } | Saved { .. } | TakeDeleted(_) | Unusable { .. }
             | ShortcutTaken { .. } | CannotDo(_) | Crashed => Part::Other,
         }
     }
@@ -195,6 +197,7 @@ impl Problem {
             SettingsRepaired(_) => "Your settings were damaged and have been repaired".into(),
             CannotSave { .. } => "Your changes cannot be saved".into(),
             TakeUnreadable(_) => "A take cannot be read".into(),
+            NotDeleted(_) => "Not everything could be deleted".into(),
             RecordingFailed(_) => "The recording was not saved".into(),
             FileFailed { name, .. } => format!("{name} was not converted"),
             Saved { name, .. } => format!("Saved {name}"),
@@ -248,6 +251,7 @@ impl Problem {
             SettingsRepaired(_) => "The damaged file was kept.".into(),
             CannotSave { why, .. } => why.to_string(),
             TakeUnreadable(p) => format!("{} was left as it is.", p.display()),
+            NotDeleted(_) => "Something is locked, or another program has it open. Look into the folder and delete what is left.".into(),
             RecordingFailed(why) | FileFailed { why, .. } | Unusable { why, .. } => why.clone(),
             Saved { path, .. } => path.display().to_string(),
             TakeDeleted(_) => String::new(),
@@ -294,7 +298,7 @@ impl Problem {
             HearTooLate { .. } => run("Record", Command::Record(true)),
             Howl => run("Turn on again", Command::HearMyself { on: true, anyway: false }),
             SettingsRepaired(p) | TakeUnreadable(p) => app("Show file", Reveal(p.clone())),
-            CannotSave { folder, .. } => app("Show folder", Reveal(folder.clone())),
+            CannotSave { folder, .. } | NotDeleted(folder) => app("Show folder", Reveal(folder.clone())),
             RecordingFailed(_) => run("Record again", Command::Record(true)),
             FileFailed { id, .. } => run("Try again", Command::RetryFile(*id)),
             Saved { path, .. } => app("Show", Reveal(path.clone())),

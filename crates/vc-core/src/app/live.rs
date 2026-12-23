@@ -292,7 +292,8 @@ fn measure(studio: &dyn Studio, voice: &Arc<Voice>, known: Option<[u32; 3]>, ask
 /// The best one that leaves room for other programs, otherwise the lightest.
 fn best_quality(loads: [u32; 3]) -> Quality {
     let comfortable = (0..3).rev().find(|i| loads[*i] < COMFORTABLE_LOAD);
-    let lightest = (0..3).min_by_key(|i| loads[*i]);
+    // Qualities with the same load are the same engine: that is no reason to call it "Fastest".
+    let lightest = (0..3).rev().min_by_key(|i| loads[*i]);
     QUALITIES[comfortable.or(lightest).unwrap_or(1)]
 }
 
@@ -365,15 +366,18 @@ impl App {
         match q {
             Some(q) => self.state.quality.now = q,
             None => {
-                self.state.quality.loads = None;
+                // What is known counts until the test has looked again. That may take a while: a call, or a computer that saves power.
+                self.set_loads(self.state.quality.loads);
                 self.live.test_at = Some(self.now);
             }
         }
     }
 
     pub(super) fn measure_again(&mut self) {
-        self.state.quality.again = Some(Again::Waiting);
-        self.live.test_at = Some(self.now);
+        // Pressed twice, it is still one test.
+        if self.state.quality.again.replace(Again::Waiting) != Some(Again::Waiting) {
+            self.live.test_at = Some(self.now);
+        }
     }
 
     /// Uses what an earlier start has found out about this computer. The test still comes, once: the studio knows
@@ -393,23 +397,21 @@ impl App {
     /// begins when nothing else is going on, and stops as soon as somebody wants to speak.
     fn step_test(&mut self) {
         let wanted = self.live.running || self.live.preparing.is_some() || self.somebody_waits();
+        // The answer would be about a slower computer, for good. Somebody who asks for it gets it.
+        let slow = self.live.saves_power && self.state.quality.again != Some(Again::Waiting);
         self.state.quality.measuring = false;
         if wanted {
             self.live.test_at = self.live.test_at.map(|t| t.max(self.now + REST));
         }
         if let Some(job) = &self.live.test {
-            if wanted {
+            if wanted || slow {
                 job.cancel();
             } else {
                 self.state.quality.measuring = job.progress() > 0.0;
             }
             return;
         }
-        if wanted || self.running > 0 || self.live.test_at.is_none_or(|t| self.now < t) {
-            return;
-        }
-        // The answer would be about a slower computer, for good. Somebody who asks for it gets it.
-        if self.live.saves_power && self.state.quality.again != Some(Again::Waiting) {
+        if wanted || slow || self.running > 0 || self.live.test_at.is_none_or(|t| self.now < t) {
             return;
         }
         let Some(voice) = self.state.library.voices.first().cloned() else { return };
@@ -786,9 +788,10 @@ impl App {
             // No larger block: stay with the largest one.
             Ok(None) => {
                 let most = cast.spec.step.saturating_sub(1);
+                // A step from the last start may not exist any more, or the one for a computer that saves power. That is no news.
+                let late = self.live.running && self.state.live.step >= cast.spec.step;
                 (self.live.most_steps, self.state.live.step) = (Some(most), most);
-                // A step from the last start may not exist any more. That is no news.
-                if self.live.running {
+                if late {
                     self.too_slow();
                 }
             }
@@ -1226,5 +1229,6 @@ mod tests {
         assert_eq!(best_quality([10, 30, 60]), Quality::Balanced);
         assert_eq!(best_quality([60, 50, 90]), Quality::Balanced);
         assert_eq!(best_quality([70, 95, 150]), Quality::Fastest);
+        assert_eq!((best_quality([80, 63, 63]), best_quality([65; 3])), (Quality::Best, Quality::Best));
     }
 }

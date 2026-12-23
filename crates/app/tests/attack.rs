@@ -5,7 +5,7 @@ use std::sync::{Arc, atomic::Ordering::Relaxed};
 use vc_core::{
     Command, Fact, InstallStep, Permission,
     keys::HotAction,
-    state::{Hear, Silent},
+    state::{Again, Hear, Silent},
     testing::speech,
 };
 use vc_ui::{
@@ -904,18 +904,21 @@ fn measuring_ends_when_it_fails() {
     b.run(1.0);
     b.click("Go to Quality");
     b.run(1.0);
-    b.knobs.fail.store(true, Relaxed);
     b.click("Pick for me");
     b.run(0.3);
     b.finish_jobs();
     b.run(0.5);
-    assert!(b.state().quality.loads.is_none());
-    assert!(!page(&b).contains("Measuring") && !b.sees("Measuring this computer"), "{}", page(&b));
+    let again = |b: &mut Bench, fails| {
+        b.knobs.fail.store(fails, Relaxed);
+        b.click("Measure again");
+        b.run(0.3);
+        b.finish_jobs();
+        b.run(0.5);
+        assert!(!page(b).contains("Measuring again.") && !b.sees("Measuring this computer"), "{}", page(b));
+        b.state().quality.again
+    };
+    assert_eq!(again(&mut b, true), Some(Again::Failed));
     b.rest(6.0);
-    b.knobs.fail.store(false, Relaxed);
-    b.click("Measure again");
-    b.run(0.3);
-    b.finish_jobs();
-    b.run(0.5);
+    assert!(matches!(again(&mut b, false), Some(Again::Done { .. })));
     assert!(b.state().quality.loads.is_some());
 }

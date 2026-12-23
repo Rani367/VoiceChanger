@@ -6,7 +6,7 @@ What is still missing is one run of the test below by a person, and the finished
 
 ## What was measured
 
-**Behind a real game.** 23 December 2026, 07:03, M5, macOS 27.3, load average 12 to 13. Somebody happened to play a Unity game in full screen, Game Mode on, while the test below was tried without its own
+**Behind a real game.** 23 December 2026, 07:03, M5, macOS 27.3, load average 12 to 13. A real game was in full screen, Game Mode on, while the test below was tried without its own
 full screen. The voice ran in an app of its own, as ours does; 5 to 7.5 s for each line, blocks of 80 ms with 80 ms to compute.
 
 | Way | p50 / p95, ms | Missed blocks | Work on fast cores | Role from macOS |

@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering::*}},
     time::Duration,
 };
-use vc_core::{Command::*, Fact, codec, level, state::{Again, Progress}, store::Scratch, testing::{Knobs, ToneStudio, speech}};
+use vc_core::{Command::*, Fact, Problem, codec, level, state::{Again, Progress}, store::Scratch, testing::{Knobs, ToneStudio, speech}};
 use vc_voice::*;
 
 /// A studio with a start-up test of its own, which takes as long as the test wants.
@@ -22,6 +22,8 @@ struct Slow {
     /// Even then it looks whether something is left to do, as the real one does for the networks of files.
     looks: AtomicBool,
     fails: AtomicBool,
+    /// Its engines have all the time that there is: no steps.
+    stepless: AtomicBool,
     begun: AtomicUsize,
     /// Tests that run now.
     runs: AtomicUsize,
@@ -38,7 +40,7 @@ impl Studio for Slow {
         self.tones.live(q)
     }
     fn live_larger(&self, q: Quality, step: usize) -> Result<Option<Box<dyn LiveEngine>>> {
-        self.tones.live_larger(q, step)
+        if self.stepless.load(Relaxed) && step > 0 { Ok(None) } else { self.tones.live_larger(q, step) }
     }
     fn tune(&self, progress: &mut dyn FnMut(f32) -> ControlFlow<()>) -> Result<Option<[f32; 3]>> {
         if self.known.load(Relaxed) {
@@ -273,11 +275,18 @@ fn the_computer_is_measured_again_when_somebody_asks() {
     *studio.newer.lock().unwrap() = Some([0.125, 0.25, 0.375]);
     r.send(Power(false));
     r.until("measuring", |s| s.quality.measuring);
+    // Pressed twice, it is still one test, and not a second one after it.
+    let begun = studio.begun.load(Relaxed);
+    studio.looks.store(true, Relaxed);
+    r.send(MeasureAgain);
+    r.run(0.1);
     studio.endless.store(false, Relaxed);
     r.until("measured", |s| s.quality.again != Some(Again::Waiting));
     assert_eq!(quality(&r), (Quality::Best, Some([13, 25, 38]), Some(Again::Done { other: true })));
-    let begun = studio.begun.load(Relaxed);
+    // The engine that knows the answer comes first. Only then would there be time for another test.
+    r.settle();
     r.run(30.0);
+    r.settle();
     assert_eq!((studio.begun.load(Relaxed), r.state().quality.measuring), (begun, false), "once is enough");
 
     // The same once more, and one that fails.
@@ -356,6 +365,69 @@ fn a_computer_that_saves_power() {
     r.send(MeasureAgain);
     r.until("measured again", |s| matches!(s.quality.again, Some(Again::Done { .. })));
     assert_eq!(studio.begun.load(Relaxed), before + 1);
+}
+
+/// The mode begins in the middle of the start-up test: it stops, or its answer would be about the slower computer.
+#[test]
+fn saving_power_stops_the_test() {
+    let (dir, studio) = (Arc::new(Scratch::new("saver-stops")), Arc::new(Slow::default()));
+    studio.endless.store(true, Relaxed);
+    let mut r = rig(&dir, &studio);
+    r.patient = false;
+    r.until("measuring", |s| s.quality.measuring);
+    r.send(Tell(Fact::SavesPower(true)));
+    r.until("stopped", |s| studio.runs.load(Relaxed) == 0 && !s.quality.measuring);
+    r.run(30.0);
+    assert_eq!((studio.begun.load(Relaxed), r.state().quality.loads, r.state().quality.failed), (1, None, false));
+    studio.endless.store(false, Relaxed);
+    r.send(Tell(Fact::SavesPower(false)));
+    r.until("measured", |s| s.quality.loads.is_some());
+}
+
+/// "Pick for me" while the computer saves power, when no test may run. It forgot what was known, and with it the extra
+/// time that the voice needs then.
+#[test]
+fn picking_the_quality_keeps_what_is_known() {
+    let (dir, studio) = (Arc::new(Scratch::new("saver-pick")), Arc::new(Slow::default()));
+    studio.known.store(true, Relaxed);
+    let mut r = rig(&dir, &studio);
+    r.knobs.elastic.store(true, Relaxed);
+    r.until("known", |s| s.quality.loads.is_some());
+    r.settle();
+    r.say(speech(140.0, 200.0, 0.3, 1));
+    r.go_live(3);
+    let usual = r.state().live.delay_ms.unwrap();
+    r.send(Tell(Fact::SavesPower(true)));
+    r.until("more time", |s| s.live.delay_ms == Some(usual + 40));
+    r.send(SetQuality(Some(Quality::Best)));
+    r.run(1.0);
+    r.send(SetQuality(None));
+    r.run(3.0);
+    let s = r.state();
+    assert_eq!((s.live.delay_ms, s.quality.now, s.quality.loads), (Some(usual + 40), Quality::Balanced, Some([25, 38, 75])));
+}
+
+/// A slow computer has engines without a step. Nothing is missing when power is saved, so nobody hears of it, and nobody
+/// asks for such an engine again and again.
+#[test]
+fn saving_power_without_a_step_is_no_news() {
+    let (dir, studio) = (Arc::new(Scratch::new("saver-stepless")), Arc::new(Slow::default()));
+    [&studio.known, &studio.stepless].into_iter().for_each(|k| k.store(true, Relaxed));
+    let mut r = rig(&dir, &studio);
+    r.until("known", |s| s.quality.loads.is_some());
+    r.settle();
+    r.say(speech(140.0, 200.0, 0.3, 1));
+    r.go_live(3);
+    let (built, usual) = (r.knobs.built.load(Relaxed), r.state().live.delay_ms);
+    for on in [true, false, true] {
+        r.send(Tell(Fact::SavesPower(on)));
+        r.run(3.0);
+        assert!(r.state().notices.is_empty() && r.manual.jobs() == 0, "{:?}", r.state().notices);
+    }
+    assert_eq!((r.knobs.built.load(Relaxed), r.state().live.delay_ms, r.state().live.step), (built, usual, 0));
+    // Blocks that are missing are news, as always.
+    r.sim.set_cost(Box::new(|_| 0.02));
+    r.until("too slow", |s| s.notices.iter().any(|n| matches!(n.problem, Problem::TooSlow { .. })));
 }
 
 /// Engines hear how the user speaks before the first sound: from the line that was read last, cleaned, at this start

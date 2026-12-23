@@ -1,0 +1,66 @@
+# Every test on Macs with an older chip than the developer's. The voices are random numbers or missing here (tools/ml/pc/stand_in.py):
+# the real ones never leave the developer's computer, so the tests that need them say SKIPPED.
+name: mac
+on:
+  push:
+    branches: [main, windows-app]
+    paths: ["crates/**", "Cargo.*", "tools/ml/pc/**", "testdata/public-speech.txt", ".github/workflows/mac.yml"]
+  workflow_dispatch:
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+  ORT_DISABLE_TELEMETRY: 1
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: This Mac
+        run: sw_vers; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; system_profiler SPDisplaysDataType | grep -E 'Chipset|Metal' || true
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Speech, references and a library for the tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/py"
+          "$RUNNER_TEMP/py/bin/pip" install -q numpy==2.5.5 onnx==1.24.0 onnxruntime==1.32.0
+          "$RUNNER_TEMP/py/bin/python" tools/ml/pc/golden.py testdata/golden
+          echo "VC_ONNXRUNTIME=$(find "$RUNNER_TEMP/py" -name 'libonnxruntime.1*.dylib' | head -1)" >> "$GITHUB_ENV"
+          grep -v '^#' testdata/public-speech.txt | while read -r sha dest url; do
+            mkdir -p "$(dirname "$dest")"
+            curl -sSfL --retry 4 -o "$dest" "$url"
+            [ "$sha" = None ] || echo "$sha  $dest" | shasum -a 256 --status -c - || { echo "wrong content: $dest"; exit 1; }
+          done
+      - name: Build the tests
+        run: cargo test --workspace --profile ci --no-run
+      - name: Every test of the workspace
+        timeout-minutes: 75
+        run: |
+          mkdir -p out
+          # Two tests compare with vectors that hold a recording of a person and stay on the developer's computer.
+          set +e
+          cargo test --workspace --profile ci --no-fail-fast -- --show-output --skip spectra_match_the_networks_own --skip silence_gate_matches_the_reference > out/tests.txt 2>&1
+          code=$?
+          grep -E '^(test result|error|thread )|FAILED|over 60' out/tests.txt
+          {
+            echo "### Tests on ${{ matrix.os }}"
+            awk '/^test result/ { p += $4; f += $6 } END { print p " passed, " f " failed" }' out/tests.txt
+            echo "of the passed ones, $(grep -c SKIPPED out/tests.txt) said that they could not test anything here"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $code
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: tests-${{ matrix.os }}
+          path: out/tests.txt

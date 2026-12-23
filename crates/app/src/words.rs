@@ -250,7 +250,7 @@ pub fn choice(s: &State) -> (&'static str, String) {
     let line = match q.loads {
         _ if !q.automatic => "Picked by you.",
         None if q.failed => "This computer could not be measured.",
-        None if !q.measuring => "This computer is measured as soon as it has a quiet moment.",
+        None if !q.measuring => "This computer is measured as soon as it has a quiet moment and does not save power.",
         _ => "Picked for this computer, so that other programs have room.",
     };
     let news = match q.again.filter(|_| q.automatic) {
@@ -427,7 +427,7 @@ pub(crate) mod tests {
             MicNotAsked, MicDenied, MicDead(n()), NoMicrophone, MicBusy(n()), MicIsOurs, BluetoothMic { name: n(), better: None }, MicLost { name: n(), using: Some(n()) }, TooQuiet, Clipping, Noisy, NoVoice,
             VoiceFailed { voice: VoiceId("a".into()), name: n(), why: w() }, ModelDamaged("a.onnx".into()), Overloaded, TooSlow { lighter: None }, EngineCrashed, FarPitch { semitones: 13.0 }, NoVirtualMic,
             InstallFailed(w()), NotLoaded, NeedsRestart, OtherCable { name: n(), uid: n() }, Outdated, NobodyListens { name: n() }, CableIsDefaultOutput(n()), OutputFailed(w()), HeadphonesLost(n()),
-            HearNeedsHeadphones { name: n(), uid: n() }, HearTooLate { ms: 140 }, Howl, SettingsRepaired(file()), TakeUnreadable(file()), RecordingFailed(w()), FileFailed { id: 1, name: n(), why: w() },
+            HearNeedsHeadphones { name: n(), uid: n() }, HearTooLate { ms: 140 }, Howl, SettingsRepaired(file()), TakeUnreadable(file()), NotDeleted(file()), RecordingFailed(w()), FileFailed { id: 1, name: n(), why: w() },
             Saved { name: n(), path: file() }, Unusable { name: n(), why: w() }, ShortcutTaken { with: "Mute".into() }, Crashed, CannotDo("Record yourself once to hear voices".into()),
         ];
         for p in all {

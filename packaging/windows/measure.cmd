@@ -21,15 +21,16 @@ rem Without the lines that only show how far it is.
 "%~dp0tools\voice-test.exe" --test 2>&1 | findstr /v /c:"%%, load">> "%REPORT%"
 echo.>> "%REPORT%"
 echo == the graphics card ==>> "%REPORT%"
+rem The end codes stand last in their lines: a single digit in front of ">>" would say where to write, and vanish.
 "%~dp0tools\graphics-test.exe" --nocapture --test-threads 1 --include-ignored how_long the_graph the_engine the_file>> "%REPORT%" 2>&1
-echo end code %ERRORLEVEL%>> "%REPORT%"
+>> "%REPORT%" echo end code %ERRORLEVEL%
 echo.>> "%REPORT%"
 echo == sound devices ==>> "%REPORT%"
 "%~dp0tools\sound-test.exe" devices>> "%REPORT%" 2>&1
 echo.>> "%REPORT%"
 echo == the cable, if there is one ==>> "%REPORT%"
 "%~dp0tools\sound-test.exe" cable 10>> "%REPORT%" 2>&1
-echo end code %ERRORLEVEL%>> "%REPORT%"
+>> "%REPORT%" echo end code %ERRORLEVEL%
 type "%REPORT%"
 echo.
 echo Written to "%REPORT%".

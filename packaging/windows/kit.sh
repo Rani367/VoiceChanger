@@ -53,6 +53,7 @@ if [ -n "$tools" ]; then
 fi
 windows_lines "$root/docs/windows-first-hour.md" > "$stage/kit/Read me first.txt"
 
+mkdir -p "$root/out"
 rm -rf "${kit:?}"
 mv "$stage/kit" "$kit"
 echo "made \"$kit\", $(du -sh "$kit" | cut -f1 | tr -d ' '):"

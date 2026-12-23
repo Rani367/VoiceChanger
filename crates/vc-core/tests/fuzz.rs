@@ -146,7 +146,7 @@ impl Fuzz {
         let (talk, bad, pad) = (path("talk.wav"), path("bad.mp3"), path("pad.wav"));
         let (a, b) = (self.coin(), self.coin());
         let x = self.rng.uniform() as f32;
-        Some(match self.below(69) {
+        Some(match self.below(70) {
             0..=6 => Choose(voice(i)),
             7..=11 => Power(true),
             12..=13 => Power(false),
@@ -202,6 +202,7 @@ impl Fuzz {
             65 => SetWay(if a { Way::Natural } else { Way::AsLive }),
             66 => Tell(Fact::InSight(a)),
             67 => MeasureAgain,
+            68 => Tell(Fact::SavesPower(a)),
             _ => {
                 let n = s.notices.get(i % s.notices.len().max(1))?.id;
                 if a { Fix(n) } else { Dismiss(n) }
@@ -212,7 +213,7 @@ impl Fuzz {
     /// A random thing that happens to the user.
     fn event(&mut self) {
         let sim = self.r.sim.clone();
-        match self.below(17) {
+        match self.below(18) {
             0..=2 => {
                 let (i, uid) = [(0, MIC), (1, USB), (2, PHONES)][self.below(3)];
                 self.plugged[i] = !self.plugged[i];
@@ -273,6 +274,28 @@ impl Fuzz {
             15 => {
                 let c = [None, None, Some(CABLE.to_owned())][self.below(3)].clone();
                 self.send(UseCable(c));
+            }
+            16 => {
+                self.send(Tell(Fact::InSight(false)));
+                (0..30).for_each(|_| self.step());
+                // Long enough for the engines to go, or almost.
+                let seconds = 176 + self.below(12);
+                // Whoever still reads a line or records something now needs the microphone for longer.
+                let nobody = |s: &State| !s.live.on && s.recording.is_none() && s.reading.is_none() && !s.checking;
+                let alone = seconds > 182 && nobody(&self.r.state());
+                for _ in 0..seconds {
+                    self.r.manual.step();
+                    let recording = self.r.state().recording.is_some();
+                    while self.jobs.run_one(&mut self.rng, recording).is_some() {}
+                    self.r.sim.sleep(std::time::Duration::from_secs(1));
+                }
+                // The steps were too long to compare the sound with the state.
+                self.r.forget();
+                self.cable.lock().unwrap().clear();
+                (self.heard_before, self.steady) = (self.r.listened.load(Relaxed), Steady::default());
+                self.r.say(if self.speaks { speech(140.0, 200.0, 0.2, 9) } else { Vec::new() });
+                assert!(!alone || self.r.knobs.live.load(Relaxed) == 0, "an engine is kept for nobody");
+                self.note("away for three minutes");
             }
             _ => {
                 let (p, ms) = (0.1 * self.rng.uniform(), self.rng.uniform() * 0.1);

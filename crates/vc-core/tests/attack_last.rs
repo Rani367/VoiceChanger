@@ -6,13 +6,15 @@ mod common;
 use common::*;
 use std::{
     path::Path,
-    sync::{Arc, atomic::Ordering::*},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::*},
+    },
 };
 use vc_audio::{Backend, sim::Rng};
 use vc_core::{
     Command::{self, *},
-    Problem,
-    codec, level,
+    Core, Problem, Work, codec, level,
     state::{Progress, Silent, TakeId},
     store::Scratch,
     testing::{ToneStudio, speech},
@@ -299,14 +301,172 @@ fn deleting_everything_is_finished_at_the_next_start() {
     let dir = r.dir.clone();
     assert!(!r.state().first_run && dir.path().join("settings.json").exists());
     drop(r);
-    std::fs::write(dir.path().join("deleting"), "").unwrap();
+    std::fs::write(dir.path().join(NOTE), "").unwrap();
     std::fs::write(dir.path().join("letter.txt"), "not ours").unwrap();
     let mut r = Rig::bare(dir.clone(), ToneStudio::default());
     r.settle();
     let s = r.state();
     assert!(s.first_run && s.takes.is_empty() && s.notices.is_empty(), "{} takes, {:?}", s.takes.len(), s.notices);
     let there = |name: &str| dir.path().join(name).exists();
-    assert!(there("letter.txt") && !there("speaker.wav") && !there("deleting") && std::fs::read_dir(dir.path().join("takes")).into_iter().flatten().count() == 0);
+    assert!(there("letter.txt") && !there("speaker.wav") && !there(NOTE) && std::fs::read_dir(dir.path().join("takes")).into_iter().flatten().count() == 0);
+}
+
+/// Puts a file there that cannot be deleted: on Windows another program has it open as long as the answer lives, on a Mac its
+/// folder is locked.
+fn hold(folder: &Path) -> Vec<std::fs::File> {
+    let folder = folder.join("held");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("x.wav"), "mine").unwrap();
+    #[cfg(windows)]
+    return vec![std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 1).open(folder.join("x.wav")).unwrap()];
+    #[cfg(unix)]
+    {
+        lock(&folder, true);
+        Vec::new()
+    }
+}
+
+#[cfg(unix)]
+fn lock(folder: &Path, on: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(if on { 0o500 } else { 0o700 })).unwrap();
+}
+
+/// Every file and folder below this one.
+fn below(folder: &Path) -> Vec<std::path::PathBuf> {
+    let here: Vec<_> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    here.iter().flat_map(|p| below(p)).chain(here.iter().cloned()).collect()
+}
+
+/// What the app leaves in the data folder while it deletes everything.
+const NOTE: &str = ".deleting-everything";
+
+/// Somebody asked once for everything to go, and one file could not. What they record afterwards was never meant.
+#[test]
+fn deleting_everything_ends_with_the_next_start() {
+    let mut r = Rig::new();
+    welcome(&mut r);
+    let held = hold(&r.data("takes"));
+    r.send(Erase);
+    r.run(0.1);
+    r.manual.quit();
+    let dir = r.dir.clone();
+    drop(r);
+    assert!(dir.path().join(NOTE).exists());
+    // Still in the way at the next start, and nobody is told that it is gone.
+    let mut r = Rig::bare(dir, ToneStudio::default());
+    r.settle();
+    assert!(r.state().first_run && r.state().takes.is_empty());
+    assert!(r.notice(|p| *p == Problem::NotDeleted(r.dir.path().into())).is_some());
+    welcome(&mut r);
+    let r = restart(r);
+    #[cfg(unix)]
+    below(r.dir.path()).iter().filter(|p| p.ends_with("held")).for_each(|p| lock(p, false));
+    drop(held);
+    let r = restart(r);
+    assert_eq!(r.state().takes.len(), 1, "a recording was deleted that nobody wanted to delete");
+    assert_eq!(r.notice(|p| matches!(p, Problem::NotDeleted(_))), None, "it is told once");
+}
+
+/// A note that cannot go would meet every recording that is made later.
+#[cfg(unix)]
+#[test]
+fn a_note_that_stays_deletes_nothing() {
+    let mut r = Rig::new();
+    welcome(&mut r);
+    let dir = r.dir.clone();
+    r.manual.quit();
+    drop(r);
+    std::fs::write(dir.path().join(NOTE), "").unwrap();
+    lock(dir.path(), true);
+    let mut r = Rig::bare(dir.clone(), ToneStudio::default());
+    r.settle();
+    let (takes, told) = (r.state().takes.len(), r.notice(|p| matches!(p, Problem::NotDeleted(_))));
+    lock(dir.path(), false);
+    assert!(takes == 1 && told.is_some(), "{takes} takes, {told:?}");
+}
+
+/// The user may have chosen a folder with things of their own, also with names like ours.
+#[test]
+fn deleting_everything_spares_what_is_not_ours() {
+    let mut r = Rig::new();
+    welcome(&mut r);
+    let mine = ["deleting", "speaker.interview.wav", "speaker.old.tmp", "settings.work.json", "settings.old.tmp", "takes.wav"];
+    for name in mine {
+        std::fs::write(r.data(name), "mine").unwrap();
+    }
+    let ours = ["settings.0123456789abcdef.tmp", "settings.damaged.json", "settings.newer.json", "speaker.0123456789abcdef.tmp"];
+    for name in ours {
+        std::fs::write(r.data(name), "a rest").unwrap();
+    }
+    let mut r = restart(r);
+    assert_eq!(r.state().takes.len(), 1, "a file of the user deleted the recordings");
+    std::fs::remove_file(r.data("deleting")).unwrap();
+    std::fs::create_dir(r.data("deleting")).unwrap();
+    std::fs::create_dir(r.data(NOTE)).unwrap();
+    r = restart(r);
+    assert_eq!(r.state().takes.len(), 1, "a folder of the user deleted the recordings");
+    r.send(Erase);
+    r.run(0.1);
+    r.manual.quit();
+    let mut left: Vec<_> = below(r.dir.path()).iter().map(|p| p.file_name().unwrap().to_str().unwrap().to_owned()).collect();
+    left.sort();
+    let mut all: Vec<_> = mine.iter().chain([&NOTE]).map(|n| n.to_string()).collect();
+    all.sort();
+    assert_eq!(left, all);
+}
+
+/// Folders of ours that lead somewhere else, and links among the takes: the link goes, what is behind it stays.
+#[cfg(unix)]
+#[test]
+fn deleting_everything_does_not_follow_links() {
+    use std::os::unix::fs::symlink;
+    let elsewhere = Scratch::new("elsewhere");
+    for name in ["sounds", "voices", "trash", "music"] {
+        std::fs::create_dir(elsewhere.path().join(name)).unwrap();
+        std::fs::write(elsewhere.path().join(name).join("mine.wav"), "mine").unwrap();
+    }
+    let mut r = Rig::new();
+    let id = welcome(&mut r);
+    for name in ["sounds", "voices", "trash"] {
+        symlink(elsewhere.path().join(name), r.data(name)).unwrap();
+    }
+    symlink(elsewhere.path().join("music"), r.data("takes").join(&id.0).join("music")).unwrap();
+    symlink(elsewhere.path().join("nowhere"), r.data("speaker.0123456789abcdef.tmp")).unwrap();
+    r.send(Erase);
+    r.run(0.1);
+    r.manual.quit();
+    assert_eq!(below(r.dir.path()), [""; 0].map(std::path::PathBuf::from));
+    assert_eq!(below(elsewhere.path()).len(), 8);
+}
+
+/// The program may be stopped while it waits for a slow disk, before it has deleted anything. The next start must know.
+#[test]
+fn a_wish_to_delete_is_noted_at_once() {
+    let (dir, slow, noted) = (Arc::new(Scratch::new("slow")), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (note, is_slow, found) = (dir.path().join(NOTE), slow.clone(), noted.clone());
+    let jobs = move |name: &str, _: bool, work: Work| {
+        let (waits, note, found) = (name == "save" && is_slow.load(Relaxed), note.clone(), found.clone());
+        std::thread::spawn(move || {
+            for _ in (0..200).take_while(|_| waits && !found.load(Relaxed)) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                found.fetch_or(note.exists(), Relaxed);
+            }
+            work()
+        });
+    };
+    let studio = ToneStudio::default();
+    let knobs = studio.knobs.clone();
+    let mut r = Rig::with(dir, Arc::new(studio), knobs, |sim| Arc::new(sim), |cfg| Core::manual_with(cfg, Box::new(jobs)));
+    r.settle();
+    r.patient = false;
+    slow.store(true, Relaxed);
+    r.send(FinishFirstRun);
+    r.run(0.7);
+    r.send(Erase);
+    r.manual.quit();
+    assert!(noted.load(Relaxed));
+    assert_eq!(below(r.dir.path()), [""; 0].map(std::path::PathBuf::from));
 }
 
 /// The first take has not arrived, and the app ends without a goodbye: what the user reads again is asked for again, and

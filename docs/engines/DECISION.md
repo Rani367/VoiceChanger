@@ -108,7 +108,7 @@ RVC's training data is probably the VCTK corpus, so its "unseen" is not certain.
 
 ## 3. Speed
 
-**The brief's "nothing else is running" was not true.** Rust builds, model fitting, Blender and Unity kept 6 to 10 of the 10 cores busy for the whole session. I watched for a quiet spell for 40 minutes and none came. **There is no idle-machine timing here.** Calm figures are the authors'.
+**The brief's "nothing else is running" was not true.** Rust builds, model fitting and other programs kept 6 to 10 of the 10 cores busy for the whole session. I watched for a quiet spell for 40 minutes and none came. **There is no idle-machine timing here.** Calm figures are the authors'.
 
 ### Paced at the real block rate, 1 thread, 40 s, other jobs using 6 to 10 cores (ms: p50 / p95 / p99 / max)
 

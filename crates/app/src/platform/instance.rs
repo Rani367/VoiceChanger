@@ -28,8 +28,9 @@ pub fn ends() {
     ENDS.store(true, Relaxed);
 }
 
-/// Names the app that works with this data folder.
+/// Names the app that works with this data folder, however its path is written.
 fn key(data: &Path) -> String {
+    let data = data.canonicalize().unwrap_or(data.into());
     let hash = data.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
     format!("{ID}-{hash:x}")
 }
@@ -165,6 +166,40 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "a quiet start says nothing");
         // Another data folder is another app.
         assert!(matches!(claim(&t.0.join("other"), &[], false), Claim::First(Some(_))));
+    }
+
+    /// Two copies would empty each other's bin and overwrite each other's settings.
+    #[test]
+    fn the_same_folder_under_another_name_is_the_same_app() {
+        let t = Temp::new("names");
+        std::fs::create_dir(t.0.join("a")).unwrap();
+        let Claim::First(Some(l)) = claim(&t.0, &[], false) else { panic!("not the first") };
+        listen(l, |_| ());
+        assert!(matches!(claim(&t.0.join("a/.."), &[], true), Claim::Second));
+    }
+
+    /// Whoever cannot lock is not kept waiting, and still finds the first one.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_locked() {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, file) in [("without a lock", false), ("with the lock of somebody else", true)] {
+            let t = Temp::new(name);
+            let mode = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+            if file {
+                std::fs::write(t.0.join(".in-use"), "").unwrap();
+                mode(&t.0.join(".in-use"), 0o000);
+            }
+            mode(&t.0, 0o500);
+            let started = Instant::now();
+            let first = claim(&t.0, &[], false);
+            let took = started.elapsed();
+            mode(&t.0, 0o700);
+            let Claim::First(Some(l)) = first else { panic!("{name}: not the first") };
+            assert!(took < Duration::from_millis(500), "{name}: {took:?}");
+            listen(l, |_| ());
+            assert!(matches!(claim(&t.0, &[], false), Claim::Second), "{name}");
+        }
     }
 
     #[cfg(unix)]
