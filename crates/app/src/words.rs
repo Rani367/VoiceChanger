@@ -10,6 +10,11 @@ use vc_core::{
 };
 use vc_voice::{Kind, PitchRange, Presents, Quality, VoiceId};
 
+/// "Woman", "Deep man": what kind of voice it is, if it is one of the best.
+pub fn label_of<'a>(s: &'a State, id: &VoiceId) -> Option<&'a str> {
+    s.library.best.iter().find(|b| b.voice == *id).map(|b| b.label.as_str())
+}
+
 pub fn name_of(s: &State, id: &VoiceId) -> String {
     s.library.voices.iter().find(|v| v.info.id == *id).map_or_else(|| "this voice".into(), |v| v.info.name.clone())
 }
@@ -265,8 +270,8 @@ pub fn choice(s: &State) -> (&'static str, String) {
 }
 pub fn cleanup(c: Cleanup) -> (&'static str, &'static str) {
     match c {
-        Cleanup::Off => ("Off", "Others hear the room as it is."),
-        Cleanup::Pauses => ("Pauses", "Quiet between your words."),
+        Cleanup::Off => ("Off", "Noise stays under your words and stops when you do."),
+        Cleanup::Pauses => ("Pauses", "Quiet in the short gaps between your words, too."),
         Cleanup::Normal => ("Normal", "Noise goes even while you speak."),
         Cleanup::Strong => ("Strong", "For loud rooms. Costs a little of the voice."),
     }

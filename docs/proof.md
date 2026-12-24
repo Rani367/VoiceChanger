@@ -75,6 +75,87 @@ found; a copy at -30 dB would have been found live, and one at -20 dB in every f
 
 Three tests depended on the speed of the computer (`conversions_take_turns`, `many_voices_at_once`, `record_then_hear_it_in_another_voice`) and no longer do.
 
+## Quiet while nobody speaks
+
+Night of 23 December 2026, M5, "Best". Until then the engine made voice-like sounds of everything it heard in a pause, as loud as the voice, and "Remove noise" only shortened them.
+Now `vc_dsp::guard` lets an answer pass only where somebody spoke, whatever the setting says. **Nobody has listened to it, and nobody has typed beside a real microphone.**
+
+The whole graph ran with the real networks, as fast as it could, so no block was late. The first row and one like the second were also played to the whole core in real time (load average 2 to 4, no block missing), with 6 bursts and none.
+The noises are synthetic (two kinds of keys, mouse clicks, breath, sniffing, knocks, a creaking chair, rustling, a fan, coughs, lips), or breaths and mouth noises cut from the pauses of 34 recordings (0.13 s each on average), or the sounds
+of macOS. Six seconds of each kind, 78 s in every row, with speech of Antoni or Blake in between. "Audible" is above -50 dBFS; speech is at -12.
+
+| "Remove noise" | Loudest noise against loud speech | Bursts in 78 s | Audible, % of the time |
+|---|---|---|---|
+| Off | -2 dB | 62, **now 8** | 82, **now 6** |
+| Off | -14 dB | 31, **now 3** | 88, **now 2** |
+| Off | -26 dB | 23, **now 0** | 95, **now 0** |
+| Pauses | -2, -14 dB | 46 and 46, **now 8 and 3** | 53 and 52, **now 6 and 2** |
+| Normal | -2, -14 dB | 50 and 49, **now 6 and 1** | 45 and 36, **now 4 and 0.3** |
+| Strong | -2, -14 dB | 49 and 42, **now 8 and 1** | 41 and 26, **now 4 and 0.3** |
+
+- **What still comes through**, as strange as before: breath or a sniff as loud as speech, for it cannot be told from a whisper; a chair that creaks loudly; a hard knock on something that rings; tones like the system's own sounds; and with "Normal" and "Strong" a fan
+  as loud as speech, for one or two seconds after it starts. Keys, clicks, rustling, coughs, lips and the recorded breaths: nothing in any of the ten runs.
+  In 784 s of other noises of the same kinds, half of them beside a fan, a hiss or a hum, the guard was open for 2 % of the time with "Off" and for 0.7 % with "Normal". The thresholds were set with such synthetic noises, so a real room may differ.
+- **Typing.** A minute of it, 8 dB below speech, "Off": audible for 94 % of the time, now 3 % in 7 bursts. Between two sentences, 0.3 s away from the words: 54 to 73 %, now 2 to 11 %. Under the words it is converted as before; they lose under 1 %.
+- **Speech.** 8 recordings x 4 voices (Granite, Tempo, Prairie, Solstice), differences to the same graph without the guard, file by file:
+
+  | "Remove noise" | mos | mos with the same inaudible room (-72 dBFS) in both | ovrl | similarity | words changed, % |
+  |---|---|---|---|---|---|
+  | Off | 4.32 (-0.04 ± 0.01) | -0.02 ± 0.01 | 3.35 (+0.03 ± 0.01) | 0.66 (0.00) | 13.7 (+0.1 ± 0.6) |
+  | Normal | 4.39 (-0.01 ± 0.01) | 0.00 ± 0.01 | 3.36 (+0.02 ± 0.01) | 0.66 (0.00) | 14.7 (+0.5 ± 0.3) |
+
+  The scorer dislikes digital silence between sentences. With "Off" half of the loss is only that. A hard cut instead of the fade cost twice as much.
+- **Single words** from eight voices of macOS ("yes", "mh", "six", "shoes", "fish", "strength"..., 168 in all) lose 1 % of their sound at "Best" and 4 % at "Fastest", and none is lost. Laughter, humming and singing, all synthetic: 0 to 3 %. What comes before the first pitch is known 0.15 s ahead
+  at "Best" and 0.07 s at "Fastest"; a longer first consonant loses its beginning.
+- **Whispering** is heard, but begins late: 0.1 to 0.2 s of the first words are lost, because only a third of a second of it is more than a breath. Whispered sentences lose 5 % with "Off" and 7 % with "Normal" (six recordings turned into whispers),
+  single whispered words a third. The whispering voice of macOS is mostly lost with "Normal": the noise removal takes it for noise before anything else can hear it.
+- **After Start and after a pause it behaves the same.** Noise in the first 5 s after Start, and after a minute of quiet: 0 % audible, before 79 and 93 %. The first words after them lose 0 and 1 of 272 loud frames. They used to come 4 to 5 dB too loud, because the
+  automatic loudness followed the babble; now they are within 0.5 dB, and within 2 dB after a minute of typing.
+- It costs 11 µs per 10 ms and no delay. "Speak as me", the soundboard and natural files do not pass through it; files "like my live voice" do.
+
+### Attacked, 24 December
+
+By somebody else, with other sounds and the real networks, at "Best" and "Off" unless it says so. "Lost" is the share of loud 10 ms pieces of speech for which the guard was shut. **Nobody has listened to this either.**
+
+| Speech | Lost, % |
+|---|---|
+| Ten recordings, 12 s each | 1.2, at "Fastest" 1.8. The worst, Deepak, 10: soft noise without a pitch between his words |
+| The microphone 20 / 35 / 45 dB too quiet | 1.0 / 1.4 / 8.6. With "Normal", 35 dB too quiet: 8.7, where the noise removal took the softest consonants before |
+| 30 dB too loud and clipped | 0.9 |
+| Under typing 12 and 4 dB below speech, and 2 dB above | 0.8, 1.4, 2.8 |
+| Under music 15, 8 and 2 dB below | 0.5, 0, 0 |
+| Under a fan 15 and 6 dB below | 1.3, 2.3 |
+| Voices made lower and higher: speed x 0.55, 0.7, 1.5, 1.9 | 5.3, 2.3, 0.7, 0.2 |
+| "No!", "Yep.", "Go go go!", "Hey!", "Ha ha ha ha!" and others, said fast by four voices of macOS | 2.2: only "Shh" is lost. At "Fastest" 3.0 |
+| Exact zeros between the words, as a noise remover before the app gives them | 1.7, fast words 2.1 |
+| After 3 minutes of a quiet room, a minute of typing | 0, 0 |
+| After 3 minutes of exact zeros, a minute beside a fan | the first 0.1 s |
+
+- **Recorded noises.** 32 sounds that come with macOS (typewriters, a motorcycle, a dog, rain, a train, a shutter...), which had no part in setting the thresholds. 16 dB below speech: audible for 78 % of the time without the guard, **now 1 %**.
+  4 dB below: 81 %, **now 16 %**; with "Normal" 58 %, now 4 %. What is left are typewriters, a motorcycle, a fire, bells, a bark and electronic tones as loud as speech. **Music opens the guard:** 32 to 98 % of the time when it is 15 dB below speech, nearly always when it is louder.
+- **More and less delay while somebody speaks, another voice, "Speak as me" in the middle of a word, mute:** the guard shuts at the same moments as without them (two recordings). After an exchange of engines, or a start in the middle of a word, a consonant of up to 0.2 s
+  that belongs to the word before the exchange is lost, because the new guard has not heard its vowel.
+- **On the audio thread**, at the pace of a microphone with the real engine: no allocation, 0.12 ms for 10 ms with the guard and 0.11 without, 0.18 at most, no block missing in 13 s.
+
+Found on the way, each with a test. All but the one for damaged files were seen to fail first:
+
+| Fault | Now |
+|---|---|
+| Scrolling stopped at both ends: a swipe that came while the list still rolled was taken for its momentum. Fixed the day before; `every_device_comes_back_from_both_ends` moves by 0 pixels with the old code | every list in the app goes back at once, in both window sizes, with a trackpad, a wheel and a mouse that sends only pixels (`everything_scrolls_back_from_its_ends`) |
+| A list that was pulled past its edge stayed there if the pointer left it, or the window, before the fingers were lifted (a mouse with a touch surface) | the end of a movement reaches the list it began on |
+| Below "Yours" the cards jumped by 97 pixels when a heart began a new row | a list that is told its height does not scroll by itself |
+| Back from the whole library, F, P and I meant the voice where the arrows had been there, which could not be seen | they mean the chosen voice |
+| With damaged voice files the app offered all voices and not the best ones | the same page as ever |
+| `game_mode.rs` failed when the tests ran with `nice` | it counts with that |
+
+Settings written before there were best voices open without a complaint and with everything in them.
+
+Every test of the workspace ran once: 740 passed and 1 failed, the last row above, which passes now. 10 are ignored as always: they need a graphics processor for computing or half an hour, or are only examples in the documentation.
+Clippy has nothing to say. For Windows everything passes the type check; nothing ran there.
+
+The packed app, built at 02:48: all 25 checks of `check.sh` and `--self-test` passed. Started twice without a window on an empty data folder, 45 and 10 s: no network connection in 110 looks, 121 and 131 MB, and it quit with 0 when it was asked to.
+The whole core in real time with the synthetic noises 14 dB below Blake's speech, "Off": nothing heard in them, no block missing (load average 1 to 2).
+
 ## Not tested
 
 - **Listening.** No person has heard any of this, and no real microphone, room or headset was used.
@@ -98,6 +179,7 @@ export PROVE=$PWD/target/release/examples/prove MallocLargeCache=0 ORT_DISABLE_T
 .venv/bin/python proof/scores.py run OUT best Antoni Butter       # 71 s for each recording; then: cut OUT, score.py OUT --json X, diff A.json X
 .venv/bin/python proof/first.py LINE.wav OUT                      # the first run
 .venv/bin/python proof/soak.py run OUT 20                         # then: read OUT 20
+.venv/bin/python proof/noises.py make OUT -14 off Blake; $PROVE OUT/script.txt OUT; .venv/bin/python proof/noises.py read OUT
 proof/app.sh "../../out/next/Voice Changer.app" SCRATCH           # start, memory and processor of the packed app
 ```
 

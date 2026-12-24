@@ -355,7 +355,7 @@ impl View {
             _ => false,
         };
         if free && !cx.covered {
-            let cards = if place == Place::Voices { rect(Stage::width(ui.size.x) - 6.0, top + 90.0, ui.size.x, ui.size.y) } else { Rect::default() };
+            let cards = if place == Place::Voices { rect(Stage::width(ui.size.x) - 6.0, top + Voices::ceiling(cx.state), ui.size.x, ui.size.y) } else { Rect::default() };
             let floor = if place == Place::Voices { vec2((Stage::width(ui.size.x) + ui.size.x) * 0.5, ui.size.y - 26.0) } else { vec2(ui.size.x * 0.5, dock.y - 16.0) };
             self.drop.ui(ui, cx, &self.stage.homes, cards, floor)
         }

@@ -68,6 +68,10 @@ impl Button {
         self.key = Some(key.mix(1));
         self
     }
+    /// The id to pass to [`Ui::set_focus`] from the same parent, for a button with this key.
+    pub fn id(ui: &Ui, key: impl crate::ui::Key) -> Id {
+        ui.id(key.mix(1) as usize)
+    }
     pub fn wide(mut self) -> Self {
         self.wide = true;
         self

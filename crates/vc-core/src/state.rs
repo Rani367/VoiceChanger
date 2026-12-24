@@ -12,7 +12,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{ops::Deref, path::PathBuf, sync::Arc};
 use vc_audio::Transport;
-use vc_voice::{PitchRange, Quality, Voice, VoiceId};
+use vc_voice::{Best, PitchRange, Quality, Voice, VoiceId};
 
 /// A list that costs nothing to copy or compare: two lists are equal when they are the same one.
 pub struct List<T>(Arc<[T]>);
@@ -324,7 +324,11 @@ pub struct Library {
     pub favourites: List<VoiceId>,
     /// Newest first.
     pub recents: List<VoiceId>,
-    /// Six voices for the first listening.
+    /// The best voice of a few kinds. Empty if nobody has chosen any: then there is only the whole library.
+    pub best: List<Best>,
+    /// The user has opened the whole library instead of the best voices and their own.
+    pub all: bool,
+    /// Voices for the first listening, the closest to the user first: the best ones, or six others.
     pub starters: List<VoiceId>,
     /// The take that previews play. `None`: there is nothing to hear yet.
     pub sample: Option<TakeId>,

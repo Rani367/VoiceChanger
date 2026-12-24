@@ -333,6 +333,161 @@ fn searching_filtering_and_ordering() {
     assert_eq!(&b.state().library.shown[..], &[b.voice("Odile")]);
 }
 
+/// The voices that come with the app, in a window of this size.
+fn library(w: f32, h: f32) -> Bench {
+    Bench::cast(w, h, 1.0, ShowStudio::library(), ALL)
+}
+/// The accessible name that begins like this.
+fn named(b: &Bench, start: &str) -> String {
+    b.names().into_iter().find(|n| n.starts_with(start)).unwrap_or_else(|| panic!("no {start}: {:?}", b.names()))
+}
+fn chosen(b: &Bench) -> Option<vc_voice::VoiceId> {
+    b.state().sound.as_ref().map(|s| s.voice.clone())
+}
+
+/// One click for the best voice of a kind. The whole library is one more click away, and what was chosen there is found again.
+#[test]
+fn the_best_voices_come_first() {
+    let mut b = library(1180.0, 760.0);
+    let best = b.state().library.best.clone();
+    assert!(best.len() > 3 && b.sees("Best voices") && !b.sees("Search voices") && !b.sees("Yours"));
+    b.click(&named(&b, "Woman: "));
+    b.run(0.2);
+    assert_eq!(chosen(&b).as_ref(), Some(&best[0].voice));
+    b.click(&named(&b, "Man: "));
+    b.run(1.0);
+    assert_eq!(chosen(&b).as_ref(), Some(&best[1].voice));
+    assert!(!b.sees("Yours"), "everything that was used is there already");
+
+    b.click("All 114 voices");
+    b.run(1.0);
+    assert!(b.sees("Search voices") && !b.sees("All 114 voices") && b.state().library.all);
+    b.click("Search voices");
+    b.text("canyon");
+    b.run(0.6);
+    b.click(&named(&b, "Canyon, "));
+    b.run(0.6);
+    b.click("Best voices");
+    b.run(1.0);
+    assert!(b.sees("Yours") && !b.sees("Search voices") && !b.state().library.all);
+    let canyon = named(&b, "Canyon, ");
+    b.click(&named(&b, "Woman: "));
+    b.run(0.5);
+    assert!(b.sees(&canyon), "the way back to it");
+
+    // A heart keeps it there, whatever else is used, and it is no choice.
+    b.point(&canyon);
+    b.run(0.2);
+    b.click("Favourite Canyon");
+    b.run(0.2);
+    assert_eq!(chosen(&b).as_ref(), Some(&best[0].voice));
+    choose(&mut b, "Banjo");
+    let lies = |b: &Bench, start: &str| b.h.rect(&named(b, start));
+    assert!(lies(&b, "Canyon, ").x < lies(&b, "Banjo, ").x, "the last one comes behind the favourites");
+
+    // Everything a card can do, it can do here.
+    b.point(&named(&b, "Woman: "));
+    b.text("i");
+    b.run(1.0);
+    assert!(b.sees("Use this voice"));
+    b.key(NamedKey::Escape);
+    b.run(1.2);
+    assert!(!b.sees("Use this voice"));
+    b.h.move_to(5.0, 300.0);
+    read(&mut b);
+    b.point(&named(&b, "Man: "));
+    let man = best[1].voice.clone();
+    b.until("plays", move |s| heard(s, &man) == Some(Heard::Playing));
+    let woman = lies(&b, "Woman: ").center();
+    b.h.move_to(woman.x, woman.y);
+    b.h.event(Event::FilesOver(vec!["talk.wav".into()]));
+    b.run(0.5);
+    assert!(b.sees(&format!("Drop to convert it in {}", words::name_of(&b.state(), &best[0].voice))), "{:?}", b.names());
+}
+
+/// They were measured with deep and high speakers, so nobody is warned of them.
+#[test]
+fn the_best_voices_are_never_too_far() {
+    let mut b = library(1180.0, 760.0);
+    b.send(Command::ReadLine);
+    b.run(0.4);
+    b.say(speech(85.0, 6.0, 0.3, 1));
+    b.until("read", |s| s.own_pitch.is_some());
+    b.finish_jobs();
+    let far = |b: &Bench| b.state().notices.iter().any(|n| matches!(n.problem, vc_core::Problem::FarPitch { .. }));
+    for x in b.state().library.best.iter() {
+        b.send(Command::Choose(x.voice.clone()));
+        b.run(0.2);
+        assert!(!far(&b), "{}", x.label);
+    }
+    choose(&mut b, "Banjo");
+    assert!(far(&b) && b.state().shift.unwrap().far);
+    b.click("Closer voices");
+    b.run(1.0);
+    assert!(b.sees("Search voices"), "the whole library, the closest first");
+}
+
+#[test]
+fn the_best_voices_with_keys_alone() {
+    let mut b = library(1180.0, 760.0);
+    let best = b.state().library.best.clone();
+    let focus = |b: &Bench| b.h.ui.focused().map(|f| b.h.ui.rect(f));
+    let on = |b: &Bench, start: &str| focus(b) == Some(b.h.rect(&named(b, start)));
+    for _ in 0..30 {
+        b.key(NamedKey::Tab);
+        if on(&b, "Woman: ") {
+            break;
+        }
+    }
+    b.key(NamedKey::ArrowRight);
+    b.key(NamedKey::Enter);
+    b.run(0.4);
+    assert_eq!(chosen(&b).as_ref(), Some(&best[1].voice));
+    b.key(NamedKey::Tab);
+    assert!(on(&b, "All 114 voices"), "one stop for all the cards");
+    b.key(NamedKey::Enter);
+    b.run(1.0);
+    b.text("canyon");
+    b.run(0.6);
+    assert_eq!(b.state().library.query.text, "canyon", "the search has the cursor");
+    b.key(NamedKey::Escape);
+    let back = KeyPress::named(NamedKey::Tab).with(Mods { shift: true, ..Default::default() });
+    b.h.event(Event::Key(back));
+    b.frame();
+    assert!(on(&b, "Best voices"));
+    b.key(NamedKey::Enter);
+    b.run(1.0);
+    assert!(on(&b, "All 114 voices"), "back where it began");
+    // The search is asked for by its key from here too.
+    b.text("/");
+    b.run(1.0);
+    assert!(b.sees("Search voices") && b.state().library.query.text.is_empty());
+}
+
+/// All of the best ones lie in the smallest window at once, and a long shelf of one's own scrolls to its end.
+#[test]
+fn the_best_voices_in_a_small_window() {
+    let mut b = library(820.0, 560.0);
+    for v in b.state().library.best.iter().map(|x| x.label.clone()) {
+        let r = b.h.rect(&named(&b, &format!("{v}: ")));
+        assert!(r.w >= 120.0 && r.x > 300.0 && r.right() < 800.0 && r.bottom() < 520.0, "{v}: {r:?}");
+    }
+    let r = b.h.rect("All 114 voices");
+    assert!(r.bottom() < 550.0, "{r:?}");
+    let some: Vec<_> = b.state().library.voices.iter().map(|v| v.info.clone()).filter(|v| b.state().library.best.iter().all(|x| x.voice != v.id)).take(20).collect();
+    some.iter().for_each(|v| b.send(Command::Favourite(v.id.clone(), true)));
+    b.run(1.0);
+    b.h.move_to(600.0, 300.0);
+    for _ in 0..40 {
+        b.h.event(Event::Wheel(vec2(0.0, 9.0)));
+        b.frame();
+    }
+    b.run(1.0);
+    let last = some.last().unwrap();
+    let r = b.h.rect(&format!("{}, {}", last.name, last.tagline));
+    assert!(r.y > 60.0 && r.bottom() < 550.0, "{r:?}");
+}
+
 #[test]
 fn hearing_a_voice_before_choosing_it() {
     let mut b = bench();
@@ -685,7 +840,7 @@ fn the_first_moment() {
     manual.step();
     b.h.run(&mut shell, 1.0);
     assert!(b.h.ui.find("Loading voices").is_none() && b.h.ui.find("Pick a voice").is_some());
-    assert!(b.h.ui.names().iter().filter(|n| n.contains(", ")).count() > 8, "the cards are there");
+    assert!(b.h.ui.names().iter().filter(|n| n.contains(", ")).count() > 5, "the cards are there");
 }
 
 /// The shortest way to a converted file: drop it on the voice.

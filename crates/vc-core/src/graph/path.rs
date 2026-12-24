@@ -11,6 +11,7 @@ use std::{
     },
     time::Instant,
 };
+use vc_dsp::guard::Guard;
 use vc_voice::{LiveEngine, Params, Quality, Voice};
 
 /// Which engine a path contains: what must be equal for it to be used again.
@@ -46,6 +47,8 @@ impl EngineHealth {
 
 /// Length of the ramp at the start of a failed block.
 const END: usize = 240;
+/// The block that the guard can judge: 10 ms.
+const GUARDED: usize = 480;
 
 pub struct Path {
     engine: Box<dyn LiveEngine>,
@@ -57,6 +60,10 @@ pub struct Path {
     /// It computes on threads of its own.
     pub aside: bool,
     health: Arc<EngineHealth>,
+    /// Lets only the answers to speech through, for an engine that can tell what it needs. `heard`: how probable a voice was
+    /// in the sound that comes next.
+    guard: Option<Guard>,
+    pub heard: f32,
     /// Collects one engine block.
     x: Vec<f32>,
     y: Vec<f32>,
@@ -84,8 +91,9 @@ impl Path {
         let n = engine.block();
         let head = n - gcd(n, hop);
         let missed = engine.misses();
+        let guard = (n == GUARDED && engine.pitched().is_some()).then(Guard::new);
         let mut p = Self {
-            engine, spec, voice, agile, elastic, aside, health, x: Vec::with_capacity(n), y: vec![0.0; n], out: VecDeque::with_capacity(2 * n + 2 * hop), head,
+            engine, spec, voice, agile, elastic, aside, health, guard, heard: 0.0, x: Vec::with_capacity(n), y: vec![0.0; n], out: VecDeque::with_capacity(2 * n + 2 * hop), head,
             last: 0.0, missed, failed: Arc::default(),
         };
         p.restart();
@@ -123,6 +131,7 @@ impl Path {
         self.out.clear();
         self.out.extend(std::iter::repeat_n(0.0, self.head));
         self.last = 0.0;
+        self.guard.iter_mut().for_each(Guard::reset);
     }
 
     fn convert(&mut self) {
@@ -137,6 +146,11 @@ impl Path {
         let missed = self.engine.misses();
         self.health.misses.fetch_add(missed.saturating_sub(self.missed), Relaxed);
         self.missed = missed;
+        if fine && let Some(guard) = &mut self.guard {
+            guard.hear(&self.x, self.heard);
+            self.engine.pitched().iter().for_each(|(sure, age)| guard.learn(sure, *age));
+            guard.pass(&mut self.y, self.engine.latency() / GUARDED);
+        }
         if !fine {
             self.failed.store(true, Relaxed);
             // Let the last sample die away instead of cutting the wave, then silence.

@@ -559,7 +559,8 @@ impl Welcome {
             let id = form_id(i);
             let on = i == self.current;
             let press = ui.response(id);
-            let name = format!("{}, {}", v.info.name, v.info.tagline);
+            let label = words::label_of(s, &o.voice);
+            let name = format!("{}{}, {}", label.map_or(String::new(), |l| format!("{l}: ")), v.info.name, v.info.tagline);
             let el = El::row().at(c.x - r, c.y - r).size(2.0 * r, 2.0 * r).radius(r).sense(Sense::CLICK).focusable(Takes::Nothing).ring(5.0).cursor(Cursor::Pointer);
             ui.add_as(id, el.access(Role::RadioButton, name).access_toggled(on));
             if press.clicked() {
@@ -569,14 +570,14 @@ impl Welcome {
             let small_name = ui.ease(id.with("name"), !on, SMOOTH) * k;
             let work = self.version(s, i).map(|(_, v)| &v.progress);
             let t = ui.theme;
-            let label = El::row().key(("name", i)).at(c.x - 70.0, c.y + r * 1.12 + 7.0).size(140.0, 18.0).centered().gap(6.0).opacity(small_name);
-            ui.with(label, |ui| {
+            let el = El::row().key(("name", i)).at(c.x - 70.0, c.y + r * 1.12 + 7.0).size(140.0, 18.0).centered().gap(6.0).opacity(small_name);
+            ui.with(el, |ui| {
                 match work {
                     Some(Work::Working(x)) => Progress::new("Getting ready", *x).ring(ui, 13.0),
                     Some(Work::Failed(_)) => _ = ui.add(El::icon(icon::WARNING, 13.0, t.warn)),
                     _ => {}
                 }
-                ui.add(El::text(v.info.name.clone(), type_::LABEL).color(t.soft));
+                ui.add(El::text(label.unwrap_or(&v.info.name).to_string(), type_::LABEL).color(t.soft));
             });
         }
         if let Some(i) = chosen {
@@ -598,7 +599,7 @@ impl Welcome {
             let (name, line) = match &work {
                 _ if self.own => ("You".to_string(), "Your own voice, for comparison.".to_string()),
                 Some(Work::Failed(why)) => (info.name.clone(), why.clone()),
-                Some(Work::Done) => (info.name.clone(), format!("{}. {}.", info.tagline, words::compared(info.pitch, s.own_pitch))),
+                Some(Work::Done) => (info.name.clone(), format!("{}. {}.", words::label_of(s, &info.id).unwrap_or(&info.tagline), words::compared(info.pitch, s.own_pitch))),
                 _ if self.six.iter().any(|o| o.heard) => (info.name.clone(), "Getting ready.".into()),
                 _ => ("Six voices".into(), "They are learning your line.".into()),
             };

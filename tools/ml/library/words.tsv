@@ -3,7 +3,7 @@ vctk-p254	Library	Parchment	Husky, bottomless bass	One of the deepest voices her
 vctk-p237	Featured	Tundra	Low, hushed, warm	Sits far down and keeps things soft, as if someone had just dimmed the lights.
 vctk-p326	Featured	Plume	Weightless bass	A very low voice that lets plenty of air through, so its weight never feels heavy.
 vctk-p256	Library	Ocelot	Neatly raked gravel	Low and grainy, like footsteps on a garden path, neither especially bright nor especially dark.
-vctk-p245	Starter	Serenade	Smooth low end	There is not one rough spot in this deep, warm voice.
+vctk-p245	Featured	Serenade	Smooth low end	There is not one rough spot in this deep, warm voice.
 vctk-p281	Library	Biscuit	Shaded, woody, low	Deep and warm, and faintly grained, like the inside of a cello.
 vctk-p347	Library	Jigsaw	Firm and gravelly	Every word lands solidly, and a rough grain runs through all of them.
 vctk-p360	Library	Timber	Rolling low rumble	Breath and gravel in equal parts, poured over a deep, broad foundation.
@@ -28,7 +28,7 @@ vctk-p226	Library	Heron	Polished low notes	Warm and deep, and buffed until no ro
 vctk-p285	Library	Sundial	Clean-cut depth	A low voice drawn with a ruler and a sharp pencil, smooth along every line.
 vctk-p259	Library	Button	Deep, clear glass	Very little breath and hardly any grain, so low notes come out clean and whole.
 vctk-p258	Library	Gingham	Low, finely textured	A focused, deep voice whose grain you notice only when you listen closely.
-vctk-p298	Starter	Anchor	Warm, firm, low	Clear in outline and warm inside, this deep voice keeps its shape.
+vctk-p298	Featured	Anchor	Warm, firm, low	Clear in outline and warm inside, this deep voice keeps its shape.
 vctk-p241	Library	Archway	Uncluttered depth	Low, smooth and a little shaded, and no breath blurs the words.
 vctk-p251	Featured	Easel	Compact and low	Deep and tightly focused, a touch grainy where others are slick.
 vctk-p271	Library	Quince	Grainy but clear	A rough thread runs through this low voice and never hides the words.
@@ -44,7 +44,7 @@ vctk-p272	Library	Rosewood	Dark and smooth	A low voice kept in the shade, all ro
 vctk-p247	Library	Overture	Smooth lower middle	Stands where deep begins to turn into middle, clean and easy to make out.
 vctk-p286	Library	Denim	Clear with grain	Halfway up the stairs from deep, clear, and pleasantly scratchy.
 vctk-p255	Library	Voyage	True middle ground	Not deep, not high, not rough and not slick, this voice is at home halfway.
-vctk-p273	Starter	Oxbow	Dark-toned middle	Middle in pitch and among the darkest voices here, like tea left to steep.
+vctk-p273	Featured	Oxbow	Dark-toned middle	Middle in pitch and among the darkest voices here, like tea left to steep.
 vctk-p343	Featured	Satchel	Somewhere in between	Clear and smooth in the middle of the range, and it gives little else away.
 vctk-p262	Library	Calico	Airy middle register	Neither low nor high, it seems to begin each sentence with a small sigh.
 vctk-p313	Library	Sandstone	Rugged, warm middle	About as rough as this library gets, set in a dark and roomy middle voice.
@@ -54,7 +54,7 @@ vctk-p249	Library	Corduroy	Woolly, warm rasp	Dark, breathy and rough in the nice
 vctk-p341	Library	Kayak	Bright, exact middle	Crisp, smooth and almost free of breath, on a middle pitch with a shiny finish.
 vctk-p229	Library	Atoll	Smooth and feathery	Soft air surrounds this middle voice, and there is not a scratch on it.
 vctk-p225	Library	Russet	Warm, lightly frayed	A little breath, a little grain and plenty of warmth make this middle voice feel lived in.
-vctk-p308	Starter	Galleon	Warm middle weave	Breath, grain and warmth in small, equal amounts, a shade above the middle.
+vctk-p308	Featured	Galleon	Warm middle weave	Breath, grain and warmth in small, equal amounts, a shade above the middle.
 vctk-p265	Library	Mulberry	Mellow and cushioned	Dark for its height, smooth, and padded where a harder voice would click.
 vctk-p231	Library	Tamarack	Textured upper middle	There is real tooth to this voice, like good drawing paper under a pencil.
 vctk-p234	Featured	Kestrel	Sharp, sparkling grain	Very bright and very clear, and its rough shimmer catches the light.
@@ -82,7 +82,7 @@ vctk-p335	Library	Trellis	Bright, lightly frosted	High and shining, seen through
 vctk-p312	Library	Dovetail	Perfectly clear	High, bright and spotless, with no breath and no grain to cloud it.
 vctk-p238	Library	Poplar	Gentle high drift	Smooth and slightly airy, this high voice comes down as lightly as snow.
 vctk-p336	Featured	Lantern	Bright and weightless	High and brilliant, and a little air slips in between the words.
-vctk-p244	Starter	Lullaby	Warm and cloudlike	One of the few high voices that are truly dark, and a soft and smooth one too.
+vctk-p244	Featured	Lullaby	Warm and cloudlike	One of the few high voices that are truly dark, and a soft and smooth one too.
 vctk-p277	Library	Nebula	High, husky breeze	Mostly air, and a rough lining gives this high voice something to hold on to.
 vctk-p233	Featured	Papaya	High and seamless	Smooth from the first word to the last, high, and evenly lit.
 vctk-p339	Library	Lattice	Neat, bright, high	Clear, smooth and brightly lit, with not a hair out of place.
@@ -99,7 +99,7 @@ vctk-p240	Library	Kindling	Bright, breathy rasp	High and shiny under a rough coa
 vctk-p305	Library	Zither	Fizz and shine	Very bright and airy, and gritty bubbles rise all the way to the top.
 vctk-p236	Library	Fiddle	High-voltage edge	Bright, clear and rough together, one of the boldest mixtures among the high voices.
 vctk-p261	Library	Topaz	Thin bright line	No breath and no fuzz, only a clear stroke drawn very high.
-vctk-p307	Starter	Solstice	Sparkling and smooth	High up in the range, bright, clear and free of rough spots.
+vctk-p307	Featured	Solstice	Sparkling and smooth	High up in the range, bright, clear and free of rough spots.
 vctk-p310	Featured	Hopscotch	Sparks up high	Very high and very bright, it crackles like a sparkler on a winter night.
 vctk-p317	Library	Banjo	Dazzling top note	Near the very top of the library, clear, brilliant and strongly grained.
 mix-01	Featured	Canyon	Rough, roomy bass	The lowest voice of all, with rough walls and a great deal of air between them.

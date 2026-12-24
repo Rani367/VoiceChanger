@@ -1,6 +1,6 @@
 //! Finding a voice: search, filters, order.
 
-use crate::pitch;
+use crate::{pitch, state::Library};
 use std::sync::Arc;
 use vc_voice::{Kind, PitchRange, Presents, Voice, VoiceId, VoiceInfo};
 
@@ -124,6 +124,27 @@ pub fn nearest(voices: &[Arc<Voice>], me: &Personal, some: &[VoiceId]) -> Vec<Vo
     Query::default().run(voices, me).into_iter().filter(|v| some.contains(v)).collect()
 }
 
+/// Whether the user made it, from others or from a recording.
+pub fn is_own(v: &Voice) -> bool {
+    matches!(v.info.kind, Kind::Cloned | Kind::Blended)
+}
+
+/// What the user finds below the best voices: those they made, their favourites, and the last one they used that is
+/// neither. So a voice that was chosen from the whole library is still there after another one was tried.
+pub fn yours(l: &Library, chosen: Option<&VoiceId>) -> Vec<VoiceId> {
+    let own = l.voices.iter().filter(|v| is_own(v)).map(|v| &v.info.id);
+    let mut all: Vec<VoiceId> = Vec::new();
+    let new = |all: &[VoiceId], id: &VoiceId| !all.contains(id) && l.best.iter().all(|b| b.voice != *id);
+    for id in own.chain(l.favourites.iter()) {
+        if new(&all, id) {
+            all.push(id.clone())
+        }
+    }
+    let last = chosen.into_iter().chain(l.recents.iter()).find(|id| new(&all, id)).cloned();
+    all.extend(last);
+    all
+}
+
 /// Voices for the first listening: the nearest human ones, with both sorts of voice among them.
 pub fn starters(voices: &[Arc<Voice>], me: &Personal, count: usize) -> Vec<VoiceId> {
     let human = Query { kind: Some(Kind::Human), ..Default::default() }.run(voices, me);
@@ -187,6 +208,24 @@ mod tests {
         assert_eq!(names(Query { tone: Some(Tone::Breathy), ..q() }, &me), ["ada"]);
         assert_eq!(names(Query { accent: Some("Scottish".into()), sort: Sort::Name, ..q() }, &me), ["bo", "cleo"]);
         assert_eq!(names(q(), &Personal { pitch: None, ..me }), ["bo", "dan", "gil", "finn", "cleo", "ada", "eve"], "without a pitch: deep to high");
+    }
+
+    #[test]
+    fn ones_own_voices_are_found_without_searching() {
+        let id = |n: &str| VoiceId(n.into());
+        let mut voices = voices();
+        let mut mine = (*voices[5]).clone();
+        (mine.info.id, mine.info.kind) = (id("mine"), Kind::Blended);
+        voices.push(Arc::new(mine));
+        let best = ["ada", "bo"].map(|v| vc_voice::Best { label: v.into(), voice: id(v) });
+        let mut l = Library { voices: voices.into(), best: best.to_vec().into(), ..Default::default() };
+        let names = |l: &Library, chosen: Option<&str>| yours(l, chosen.map(id).as_ref()).iter().map(|v| v.0.to_string()).collect::<Vec<_>>().join(" ");
+        assert_eq!(names(&l, None), "mine");
+        assert_eq!(names(&l, Some("cleo")), "mine cleo", "chosen before there were best ones");
+        (l.favourites, l.recents) = (vec![id("eve"), id("ada"), id("mine")].into(), vec![id("ada"), id("eve"), id("cleo"), id("dan")].into());
+        assert_eq!(names(&l, Some("ada")), "mine eve cleo", "nothing twice, and the way back to the last one");
+        l.favourites = vec![id("eve"), id("cleo")].into();
+        assert_eq!(names(&l, Some("ada")), "mine eve cleo dan", "a heart moves no card");
     }
 
     #[test]

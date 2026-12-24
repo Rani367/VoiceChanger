@@ -117,6 +117,7 @@ impl App {
         st.board.volumes = s.volumes;
         (st.export, st.way) = (s.export, s.way);
         st.size = s.size;
+        st.library.all = s.all_voices;
         st.hotkeys = Arc::new(s.hotkeys);
         (st.devices.microphone, st.devices.headphones) = (s.microphone, s.headphones);
         self.load_library();
@@ -138,7 +139,7 @@ impl App {
         let st = &self.state;
         Settings {
             welcomed: !st.first_run, first_take: self.takes.first.clone(), own_pitch: st.own_pitch, voice: st.sound.as_ref().map(|s| s.voice.clone()),
-            tunings: self.tunings.clone(), favourites: st.library.favourites.to_vec(), recents: st.library.recents.to_vec(), presets: st.presets.to_vec(),
+            tunings: self.tunings.clone(), favourites: st.library.favourites.to_vec(), all_voices: st.library.all, recents: st.library.recents.to_vec(), presets: st.presets.to_vec(),
             quality: (!st.quality.automatic).then_some(st.quality.now), loads: st.quality.loads, step: st.live.step, cleanup: st.cleanup, gains: self.live.gains.clone(),
             microphone: st.devices.microphone.clone(), headphones: st.devices.headphones.clone(), cable: self.devices.cable.clone(),
             private: self.devices.private.clone(), pads: st.board.pads.to_vec(), volumes: st.board.volumes, hotkeys: (*st.hotkeys).clone(), export: st.export.clone(), way: st.way, size: st.size,
@@ -189,6 +190,7 @@ impl App {
                 self.state.library.query = q;
                 self.refresh_library();
             }
+            AllVoices(on) => self.state.library.all = on,
             Favourite(v, on) => self.favourite(v, on),
             Preview(v) => self.preview(v, Way::AsLive),
             PreviewAs(v, way) => self.preview(v, way),

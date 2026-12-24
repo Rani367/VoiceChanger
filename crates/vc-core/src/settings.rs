@@ -22,6 +22,8 @@ pub struct Settings {
     pub voice: Option<VoiceId>,
     pub tunings: BTreeMap<VoiceId, Tuning>,
     pub favourites: Vec<VoiceId>,
+    /// The whole library is open, not only the best voices.
+    pub all_voices: bool,
     pub recents: Vec<VoiceId>,
     pub presets: Vec<Preset>,
     /// `None`: decided by `loads`.

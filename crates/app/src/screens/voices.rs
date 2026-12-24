@@ -1,11 +1,12 @@
-//! The library: every voice as a card with its living form, to search, filter, hear and pick.
+//! The voices as cards with their living forms, to hear and pick: first the few best ones with those of one's own, and
+//! behind one button the whole library, to search and filter.
 
 use super::{Cx, Dialog, stage::Stage};
 use crate::{widgets, words};
 use std::{collections::HashSet, sync::Arc};
 use vc_core::{
     AppAction, Command, State,
-    library::{Height, Query, Sort, Tone},
+    library::{self, Height, Query, Sort, Tone},
     state::{List, Progress as Work, Side},
 };
 use vc_ui::{
@@ -20,6 +21,8 @@ const RAIL: f32 = 40.0;
 /// Resting on a card this long plays it, seconds.
 const DWELL: f64 = 0.5;
 const RADIUS: f32 = 19.0;
+const GAP: f32 = 12.0;
+const LIGHT: f32 = 24.0;
 
 /// What the sample of a voice is doing.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,6 +73,21 @@ pub struct Voices {
     order: Order,
     /// The query has just been changed.
     changed: bool,
+    /// Something has been drawn, so what changes from now on is seen to change.
+    drawn: bool,
+    /// Come back from the whole library with the keyboard: it goes on at the button that led there.
+    returned: bool,
+}
+
+/// What happens on the cards of one page.
+struct Page<'a> {
+    stage: &'a mut Stage,
+    hover: &'a mut Option<VoiceId>,
+    act: Option<Act>,
+    /// Cards above this line are behind the bar.
+    top: f32,
+    /// This page is not on its way out.
+    here: bool,
 }
 
 /// The cards in the order in which they lie there. "Best match" follows the user's pitch, which the
@@ -106,6 +124,8 @@ struct About {
     closing: bool,
     /// Shows where the voice comes from instead of how it sounds.
     origin: bool,
+    /// Its name on the card is this far above the card's lower edge.
+    foot: f32,
 }
 
 const TONES: [Tone; 4] = [Tone::Breathy, Tone::Gritty, Tone::Bright, Tone::Warm];
@@ -114,8 +134,19 @@ const HEIGHTS: [Height; 3] = [Height::Deep, Height::Middle, Height::High];
 const SORTS: [Sort; 4] = [Sort::BestMatch, Sort::Pitch, Sort::Name, Sort::Recent];
 
 impl Voices {
-    /// Shows every voice again, best match first.
+    /// Whether the whole library is open.
+    fn whole(s: &State) -> bool {
+        s.library.all || s.library.best.is_empty()
+    }
+    /// Where the cards begin, below the line with the places.
+    pub fn ceiling(s: &State) -> f32 {
+        if Self::whole(s) { 90.0 } else { 0.0 }
+    }
+    /// Shows every voice again, best match first. Who has none yet begins with the best ones.
     pub fn show_all(&mut self, cx: &Cx) {
+        if cx.state.sound.is_some() {
+            cx.send(Command::AllVoices(true))
+        }
         self.query = Query::default();
         self.about = None;
         self.changed = true;
@@ -130,7 +161,7 @@ impl Voices {
             a.closing = true;
             return true;
         }
-        if self.query != Query::default() {
+        if self.query != Query::default() && Self::whole(cx.state) {
             self.show_all(cx);
             return true;
         }
@@ -160,19 +191,44 @@ impl Voices {
             (self.cursor, self.chosen) = (chosen.clone(), chosen.clone());
         }
 
-        if std::mem::take(&mut self.changed) {
-            self.order.asked = ui.time
+        // The search has all of them.
+        let all = Self::whole(s);
+        if self.find && !all {
+            cx.send(Command::AllVoices(true))
         }
-        self.order.follow(&l.shown, ui.frame_number(), ui.time);
         let mut hover = None;
-        let grid = self.grid(ui, cx, stage, rect(left - 6.0, top + 90.0, ui.size.x - left + 6.0, ui.size.y - top - 90.0), right, &mut hover);
-        if self.order.shown.is_empty() {
-            self.nothing(ui, cx, rect(left, top + 60.0, right - left, ui.size.y - top - 60.0));
+        stage.homes.clear();
+        for whole in [false, true] {
+            let (id, here) = (Id::new("voices-page").with(whole as usize), whole == all);
+            if here && !std::mem::replace(&mut self.drawn, true) {
+                ui.snap_spring(id, [1.0], SMOOTH)
+            }
+            // The one that is left is gone before the other one arrives.
+            let Some(k) = ui.presence(id, here, Motion::new(0.42, 1.0)) else { continue };
+            let k = ((k - 0.45) / 0.55).clamp(0.0, 1.0);
+            if k <= 0.001 && !here {
+                continue;
+            }
+            let el = El::row().key(("page", whole as usize)).cover().opacity(k).shift(if whole { 30.0 } else { -30.0 } * (1.0 - k), 0.0);
+            ui.with(el, |ui| {
+                let page = Page { stage: &mut *stage, hover: &mut hover, act: None, top: top + Self::ceiling(s), here };
+                if !whole {
+                    return self.few(ui, cx, page, rect(left, top, right - left, ui.size.y - top));
+                }
+                if std::mem::take(&mut self.changed) {
+                    self.order.asked = ui.time
+                }
+                self.order.follow(&l.shown, ui.frame_number(), ui.time);
+                let grid = self.grid(ui, cx, page, rect(left - 6.0, top + 90.0, ui.size.x - left + 6.0, ui.size.y - top - 90.0), right);
+                if self.order.shown.is_empty() {
+                    self.nothing(ui, cx, rect(left, top + 60.0, right - left, ui.size.y - top - 60.0));
+                }
+                // The panel comes in beside it, so it does not jump out of the way.
+                let w = ui.spring(Id::new("bar-width"), right - left, FLUID.px());
+                self.bar(ui, cx, rect(left, top + 6.0, w, 78.0));
+                self.rail(ui, cx, &grid, rect(right + 9.0, top + 104.0, 22.0, ui.size.y - top - 104.0 - 34.0));
+            });
         }
-        // The panel comes in beside it, so it does not jump out of the way.
-        let w = ui.spring(Id::new("bar-width"), right - left, FLUID.px());
-        self.bar(ui, cx, rect(left, top + 6.0, w, 78.0));
-        self.rail(ui, cx, &grid, rect(right + 9.0, top + 104.0, 22.0, ui.size.y - top - 104.0 - 34.0));
         self.keys(ui, cx, hover.clone());
         self.listen(ui, cx, hover);
         self.page(ui, cx, stage, rect(left, top, right - left, ui.size.y - top));
@@ -192,6 +248,12 @@ impl Voices {
         let dim = ui.ease(Id::new("about-dim"), self.about.as_ref().is_some_and(|a| !a.closing), FLUID);
         ui.with(El::col().key("bar").at(at.x, at.y).w(at.w).gap(10.0).opacity(1.0 - 0.72 * dim), |ui| {
             ui.with(El::row().w_full().gap(10.0), |ui| {
+                if !cx.state.library.best.is_empty() && Button::new("Best voices").show(ui).clicked() {
+                    cx.send(Command::AllVoices(false));
+                    // Where the arrows were cannot be seen from there.
+                    self.cursor = self.chosen.clone();
+                    self.returned = ui.on_keyboard()
+                }
                 ui.with(El::row().grow(1.0).key("field"), |ui| {
                     if std::mem::take(&mut self.find) {
                         let field = TextField::id(ui, "Search voices");
@@ -273,56 +335,90 @@ impl Voices {
 
     // ---- the cards --------------------------------------------------------------------------------
 
-    fn grid(&mut self, ui: &mut Ui, cx: &mut Cx, stage: &mut Stage, region: Rect, right: f32, hover: &mut Option<VoiceId>) -> GridEvent {
-        let s = cx.state;
-        let shown = &self.order.shown;
-        let index: Vec<usize> = shown.iter().map(|v| cx.art.index(v).unwrap_or(usize::MAX)).collect();
-        let voices = &s.library.voices;
-        let at = |v: &Option<VoiceId>| v.as_ref().and_then(|v| shown.iter().position(|x| x == v));
-        let current = at(&self.cursor);
-        let away = self.about.as_ref().map(|a| a.id.clone());
+    /// The best voices in large cards, below them the way to all others, then the user's own.
+    fn few(&mut self, ui: &mut Ui, cx: &mut Cx, mut page: Page, at: Rect) {
+        let l = &cx.state.library;
+        let (best, yours, count) = (l.best.clone(), library::yours(l, self.chosen.as_ref()), l.voices.len());
+        let voices: Vec<VoiceId> = best.iter().map(|b| b.voice.clone()).collect();
+        // One row where there is room for it, otherwise two.
+        let (n, wide) = (best.len(), |cols: usize| (at.w + GAP) / cols as f32 - GAP);
+        let cols = if wide(n) >= 150.0 { n } else { Some(n.div_ceil(2)).filter(|c| wide(*c) >= 120.0).unwrap_or(2) };
+        // The narrowest a card gets, its height for its width, and the least of that.
+        let shapes = [("Best voices", &voices, wide(cols) - 0.5, 0.72, 128.0), ("Yours", &yours, 134.0, 1.16, 0.0)];
         let dim = ui.ease(Id::new("about-dim"), self.about.as_ref().is_some_and(|a| !a.closing), FLUID);
-        let pose = stage.pose();
-        let scale = ui.scale;
-        stage.homes.clear();
-        let grid = Grid::new("Voices", shown.len())
-            .columns(134.0, |w| w * 1.16)
-            .gap(12.0)
-            .pads([20.0, 6.0, 40.0, 6.0])
-            .width(right - region.x + 6.0)
-            .fade_edges([18.0, 0.0, 46.0, 0.0])
-            .current(current)
-            .keys(|i| index[i])
-            .names(|i| voices.get(index[i]).map_or_else(String::new, |v| format!("{}, {}", v.info.name, v.info.tagline)));
-        // Behind an open page, and while the colour belongs to nobody, the cards step back.
-        let el = El::row().at(region.x, region.y).size(region.w, region.h).opacity((1.0 - 0.72 * dim) * (1.0 - 0.42 * stage.bare));
-        let mut act = None;
-        let event = grid.show(ui, el, |ui, cell| {
-            let (Some(id), Some(v)) = (shown.get(cell.index), voices.get(index[cell.index])) else { return };
-            let r = cell.response;
-            let seen = r.rect.center().y > region.y && r.rect.w > 0.0;
-            if seen {
-                stage.homes.insert(id.clone(), r.rect);
+        // Around the cards there is room for the light of the chosen one.
+        let el = El::row().key("few").at(at.x - LIGHT, at.y).size(at.w + 2.0 * LIGHT, at.h).fade_edges([12.0, 0.0, 30.0, 0.0]);
+        ui.scroll_y(el.opacity((1.0 - 0.72 * dim) * (1.0 - 0.42 * page.stage.bare)), |ui| {
+            let mut y = 12.0;
+            for (name, ids, min, ratio, least) in shapes {
+                if ids.is_empty() {
+                    continue;
+                }
+                ui.add(El::text(name, type_::TITLE).key((name, 0)).at(LIGHT, y).access(Role::Heading, name));
+                y += 36.0 - LIGHT;
+                let tall = move |w: f32| (w * ratio).max(least);
+                let cols = ((at.w + GAP) / (min + GAP)).floor().max(1.0);
+                let h = (ids.len() as f32 / cols).ceil() * (tall((at.w + GAP) / cols - GAP) + GAP) - GAP + 2.0 * LIGHT;
+                let index: Vec<usize> = ids.iter().map(|v| cx.art.index(v).unwrap_or(usize::MAX)).collect();
+                let label = |i: usize| best.get(i).filter(|_| name == "Best voices").map(|b| b.label.as_str());
+                let names = |i: usize| {
+                    let v = cx.state.library.voices.get(index[i]).map_or_else(String::new, |v| format!("{}, {}", v.info.name, v.info.tagline));
+                    label(i).map_or(v.clone(), |l| format!("{l}: {v}"))
+                };
+                let current = self.cursor.as_ref().and_then(|v| ids.iter().position(|x| x == v));
+                let grid = Grid::new(name, ids.len()).columns(min, tall).gap(GAP).pads([LIGHT; 4]).width(at.w + 2.0 * LIGHT).current(current).keys(|i| index[i]).names(names);
+                let event = grid.show(ui, El::row().at(0.0, y).size(at.w + 2.0 * LIGHT, h), |ui, cell| self.card(ui, cx, &mut page, cell, &ids[cell.index], label(cell.index)));
+                if event.moved.is_some()
+                    && let Some(f) = ui.focused()
+                {
+                    ui.reveal(f)
+                }
+                self.acted(cx, &mut page, ids, &event);
+                y += h - LIGHT + GAP;
+                if name == "Best voices" {
+                    ui.with(El::row().key("more").at(LIGHT, y), |ui| {
+                        if std::mem::take(&mut self.returned) {
+                            let id = Button::id(ui, "all");
+                            ui.set_focus(Some(id))
+                        }
+                        if Button::new(format!("All {count} voices")).key("all").show(ui).clicked() {
+                            cx.send(Command::AllVoices(true));
+                            self.find = ui.on_keyboard()
+                        }
+                    });
+                    y += 38.0 + 26.0
+                }
             }
-            if r.hovered || (r.focus_visible && hover.is_none()) {
-                *hover = Some(id.clone())
-            }
-            if r.right_clicked() {
-                act = Some(Act::About(id.clone()))
-            }
-            let hidden = away.as_ref() == Some(id);
-            let card = Card { id, voice: v, picked: self.chosen.as_ref() == Some(id), hidden, landing: self.landing.as_ref() == Some(id), pose, scale };
-            if let Some(a) = card.ui(ui, cx, cell) {
-                act = Some(a)
-            }
+            ui.add(El::row().key("end").at(0.0, 0.0).size(1.0, y));
         });
+    }
+
+    /// Fills a cell of a grid, and keeps what the pointer does there.
+    fn card(&self, ui: &mut Ui, cx: &mut Cx, page: &mut Page, cell: &Cell, id: &VoiceId, label: Option<&str>) {
+        let Some(voice) = cx.art.voice(id).cloned() else { return };
+        let r = cell.response;
+        if page.here && r.rect.center().y > page.top && r.rect.w > 0.0 {
+            page.stage.homes.insert(id.clone(), r.rect);
+        }
+        if r.hovered || (r.focus_visible && page.hover.is_none()) {
+            *page.hover = Some(id.clone())
+        }
+        let hidden = self.about.as_ref().is_some_and(|a| a.id == *id);
+        let card = Card { id, voice: &voice, label, picked: self.chosen.as_ref() == Some(id), hidden, landing: self.landing.as_ref() == Some(id), pose: page.stage.pose(), scale: ui.scale };
+        if let Some(a) = card.ui(ui, cx, cell).or(r.right_clicked().then(|| Act::About(id.clone()))) {
+            page.act = Some(a)
+        }
+    }
+
+    /// Does what was asked for on the cards of a grid.
+    fn acted(&mut self, cx: &mut Cx, page: &mut Page, shown: &[VoiceId], event: &GridEvent) {
         if let Some(i) = event.moved {
             self.cursor = shown.get(i).cloned()
         }
-        match act {
+        match page.act.take() {
             Some(Act::Favourite(id, on)) => cx.send(Command::Favourite(id, on)),
             Some(Act::Play(id)) => play(cx, &id),
-            Some(Act::About(id)) => self.open(id),
+            Some(Act::About(id)) => self.open(cx, id),
             None => {
                 if let Some(id) = event.clicked.and_then(|i| shown.get(i)) {
                     self.cursor = Some(id.clone());
@@ -332,6 +428,27 @@ impl Voices {
                 }
             }
         }
+    }
+
+    fn grid(&mut self, ui: &mut Ui, cx: &mut Cx, mut page: Page, region: Rect, right: f32) -> GridEvent {
+        let shown = self.order.shown.clone();
+        let index: Vec<usize> = shown.iter().map(|v| cx.art.index(v).unwrap_or(usize::MAX)).collect();
+        let voices = cx.state.library.voices.clone();
+        let current = self.cursor.as_ref().and_then(|v| shown.iter().position(|x| x == v));
+        let dim = ui.ease(Id::new("about-dim"), self.about.as_ref().is_some_and(|a| !a.closing), FLUID);
+        let grid = Grid::new("Voices", shown.len())
+            .columns(134.0, |w| w * 1.16)
+            .gap(GAP)
+            .pads([20.0, 6.0, 40.0, 6.0])
+            .width(right - region.x + 6.0)
+            .fade_edges([18.0, 0.0, 46.0, 0.0])
+            .current(current)
+            .keys(|i| index[i])
+            .names(|i| voices.get(index[i]).map_or_else(String::new, |v| format!("{}, {}", v.info.name, v.info.tagline)));
+        // Behind an open page, and while the colour belongs to nobody, the cards step back.
+        let el = El::row().at(region.x, region.y).size(region.w, region.h).opacity((1.0 - 0.72 * dim) * (1.0 - 0.42 * page.stage.bare));
+        let event = grid.show(ui, el, |ui, cell| self.card(ui, cx, &mut page, cell, &shown[cell.index], None));
+        self.acted(cx, &mut page, &shown, &event);
         event
     }
 
@@ -434,7 +551,7 @@ impl Voices {
         if ui.shortcut(plain('i')) {
             match &mut self.about {
                 Some(a) => a.closing = true,
-                None => self.open(id),
+                None => self.open(cx, id),
             }
         }
         if ui.shortcut(|k| matches!(&k.key, Key::Character(c) if c == "/") || (k.is_char('f') && k.mods.command())) {
@@ -479,14 +596,15 @@ impl Voices {
 
     // ---- one voice in full ------------------------------------------------------------------------
 
-    fn open(&mut self, id: VoiceId) {
-        self.about = Some(About { id, closing: false, origin: false });
+    fn open(&mut self, cx: &Cx, id: VoiceId) {
+        let labelled = !Self::whole(cx.state) && cx.state.library.best.iter().any(|b| b.voice == id);
+        self.about = Some(About { id, closing: false, origin: false, foot: if labelled { 32.0 } else { 46.0 } });
     }
 
     /// The card grows to the middle of the grid and shows everything about its voice.
     fn page(&mut self, ui: &mut Ui, cx: &mut Cx, stage: &mut Stage, region: Rect) {
         let Some(a) = &mut self.about else { return };
-        let (id, closing, mut origin) = (a.id.clone(), a.closing, a.origin);
+        let (id, closing, mut origin, foot) = (a.id.clone(), a.closing, a.origin, a.foot);
         let (Some(voice), Some(form)) = (cx.art.voice(&id).cloned(), cx.art.form(&id)) else {
             self.about = None;
             return;
@@ -582,7 +700,7 @@ impl Voices {
             let g = g * g * (3.0 - 2.0 * g);
             let up = if there.h > 0.0 { at.bottom() - (there.y - 22.0 * (1.0 - words)) } else { full.h * 0.36 };
             let small = type_::NAME.size / hero_of(&i.name).size;
-            let (x, y) = (13.0 + (26.0 - 13.0) * g, at.h - (46.0 + (up - 46.0) * g));
+            let (x, y) = (13.0 + (26.0 - 13.0) * g, at.h - (foot + (up - foot) * g));
             let el = El::row().key("name").at(x, y).scale(small + (1.0 - small) * g).origin(0.0, 0.0);
             ui.with(el, |ui| ui.add(El::text(i.name.clone(), hero_of(&i.name)).color(WHITE).access(Role::Heading, i.name.as_str())));
             let pin = El::row().key("top").pin([Some(12.0), Some(12.0), None, None]).opacity(words).gap(8.0);
@@ -691,6 +809,8 @@ pub(super) enum Act {
 pub(super) struct Card<'a> {
     pub id: &'a VoiceId,
     pub voice: &'a Voice,
+    /// What kind of voice it is, in large letters. Then its name says the rest.
+    pub label: Option<&'a str>,
     pub picked: bool,
     /// Its page is open: the card is over there.
     pub hidden: bool,
@@ -742,6 +862,12 @@ impl Card<'_> {
         ui.add(El::row().cover().paint(move |p, rect| paint(p, rect, art, still, &l, seed, [roll, pick, focus], &pose, accent)));
         let info = &self.voice.info;
         ui.with(El::col().pin([None, Some(12.0), Some(11.0), Some(13.0)]).gap(1.0), |ui| {
+            if let Some(label) = self.label {
+                let size = if cell.w < 165.0 { 16.5 } else { type_::TITLE.size };
+                ui.add(El::text(label.to_string(), TextStyle { size, ..type_::TITLE }).color(WHITE).truncate());
+                ui.add(El::text(info.name.clone(), type_::NAME.weight(540.0)).color(WHITE.alpha(0.86)).truncate());
+                return;
+            }
             ui.add(El::text(info.name.clone(), type_::NAME).color(WHITE).truncate());
             ui.add(El::text(info.tagline.clone(), type_::SMALL.width(90.0)).color(WHITE.alpha(0.80)).truncate());
         });

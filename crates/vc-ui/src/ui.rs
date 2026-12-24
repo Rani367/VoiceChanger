@@ -1288,16 +1288,22 @@ impl Ui {
     }
 
     fn wheel_event(&mut self, d: Vec2, phase: Option<ScrollPhase>) -> bool {
-        let Some(p) = self.pointer else { return false };
-        // One gesture stays with the thing it started on.
-        let latched = self.wheel_target.filter(|t| self.clock - t.1 < 0.35).map(|t| t.0);
+        // One gesture stays with the thing it started on. Above all its end: without it a list that was pulled past its edge
+        // would stay there.
+        let (last, ends) = (self.wheel_target, phase == Some(ScrollPhase::End));
+        let latched = last.filter(|t| ends || self.clock - t.1 < 0.35).map(|t| t.0);
         let target = latched.or_else(|| {
-            let over = self.under(p).into_iter().map(|i| &self.hits[i]);
+            let over = self.under(self.pointer?).into_iter().map(|i| &self.hits[i]);
             let wheel: Vec<Id> = over.filter(|h| h.sense.has(Sense::WHEEL)).map(|h| h.id).collect();
             wheel.into_iter().find(|&id| !self.is_scroll(id) || self.can_scroll(id))
         });
         let Some(id) = target else { return false };
         self.wheel_target = Some((id, self.clock));
+        // After a rest it went on somewhere else.
+        if let Some((old, _)) = last.filter(|l| l.0 != id && self.is_scroll(l.0)) {
+            let now = self.clock;
+            self.scroll(old, |s| s.wheel_pixels(0.0, ScrollPhase::End, now))
+        }
         if !self.is_scroll(id) {
             self.signal(id).wheel += if phase.is_some() { d } else { d * 40.0 };
             return true;

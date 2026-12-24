@@ -113,6 +113,7 @@ impl Listener {
         self.spare = Some(p);
 
         job.hz.copy_from_slice(&self.hz);
+        job.sure.iter_mut().rev().zip(self.hz.iter().rev()).for_each(|(s, hz)| *s = (*hz > 0.0) as u8 as f32);
         // The silence after the newest sound stays in until the text encoder has seen it.
         let (heard, silence) = job.said.split_at_mut(self.phone.len());
         heard.copy_from_slice(&self.phone);

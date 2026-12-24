@@ -40,7 +40,10 @@ fn the_role_of_a_program_outranks_the_priority_of_its_threads() {
         let again = priority(|| mac::take_role(mac::BEHIND));
         seen.wait();
         assert_eq!(role, mac::BACKGROUND);
-        assert!(high > Some(50) && low.is_some_and(|p| p <= 4) && again == high, "{high:?}, {low:?}, {again:?}");
+        // Whoever starts the tests with `nice` takes as much away.
+        // SAFETY: only reads a number.
+        let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        assert!(high > Some(50 - nice) && low.is_some_and(|p| p <= 4) && again == high, "{high:?}, {low:?}, {again:?}, nice {nice}");
     });
 }
 

@@ -26,6 +26,15 @@ fn sane(x: f32, most: f32) -> f32 {
 #[serde(transparent)]
 pub struct VoiceId(pub Arc<str>);
 
+/// One of the few voices that are offered first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Best {
+    /// Its kind in plain words: "Woman", "Deep man".
+    pub label: String,
+    pub voice: VoiceId,
+}
+
 /// What the library, the cards and the search know about a voice.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VoiceInfo {
@@ -148,6 +157,12 @@ pub trait LiveEngine: Send {
     /// cannot go on panics: the caller drops it and builds a new one.
     fn process(&mut self, input: &[f32], output: &mut [f32]);
     fn reset(&mut self);
+    /// How sure the engine is that there was a pitch, 0 to 1 for each 10 ms of the input that it has judged by the last
+    /// [`LiveEngine::process`], newest last, and how many 10 ms ago the newest was heard. Who has an engine that tells
+    /// this keeps its answers to noise away from the listener ([`vc_dsp::guard`]). `None`: every answer is let through.
+    fn pitched(&self) -> Option<(&[f32], usize)> {
+        None
+    }
     /// Computing time per block over the length of the block, smoothed: 1 is all there is. `None` if the engine
     /// computes inside `process`, where the caller can measure it.
     fn load(&self) -> Option<f32> {
@@ -188,8 +203,9 @@ pub struct Converted {
 /// Builds engines and new voices. Shared, thread-safe, cheap to clone behind an `Arc`.
 pub trait Studio: Send + Sync {
     fn voices(&self) -> Arc<[Arc<Voice>]>;
-    /// Voices for the first listening, chosen to work for anyone and to differ. Empty: the caller chooses.
-    fn starters(&self) -> Vec<VoiceId> {
+    /// The best voice of a few kinds, to choose from without looking further: they work for anyone, and they differ.
+    /// Empty: the caller chooses.
+    fn best(&self) -> Vec<Best> {
         Vec::new()
     }
     fn live(&self, quality: Quality) -> Result<Box<dyn LiveEngine>>;

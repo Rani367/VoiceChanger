@@ -271,6 +271,40 @@ fn broken_samples_do_not_stay() {
     assert!(level(&y[28_800..]) > -40.0);
 }
 
+/// Key presses while nobody speaks: the networks make a voice of them, and nobody hears it. Speech stays as it was.
+#[test]
+fn only_speech_comes_out() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    if no_models() {
+        return;
+    }
+    // A stroke is a click and a short ring at 310 and 1900 Hz, five times a second, as loud as speech.
+    let ring = |t: f32, hz: f32, seconds: f32| (std::f32::consts::TAU * hz * t).sin() * (-t / seconds).exp();
+    let keys: Vec<f32> = (0..3 * 48_000).map(|i| (i % 9_600) as f32 / 48_000.0).map(|t| 0.25 * ring(t, 310.0, 0.02) + 0.2 * ring(t, 1900.0, 0.004)).collect();
+    let (speech, pause) = (speech(), vec![0.0; 28_800]);
+    let mut x = [&pause[..], &speech, &pause, &keys, &pause, &speech, &pause].concat();
+    x.iter_mut().enumerate().for_each(|(i, x)| *x += 3e-4 * (i as f32 * 12.9898).sin());
+    let from = 2 * pause.len() + speech.len();
+    let to = from + keys.len();
+    for q in QUALITIES {
+        let [with, without] = [true, false].map(|guard| {
+            let rvc = RVC.as_ref().unwrap();
+            let mut e = rvc.live_with(&Plan { wait: 5, ..rvc.guess(q) }, Options { guard, patient: true, ..Options::default() }).unwrap();
+            e.set_voice(&voice(80)).unwrap();
+            e.convert_all(&x, |_| true).unwrap()
+        });
+        println!("{q:?}: keys come out at {:.0} dBFS, with the guard at {:.0}", level(&without[from..to]), level(&with[from..to]));
+        assert!(level(&without[from..to]) > -40.0, "the networks are quiet by themselves, so this shows nothing");
+        assert!(with[from..to].iter().all(|y| *y == 0.0));
+        // Both times it is spoken. The recording begins with the rest of a consonant, and its first word 160 ms later.
+        for at in [pause.len(), to + pause.len()] {
+            let softer: Vec<usize> = (16..speech.len() / HOP).filter(|i| level(&x[at + i * HOP..][..HOP]) > -40.0 && level(&with[at + i * HOP..][..HOP]) < level(&without[at + i * HOP..][..HOP]) - 6.0).collect();
+            println!("{q:?}: hops of the word at {at} that are lost: {softer:?}");
+            assert!(softer.is_empty());
+        }
+    }
+}
+
 /// How much rougher the first millisecond of a block is than the middle one of all its milliseconds: about 1
 /// without clicks. Roughness is the largest second difference, averaged over all blocks as a logarithm.
 fn clicks(y: &[f32], block: usize) -> f32 {

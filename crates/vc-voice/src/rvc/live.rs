@@ -20,6 +20,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use vc_dsp::{clean::Listener, guard::Guard};
 
 /// Seconds spent on one block.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -52,6 +53,8 @@ pub struct Job {
     pub said: Vec<f32>,
     /// Pitch of the speaker, one value per frame.
     pub hz: Vec<f32>,
+    /// How sure it is that the frames of the block that leaves and those after it have a pitch, 0 to 1.
+    pub sure: Vec<f32>,
     /// Mean square of the input frames before, in and after the block that leaves.
     pub power: Vec<f32>,
     /// Nothing but silence for a while: the engine stands still.
@@ -75,6 +78,7 @@ impl Job {
             input: vec![0.0; s.block * HOP48],
             said: vec![0.0; s.said],
             hz: vec![0.0; s.hz],
+            sure: vec![0.0; s.block + s.look],
             power: vec![0.0; s.block + 2],
             still: false,
             output: vec![0.0; s.block * HOP48],
@@ -152,6 +156,8 @@ pub struct RvcLive {
     times: Times,
     threshold: f32,
     devices: Vec<(&'static str, Device)>,
+    /// Tells how sure it is of a pitch, so that only speech is let out.
+    pub(super) guarded: bool,
     /// Set if a device never came back from a block.
     pub(super) device_failed: Option<Arc<AtomicBool>>,
 }
@@ -166,7 +172,7 @@ impl RvcLive {
         let mut e = Self {
             chain: Chain::new(on_thread, stages)?,
             controls, speech, ready: Vec::new(), filling: None, playing: None, under_way: 0, at: 0, number: 0, clock: 0, played: 0, stream: 0,
-            restart: true, dry: false, last: 0.0, misses: 0, load: 0.0, times: Times::default(), threshold: 0.0, devices, device_failed: None, format, meeting, steps: Vec::new(),
+            restart: true, dry: false, last: 0.0, misses: 0, load: 0.0, times: Times::default(), threshold: 0.0, devices, guarded: false, device_failed: None, format, meeting, steps: Vec::new(),
         };
         e.may_wait(Vec::new());
         Ok(e)
@@ -356,11 +362,17 @@ impl RvcLive {
         // Silence after the end lets the last words out.
         let (late, mut last) = (self.latency(), [0.0; HOP48]);
         let mut y = vec![0.0; (x.len() + late).next_multiple_of(HOP48)];
+        let mut guard = self.guarded.then(|| (Guard::new(), Listener::new()));
         for (i, y) in y.as_chunks_mut::<HOP48>().0.iter_mut().enumerate() {
             let rest = x.get(i * HOP48..).unwrap_or_default();
             last.fill(0.0);
             last.iter_mut().zip(rest).for_each(|(a, b)| *a = *b);
             self.process(&last, y);
+            if let Some((guard, listener)) = &mut guard {
+                guard.hear(&last, listener.hear(&last));
+                self.pitched().iter().for_each(|(sure, age)| guard.learn(sure, *age));
+                guard.pass(y, late / HOP48);
+            }
             if i % 25 == 0 && !go_on((i * HOP48) as f32 / (x.len() + late) as f32) {
                 return None;
             }
@@ -445,6 +457,11 @@ impl LiveEngine for RvcLive {
         (self.at, self.number, self.clock, self.played, self.restart, self.dry, self.last) = (0, 0, 0, 0, true, false, 0.0);
     }
 
+    fn pitched(&self) -> Option<(&[f32], usize)> {
+        // The newest frame of a block is the last one that was collected for it.
+        let judged = |p: &Job| self.clock - (p.number + 1) * self.format.block;
+        self.guarded.then(|| self.playing.as_ref().map_or((&[][..], self.clock), |p| (&p.sure[..], judged(p))))
+    }
     fn load(&self) -> Option<f32> {
         Some(self.load)
     }

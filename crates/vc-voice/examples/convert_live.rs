@@ -7,6 +7,7 @@
 //!   --in DIR      recordings SOURCE.wav (testdata/sources)     --gate DB     fixed gate threshold instead of automatic
 //!   --prime S     the engine has heard the last S seconds of the speaker before (0)    --seconds N   only the start of each recording
 //!   --expression X   --semitones X (added to the automatic match)     --gain DB   level of the input
+//!   --unguarded   also what the networks make of noise while nobody speaks
 //! cargo run --release -p vc-voice --example convert_live -- --paced 20 --plan matrix:8_6 [--plain-threads]
 //!                                           no files: blocks at the pace of a microphone for 20 s, and how long they took
 //! cargo run --release -p vc-voice --example convert_live -- --make-check SPEECH.wav --to DIR      raw sound for check.npz
@@ -56,7 +57,7 @@ fn main() -> Fallible<()> {
         return Ok(());
     }
     let mut plan = plan(&rvc, &o)?;
-    let tweaks = || -> Fallible<Tweaks> { Ok(Tweaks { gate: o.get("gate").map(str::parse).transpose()?.map_or(Threshold::Automatic, Threshold::Fixed), patient: !o.flag("paced"), ..Tweaks::default() }) };
+    let tweaks = || -> Fallible<Tweaks> { Ok(Tweaks { gate: o.get("gate").map(str::parse).transpose()?.map_or(Threshold::Automatic, Threshold::Fixed), guard: !o.flag("unguarded"), patient: !o.flag("paced"), ..Tweaks::default() }) };
     if o.flag("paced") {
         return paced(&rvc, &plan, tweaks()?, o.get("paced").unwrap_or("20").parse()?, &root);
     }

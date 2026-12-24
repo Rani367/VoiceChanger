@@ -4,6 +4,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use vc_dsp::Block;
 use vc_dsp::clean::Clean;
+use vc_dsp::guard::Guard;
 use vc_dsp::level::{Finish, Howl, LIVE_LUFS, Loudness};
 use vc_dsp::meter::Meter;
 use vc_dsp::resample::{Quality, Resampler};
@@ -36,6 +37,7 @@ fn nothing_is_allocated_while_running() {
         let (mut shaper, mut finish) = (Shaper::new(), Finish::new(LIVE_LUFS));
         let (mut loudness, mut howl, mut meter) = (Loudness::new(), Howl::new(), Meter::new());
         let mut down = Resampler::new(48_000, 44_100, Quality::Live);
+        let mut guard = Guard::new();
         let mut low = vec![0.0; down.max_output(block)];
         let mut audio: Vec<f32> = (0..block * 10)
             .map(|i| (i as f32 * 0.02).sin() * 0.2)
@@ -51,6 +53,11 @@ fn nothing_is_allocated_while_running() {
                 howl.hear(part);
                 meter.measure(part);
                 down.process(part, &mut low);
+                for hop in part.as_chunks_mut::<480>().0 {
+                    guard.hear(hop, clean[1].voice());
+                    guard.learn(&[0.1 * round as f32; 14], 6);
+                    guard.pass(hop, 19);
+                }
             }
             clean
                 .iter_mut()
@@ -64,6 +71,7 @@ fn nothing_is_allocated_while_running() {
                 clean.iter_mut().for_each(Block::reset);
                 shaper.reset();
                 finish.reset();
+                guard.reset();
             }
         }
         assert_eq!(COUNT.with(Cell::get) - before, 0, "blocks of {block}");

@@ -49,6 +49,9 @@ window layer of `vc-ui`, and in `app/src/platform`. Everything else is portable 
 12. An engine is kept ready only for somebody who may press Start: while the window is there or the microphone is open, and for
     three minutes after that. An app that starts hidden builds none. The audio thread only hands its engine over; a job frees
     it, and the input stays closed until that is done.
+13. The changed voice is silent unless somebody speaks, whatever "Remove noise" says: an engine makes a voice of every key
+    press. `vc_dsp::guard` decides with the time that the engine's delay gives, so it adds none. "Speak as me" and the soundboard
+    do not pass through it.
 
 ## Contracts
 

@@ -39,6 +39,9 @@ Its scores are the same or better ([below](#scores)). The first networks are sti
 - The same input after `reset` gives the same output, bit by bit. The noise starts again too.
 - After half a second of noise at full volume the voice is 6 dB softer for about two seconds, because the input normalisation remembers four seconds. A knock of 0.1 s costs one second.
 - After 0.5 s below -60 dBFS the engine stands still and costs nothing.
+- **Silent unless somebody speaks.** The networks make voice-like sounds of every key press and breath. `vc_dsp::guard` hears what the engine hears, and the graph lets only the answer to speech pass. When a sound is due, 190 ms more
+  have been heard already at "Best" and 110 ms at "Fastest", so this adds no delay. Speech is known by the pitch network, whose certainty `LiveEngine::pitched` tells, and the small listener that the clean-up has anyway;
+  whispering by the listener alone. Files "like my live voice" pass through it too (`RvcLive::convert_all`). `Options::guard` turns it off for comparisons. [Numbers](../proof.md#quiet-while-nobody-speaks).
 - `Studio::know_speaker` takes 3 to 5 s of the user's own speech. `warm_up` lets a new engine hear it, then every new stream starts from there. Set voice and pitch **before** `warm_up`, because the caches depend on the pitch.
 - `change_voice` gives a running engine another voice: the block that is being filled is the first one that speaks with it. It says after how many samples that is heard,
   and touches neither memory nor locks. `None` means that the caller has to exchange engines.

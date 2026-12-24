@@ -58,7 +58,7 @@ cast! {
 pub struct ShowStudio {
     engines: ToneStudio,
     cast: Vec<VoiceInfo>,
-    starters: Vec<VoiceId>,
+    best: Vec<Best>,
     /// The voices are shown, but their models are missing: what every attempt answers.
     broken: Option<VoiceError>,
 }
@@ -66,12 +66,12 @@ pub struct ShowStudio {
 impl ShowStudio {
     /// `count` voices; beyond forty, names repeat with a number and other measurements.
     pub fn new(count: usize) -> Self {
-        Self { engines: ToneStudio::default(), cast: (0..count).map(invented).collect(), starters: Vec::new(), broken: None }
+        Self { engines: ToneStudio::default(), cast: (0..count).map(invented).collect(), best: Vec::new(), broken: None }
     }
     /// The voices that come with the app, still answering with tones.
     pub fn library() -> Self {
         let l = library::Library::built_in();
-        Self { engines: ToneStudio::default(), cast: l.entries.iter().map(|e| e.info.clone()).collect(), starters: l.starters().cloned().collect(), broken: None }
+        Self { engines: ToneStudio::default(), cast: l.entries.iter().map(|e| e.info.clone()).collect(), best: l.best.clone(), broken: None }
     }
     /// As the app is with a [`crate::silent::SilentStudio`].
     pub fn broken(why: VoiceError) -> Self {
@@ -117,8 +117,8 @@ impl Studio for ShowStudio {
         };
         self.cast.iter().enumerate().map(tone).collect()
     }
-    fn starters(&self) -> Vec<VoiceId> {
-        self.starters.clone()
+    fn best(&self) -> Vec<Best> {
+        self.best.clone()
     }
     fn live(&self, q: Quality) -> Result<Box<dyn LiveEngine>> {
         self.works()?;

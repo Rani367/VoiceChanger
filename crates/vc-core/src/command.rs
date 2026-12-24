@@ -49,6 +49,8 @@ pub enum Command {
 
     // ---- library ----
     Search(Query),
+    /// Opens the whole library, or goes back to the best voices and one's own. Remembered.
+    AllVoices(bool),
     Favourite(VoiceId, bool),
     /// Plays the user's first take in this voice.
     Preview(VoiceId),
@@ -73,7 +75,7 @@ pub enum Command {
     CloneCancel,
 
     // ---- first run, takes and player ----
-    /// Records the user reading a line, then converts it to the six starter voices.
+    /// Records the user reading a line, then converts it to the starter voices.
     ReadLine,
     StopReading,
     FinishFirstRun,

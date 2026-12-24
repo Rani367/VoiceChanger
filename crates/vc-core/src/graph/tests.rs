@@ -4,7 +4,7 @@ use crate::{
     testing::{ToneStudio, speech},
 };
 use std::sync::Arc;
-use vc_voice::{Quality, Studio, Voice, mock::MockStudio};
+use vc_voice::{LiveEngine, Params, Quality, Studio, Voice, mock::MockStudio};
 
 const SPEC: Spec = Spec { quality: Quality::Balanced, step: 0, round: 0 };
 
@@ -90,6 +90,58 @@ fn reported_latency_is_true() {
             assert_eq!(x.iter().position(|v| *v != 0.0), Some(at - Limiter::new().latency()));
         }
     }
+}
+
+/// Gives back what it hears, 190 ms later, and is told what its pitch network says.
+struct Echo(std::collections::VecDeque<f32>, [f32; 14]);
+
+impl LiveEngine for Echo {
+    fn block(&self) -> usize {
+        HOP
+    }
+    fn latency(&self) -> usize {
+        self.0.len()
+    }
+    fn warm_up(&mut self) -> vc_voice::Result<()> {
+        Ok(())
+    }
+    fn set_voice(&mut self, _: &Arc<Voice>) -> vc_voice::Result<()> {
+        Ok(())
+    }
+    fn set_params(&mut self, _: Params) {}
+    fn process(&mut self, x: &[f32], y: &mut [f32]) {
+        self.0.extend(x);
+        y.iter_mut().for_each(|y| *y = self.0.pop_front().unwrap());
+    }
+    fn reset(&mut self) {
+        self.0.iter_mut().for_each(|y| *y = 0.0);
+    }
+    fn pitched(&self) -> Option<(&[f32], usize)> {
+        Some((&self.1, 6))
+    }
+}
+
+/// Whatever an engine makes of clicks, others hear it only when somebody speaks, and the user's own voice stays as it is.
+#[test]
+fn an_engine_is_heard_only_while_somebody_speaks() {
+    let clicks: Vec<f32> = (0..96_000).map(|i| if i % 9_600 < 40 { 0.3 } else { 0.0 }).collect();
+    let loud = |x: &[f32]| x.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    let rig = |pitch: f32| {
+        let r = Rig::new();
+        let echo = Box::new(Echo(vec![0.0; 19 * HOP].into(), [pitch; 14]));
+        let path = Box::new(Path::new(echo, SPEC, MockStudio::default().voices()[6].clone(), HOP, r.health.clone()));
+        r.send(ToGraph::Voice { path, colour: colour(), overlap: true });
+        r
+    };
+    let mut r = rig(0.0);
+    r.feed(&clicks);
+    assert_eq!(loud(&r.others), 0.0);
+    r.link.controls.as_me.store(true, Relaxed);
+    r.feed(&clicks);
+    assert!(loud(&r.others) > 0.05, "as oneself: {}", loud(&r.others));
+    let mut r = rig(0.9);
+    r.feed(&speech(140.0, 4.0, 0.3, 1));
+    assert!(loud(&r.others) > 0.1, "spoken: {}", loud(&r.others));
 }
 
 /// "Speak as me" switches between two signals that are in step, so nothing is lost or doubled.

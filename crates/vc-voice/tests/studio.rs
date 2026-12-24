@@ -52,8 +52,8 @@ fn every_voice_works_for_both_engines() {
         FileVoice::of(v).unwrap();
         live.set_voice(v).unwrap();
     }
-    let starters = s.starters();
-    assert!(starters.len() == 6 && starters.iter().all(|id| voices.iter().any(|v| v.info.id == *id)));
+    let best = s.best();
+    assert!(!best.is_empty() && best.iter().all(|b| voices.iter().any(|v| v.info.id == b.voice)));
 }
 
 #[test]

@@ -344,7 +344,7 @@ const SEMITONES: f32 = 7.0;
 
 /// The engine as it must run for the stored sound.
 fn engine(rvc: &Rvc, p: &Plan, patient: bool) -> Result<super::RvcLive> {
-    let mut e = rvc.live_with(p, Options { gate: Threshold::Fixed(-60.0), noise: Noise::new(1), patient, hurry: false, glide: None })?;
+    let mut e = rvc.live_with(p, Options { gate: Threshold::Fixed(-60.0), guard: false, noise: Noise::new(1), patient, hurry: false, glide: None })?;
     let vector = rvc.speaker(ROW).ok_or_else(|| VoiceError::Model("the table of speakers is too short".into()))?;
     e.set_voice(&Arc::new(Voice { info: crate::mock::MockStudio::voice("test", 1.0, 100.0).info.clone(), data: VoiceData { engine: super::ENGINE.into(), vectors: vec![vector.clone()] } }))?;
     e.set_params(Params { semitones: SEMITONES, expression: 0.0 });

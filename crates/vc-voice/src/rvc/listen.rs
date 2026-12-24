@@ -143,6 +143,7 @@ impl Listener {
         job.still = m.still >= self.hold;
         if job.still {
             (job.times.pitch, job.times.content) = (0.0, 0.0);
+            job.sure.fill(0.0);
         } else {
             let started = Instant::now();
             self.find_pitch(job)?;
@@ -197,6 +198,8 @@ impl Listener {
         let from = m.hz.len() - good.len();
         m.hz[from..].copy_from_slice(good);
         job.hz.copy_from_slice(&m.hz);
+        let rows = &self.pitch.output(0).as_chunks::<BINS>().0[..self.s.pitch - 1];
+        job.sure.iter_mut().rev().zip(rows.iter().rev()).for_each(|(s, row)| *s = row.iter().copied().fold(0.0, f32::max));
         Ok(())
     }
 

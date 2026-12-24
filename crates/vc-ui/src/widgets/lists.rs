@@ -124,7 +124,9 @@ impl<'a> Grid<'a> {
         let id = ui.id(self.label);
         let view = ui.rect(id);
         let width = self.width.unwrap_or(if view.w > 0.0 { view.w } else { ui.size.x });
-        let view_h = if view.h > 0.0 { view.h } else { ui.size.y };
+        // A height that is given counts at once: a grid as high as its content never scrolls, also when a row is added.
+        let last = if view.h > 0.0 { view.h } else { ui.size.y };
+        let view_h = el.style.size.height.into_option().unwrap_or(last);
         if view.w == 0.0 {
             ui.animate()
         }

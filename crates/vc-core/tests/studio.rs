@@ -597,7 +597,7 @@ fn shortcuts() {
 fn settings_are_remembered_and_repaired() {
     let mut r = Rig::new();
     r.settle();
-    for c in [Favourite(voice(5), true), Choose(voice(8)), Offset(-3.0), SetVolumes(Volumes { others: 0.3, ..Default::default() }), Private { uid: "x".into(), private: true }] {
+    for c in [Favourite(voice(5), true), Choose(voice(8)), Offset(-3.0), SetVolumes(Volumes { others: 0.3, ..Default::default() }), Private { uid: "x".into(), private: true }, AllVoices(true)] {
         r.send(c);
     }
     r.run(1.0);
@@ -612,6 +612,20 @@ fn settings_are_remembered_and_repaired() {
     let s = r.state();
     assert_eq!(*s.library.favourites, [voice(5), voice(6)], "the last change was saved while quitting");
     assert_eq!((s.sound.as_ref().unwrap().tuning.offset, s.board.volumes.others), (-3.0, 0.3));
+    assert!(s.library.all, "the whole library stays open");
+    assert!(s.notices.is_empty(), "{:?}", s.notices);
+    r.manual.quit();
+
+    // The version before the best voices knew nothing of them.
+    let file = dir.path().join("settings.json");
+    let now = std::fs::read_to_string(&file).unwrap();
+    let old = now.replace("\"all_voices\": true,", "").replace("\"all_voices\":true,", "");
+    assert!(old.len() < now.len());
+    std::fs::write(&file, old).unwrap();
+    let mut r = Rig::bare(dir.clone(), ToneStudio::default());
+    r.settle();
+    let s = r.state();
+    assert_eq!((&s.sound.as_ref().unwrap().voice, s.library.favourites.len(), s.library.all), (&voice(8), 2, false));
     assert!(s.notices.is_empty(), "{:?}", s.notices);
     r.manual.quit();
 

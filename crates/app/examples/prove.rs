@@ -9,7 +9,7 @@
 //! ```text
 //! 0    say testdata/sources/Antoni.wav 6      from its sixth second on; whatever is said ends when something else begins
 //! 0    voice Serenade
-//! 5.5  mute on          also: me on, hear on, power on, quality best|balanced|fastest|auto
+//! 5.5  mute on          also: me on, hear on, power on, quality best|balanced|fastest|auto, noise off|pauses|normal|strong
 //! 6    character robot 0.5      `character off` ends it
 //! 8    convert FILE     8 take FILE     8 record on
 //! 9    read FILE        reads the line of the first run, with FILE as the user
@@ -31,7 +31,7 @@ use std::{
 };
 use vc_audio::{Backend, Direction, NativeBackend, ring::ring, synthetic::{SYNTHETIC_MIC_UID, Synthetic}};
 use vc_core::{
-    Command::*, Config, Core, Fact, Permission, State, chain::Character, codec,
+    Command::*, Config, Core, Fact, Permission, State, chain::{Character, Cleanup}, codec,
     state::{Choice, Export, Progress, Sound},
     store::Scratch,
 };
@@ -157,6 +157,7 @@ fn main() -> Fallible<()> {
             ["hear", on] => HearMyself { on: *on == "on", anyway: true },
             ["power", on] => Power(*on == "on"),
             ["record", on] => Record(*on == "on"),
+            ["noise", n] => SetCleanup(match *n { "off" => Cleanup::Off, "pauses" => Cleanup::Pauses, "normal" => Cleanup::Normal, _ => Cleanup::Strong }),
             ["character", "off"] => SetCharacter(None),
             ["character", id, amount] => SetCharacter(Some(Character { id: id.to_string(), amount: amount.parse()? })),
             ["pitch", x] => Offset(x.parse()?),

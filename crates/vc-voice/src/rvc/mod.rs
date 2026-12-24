@@ -86,6 +86,8 @@ pub struct Plan {
 /// Everything that only measuring and testing need to change.
 pub struct Options {
     pub gate: Threshold,
+    /// Silence unless somebody speaks, see [`crate::LiveEngine::pitched`]. Off only for comparisons.
+    pub guard: bool,
     pub noise: Noise,
     pub patient: bool,
     /// A patient engine computes at the priority of the live voice, because somebody waits.
@@ -96,7 +98,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { gate: Threshold::Automatic, noise: Noise::new(1), patient: false, hurry: false, glide: None }
+        Self { gate: Threshold::Automatic, guard: true, noise: Noise::new(1), patient: false, hurry: false, glide: None }
     }
 }
 
@@ -221,7 +223,10 @@ impl Rvc {
 
         if p.networks == Networks::Approved {
             let nets = self.approved.as_ref().ok_or_else(|| VoiceError::Model(format!("the folder {APPROVED} is missing")))?;
-            return nets.live(&p.size, meeting, o, controls);
+            let guarded = o.guard;
+            let mut engine = nets.live(&p.size, meeting, o, controls)?;
+            engine.guarded = guarded;
+            return Ok(engine);
         }
         let s = self.spec.size(&p.size)?;
         let mut spec = self.spec.clone();
@@ -246,6 +251,7 @@ impl Rvc {
         // A recording can wait: at the priority of the live voice it would slow the whole computer down.
         let on_thread: fn() = if meeting.patient && !o.hurry { || {} } else { self.runtime.on_thread };
         let mut engine = RvcLive::new(format, meeting, on_thread, stages, devices, controls, speech)?;
+        engine.guarded = o.guard;
         engine.device_failed = on_graphics.then(|| self.graphics_failed.clone());
         Ok(engine)
     }

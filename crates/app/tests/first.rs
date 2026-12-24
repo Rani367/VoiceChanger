@@ -126,6 +126,25 @@ fn from_launch_to_another_voice_in_a_minute() {
     assert_eq!(s.sound.as_ref().unwrap().voice, right);
 }
 
+/// With the voices of the app itself: the first ones are the best ones, called by their kind, and they are there again afterwards.
+#[test]
+fn the_first_voices_are_the_best_ones() {
+    let mut b = Bench::first(1180.0, 760.0, 1.0, ShowStudio::library(), ALL);
+    read(&mut b);
+    let s = b.state();
+    let six = b.shell.view.welcome.six();
+    assert!(six.len() == s.library.best.len() && s.library.best.iter().all(|x| six.contains(&x.voice)));
+    let named = |b: &Bench, start: &str| b.names().into_iter().find(|n| n.starts_with(start)).unwrap_or_else(|| panic!("no {start}: {:?}", b.names()));
+    b.click(&named(&b, "Woman: "));
+    b.run(1.0);
+    b.click(&named(&b, "Use "));
+    b.run(1.5);
+    b.click("Look around first");
+    b.run(1.5);
+    assert_eq!(b.state().sound.as_ref().unwrap().voice, s.library.best[0].voice);
+    assert!(b.sees("Best voices") && !b.sees("Search voices"));
+}
+
 #[test]
 fn with_keys_alone() {
     let mut b = first(BARE);

@@ -1,6 +1,6 @@
 # The voice library
 
-114 voices come with the program: 102 speakers of a public speech corpus that passed the tests in [engines/rvc.md](engines/rvc.md), and 12 blends that fill gaps between them. One more, Linen (p253), was taken out later because its live sound scored below the bar ([engines/README.md](engines/README.md)): it is on the shelf "Hidden" in `words.tsv`. 24 are on the first shelf ("featured"), and 6 of those are offered on the first run ("starters").
+114 voices come with the program: 102 speakers of a public speech corpus that passed the tests in [engines/rvc.md](engines/rvc.md), and 12 blends that fill gaps between them. One more, Linen (p253), was taken out later because its live sound scored below the bar ([engines/README.md](engines/README.md)): it is on the shelf "Hidden" in `words.tsv`. Six of them are the [best voices](#the-best-voices): the app shows them first, and the first run uses them too.
 
 | File | What it is |
 |---|---|
@@ -8,6 +8,7 @@
 | `crates/vc-voice/src/library.rs` | Loads it. Its tests check every rule on this page that a program can check |
 | `tools/ml/library/words.tsv` | Names, taglines, descriptions, shelf. **Edit texts here**, then run `build.py` |
 | `tools/ml/library/measured.json` | Pitch, traits and scores of every voice, with the raw measures behind them |
+| `tools/ml/library/best.json` | Scores of the 31 voices the best ones were chosen from, recording by recording, from `best.py`. The choice itself is `BEST` in `build.py` |
 | `tools/ml/library/blends.json` | Recipes of the blends |
 
 ## Where the voices come from
@@ -64,13 +65,49 @@ They had to pass the bar of the speakers: naturalness (mos) at least 4.0 on aver
 
 Choosing 12 of 73 on four sources could favour lucky ones, so the 12 were also scored on four sources that had no part in the choice (Darius, Deepak, Erick, Glenn): mos 4.27 on average, against 4.20 for 18 speakers on the same sources. Deepak is hard for every voice: 3.75 for the blends, 3.83 for the speakers, with single files down to 3.53 for both. The blends below 73 Hz have a lower ovrl (3.09 to 3.16) than most speakers (3.32 on average).
 
-## First shelf
+## The best voices
 
-Featured voices are spread over pitch, traits, accent and presentation, starting from the starters: `shelf.py` proposes the voice farthest from those already chosen, minus a penalty for weaker scores. Two picks were then changed by hand: Flannel, second in the ranking of all speakers, replaced Fleece, which scored lower, and Horizon replaced Quartz, to have a third voice in between.
+114 voices are too many to choose from, so the app begins with one voice for each of six kinds. "Best" is a measurement, and **nobody has listened**. The cards say
+"Woman", not "the best woman".
 
-The starters have to work for anyone, so 18 well-ranked speakers were converted from ten sources instead of four. Two were chosen from each third of the range, for good worst cases and for contrast:
+| Kind | Voice | Hz | mos | lowest | similarity | words changed | on four whole recordings: mos, lowest, words changed |
+|---|---|---|---|---|---|---|---|
+| Woman | Papaya | 201 | 4.02 | 2.81 | 0.57 | 24 % | 4.12, 3.62, 23 % |
+| Man | Acorn | 94 | 4.23 | 3.96 | 0.60 | 16 % | not measured |
+| Soft woman | Flannel | 184 | 3.99 | 2.66 | 0.69 | 18 % | 3.98, 3.33, 10 % |
+| Deep man | Parchment | 76 | 4.10 | 3.60 | 0.63 | 16 % | 4.29, 3.83, 12 % |
+| Bright woman | Solstice | 240 | 4.06 | 3.54 | 0.58 | 26 % | 4.08, 3.58, 15 % |
+| Husky woman | Bonfire | 206 | 4.02 | 3.24 | 0.57 | 21 % | 4.14, 3.78, 20 % |
 
-| Starter | Hz | mos over 10 sources | lowest file | similarity | wrong words |
+**How.** From `measured.json` we took 31 speakers, five to eight for each kind that could be one (blends are left out: nobody has recorded them, so there is nothing to compare
+them with). The live engine at "Best" spoke with each of them for all ten recordings of `testdata/sources`, women and men between 72 and 365 Hz, and `best.py` scored the
+310 files. To save time only the last 5 s of each recording were used, and the engine had not heard the speaker before. So the numbers are lower than others on this page: the
+31 voices have 3.94 on average. Then seven voices with open questions spoke four recordings on which they had differed (Darius, Deepak, Glenn, Midlands) in full, with an engine that
+knew the speaker, as in the app. Words are counted on seven recordings, 76 words in all, or on three of the four, 60 words.
+
+**How sure.** Differences are file by file, with their standard error.
+
+- **Man** is the clearest: Acorn has the best average and the best worst case of all 31. Its lead over the next men (Tundra, Gingham, Summit, Orchard, Anchor) is only 0.06 to 0.09, ± 0.07.
+- **Woman:** Papaya, Bonfire, Flannel and Dolphin cannot be told apart (0.00 to 0.06, ± 0.06 to 0.11). Bonfire has the better worst case, but it is the breathiest and one of the roughest
+  women here. "Woman" without another word has to be a voice without extremes, so that is Papaya, and Bonfire became a kind of its own.
+- **Soft woman:** Flannel is ahead of Lullaby (+0.27 ± 0.09) and Barley (+0.46 ± 0.06), less surely of Cosmos and Mulberry (+0.10 ± 0.05, +0.11 ± 0.10).
+- **Bright woman:** Solstice and Mica are equal (0.00 ± 0.06), and also in full (+0.10 ± 0.14). Solstice changes fewer words in `measured.json` (5 against 11 %) and is farther from "Woman".
+- **Deep man:** Parchment, Tundra and Ocelot are equal (0.02 to 0.06, ± 0.04 to 0.09). Parchment changes fewer words than Tundra, both times (16 against 24 %, 12 against 27 %). Tundra is closer to its speaker (0.77).
+- **Artefacts** decided nothing. The pitch leaves the melody by more than 3 semitones in 1.7 to 3.0 % of the frames, most often for Deepak (4 to 11 %), and in full with
+  Parchment for Glenn too (7 %). On average no voice is noticeably noisier than the clip of its speaker (0.3 dB at most).
+- **A rough man** was dropped: the best four (Trombone, Marmalade, Toucan, Timber) are 0.23 to 0.38 behind Acorn, each by three standard errors or more.
+- **The user's own pitch does not change the choice.** For the four recordings above 140 Hz Bonfire is better than Papaya (0.20 ± 0.09), for the six below Papaya is (0.14 ± 0.15). That is a hint, not
+  enough for a rule.
+- Deep speakers lose nothing with high voices: five of the women have a mos of 4.31 to 4.49 on the full recordings of Darius (72 Hz) and Midlands (79 Hz). So the app does not warn that one of these six is far from the user's own voice.
+
+## Featured voices
+
+24 voices are marked "featured": a spread over pitch, traits, accent and presentation. The app does not show the mark. `shelf.py` starts from a few voices and adds the one farthest from those already
+chosen, minus a penalty for weaker scores. Two picks were then changed by hand: Flannel, second in the ranking of all speakers, replaced Fleece, which scored lower, and Horizon replaced Quartz, to have a third voice in between.
+
+It started from six voices that were the first run until the best voices took their place. They had been chosen from 18 speakers with ten whole recordings, converted as files:
+
+| Voice | Hz | mos over 10 sources | lowest file | similarity | wrong words |
 |---|---|---|---|---|---|
 | Serenade | 88 | 4.30 | 3.72 | 0.68 | 6 % |
 | Anchor | 114 | 4.44 | 3.92 | 0.67 | 5 % |
@@ -78,8 +115,6 @@ The starters have to work for anyone, so 18 well-ranked speakers were converted 
 | Galleon | 178 | 4.36 | 3.96 | 0.69 | 6 % |
 | Lullaby | 200 | 4.30 | 3.91 | 0.67 | 4 % |
 | Solstice | 240 | 4.39 | 3.97 | 0.62 | 5 % |
-
-Converted live (`rvc/stream.py`, 146 ms setting, the usual four sources), the six score mos 4.24 to 4.44, no file below 4.03, similarity 0.66 to 0.74 and 7 to 14 % wrong words. Every other score on this page is for whole files, and only the starters were also scored live.
 
 Wrong words leave out three sources: Andrea and Erick, which are not in English as far as the transcriber can tell, and Glenn, whose original it already misreads.
 
@@ -95,6 +130,8 @@ python library/build.py            # writes voices.json and the table below
 cargo test -p vc-voice library
 ```
 
+For the best voices: `convert_live` ([commands](engines/README.md#commands)) with the voices as targets and all recordings, then `python library/best.py FOLDER`.
+
 `collect.py` lists what WORK must hold.
 
 ## All voices
@@ -108,18 +145,18 @@ Deep to high. Scores are `score.py` means over four sources, whole-file conversi
 | Canyon (featured) | Rough, roomy bass | 70 | masculine | Mixed | 1.0 | 1.0 | 0.4 | 4.45 | 3.09 | 7 | p326 + p281 |
 | Fathom | Dark, hushed depths | 71 | masculine | Mixed | 0.8 | 0.5 | 0.2 | 4.52 | 3.11 | 5 | p237 + p256 |
 | Basalt | Husky bedrock | 72 | masculine | Mixed | 0.6 | 0.7 | 0.5 | 4.55 | 3.16 | 8 | p256 + p274 |
-| Parchment | Husky, bottomless bass | 76 | masculine | English | 1.0 | 0.7 | 0.1 | 4.55 | 3.23 | 5 | p254 |
+| Parchment **(Deep man)** | Husky, bottomless bass | 76 | masculine | English | 1.0 | 0.7 | 0.1 | 4.55 | 3.23 | 5 | p254 |
 | Tundra (featured) | Low, hushed, warm | 78 | masculine | Scottish | 1.0 | 0.5 | 0.0 | 4.40 | 3.31 | 7 | p237 |
 | Plume (featured) | Weightless bass | 79 | masculine | Australian | 0.9 | 0.5 | 0.5 | 4.45 | 3.18 | 7 | p326 |
 | Ocelot | Neatly raked gravel | 84 | masculine | English | 0.4 | 0.7 | 0.4 | 4.57 | 3.40 | 7 | p256 |
-| Serenade (starter) | Smooth low end | 88 | masculine | Irish | 0.6 | 0.0 | 0.3 | 4.36 | 3.39 | 7 | p245 |
+| Serenade (featured) | Smooth low end | 88 | masculine | Irish | 0.6 | 0.0 | 0.3 | 4.36 | 3.39 | 7 | p245 |
 | Biscuit | Shaded, woody, low | 89 | masculine | Scottish | 0.4 | 0.5 | 0.3 | 4.37 | 3.39 | 7 | p281 |
 | Lagoon | Low, warm, sheltered | 90 | masculine | Mixed | 0.7 | 0.5 | 0.1 | 4.36 | 3.39 | 5 | p270 + p245 |
 | Jigsaw | Firm and gravelly | 93 | masculine | Unknown | 0.2 | 0.8 | 0.4 | 4.25 | 3.41 | 7 | p347 |
 | Timber | Rolling low rumble | 93 | masculine | Unknown | 0.6 | 0.8 | 0.5 | 4.33 | 3.44 | 7 | p360 |
 | Marmalade (featured) | Rough-hewn and deep | 93 | masculine | Scottish | 0.4 | 0.8 | 0.5 | 4.46 | 3.44 | 7 | p284 |
 | Bellows | Low-lit and breathy | 94 | masculine | Canadian | 1.0 | 0.5 | 0.1 | 4.38 | 3.38 | 8 | p316 |
-| Acorn | Deep and sturdy | 94 | masculine | English | 0.1 | 0.4 | 0.4 | 4.52 | 3.45 | 5 | p274 |
+| Acorn **(Man)** | Deep and sturdy | 94 | masculine | English | 0.1 | 0.4 | 0.4 | 4.52 | 3.45 | 5 | p274 |
 | Tempo | Dense and direct | 97 | masculine | American | 0.0 | 0.6 | 0.6 | 4.30 | 3.49 | 7 | p311 |
 | Fleece | Warm night air | 97 | masculine | Unknown | 0.9 | 0.0 | 0.0 | 4.29 | 3.37 | 7 | p345 |
 | Rocket | Deep with bite | 99 | masculine | American | 0.0 | 0.7 | 0.7 | 4.23 | 3.33 | 7 | p334 |
@@ -140,7 +177,7 @@ Deep to high. Scores are `score.py` means over four sources, whole-file conversi
 | Sundial | Clean-cut depth | 110 | masculine | Scottish | 0.1 | 0.2 | 0.6 | 4.36 | 3.37 | 7 | p285 |
 | Button | Deep, clear glass | 112 | masculine | English | 0.0 | 0.2 | 0.5 | 4.36 | 3.39 | 5 | p259 |
 | Gingham | Low, finely textured | 113 | masculine | English | 0.4 | 0.6 | 0.5 | 4.52 | 3.30 | 11 | p258 |
-| Anchor (starter) | Warm, firm, low | 114 | masculine | Irish | 0.2 | 0.3 | 0.3 | 4.45 | 3.37 | 7 | p298 |
+| Anchor (featured) | Warm, firm, low | 114 | masculine | Irish | 0.2 | 0.3 | 0.3 | 4.45 | 3.37 | 7 | p298 |
 | Archway | Uncluttered depth | 114 | masculine | Scottish | 0.2 | 0.3 | 0.3 | 4.40 | 3.33 | 8 | p241 |
 | Easel (featured) | Compact and low | 115 | masculine | Indian | 0.3 | 0.6 | 0.4 | 4.44 | 3.33 | 7 | p251 |
 | Quince | Grainy but clear | 115 | masculine | Scottish | 0.4 | 0.6 | 0.5 | 4.37 | 3.34 | 5 | p271 |
@@ -159,7 +196,7 @@ Deep to high. Scores are `score.py` means over four sources, whole-file conversi
 | Riverbend (featured) | Airy, pebbled middle | 140 | between | Mixed | 0.7 | 0.9 | 0.5 | 4.42 | 3.19 | 7 | p262 + p363 |
 | Voyage | True middle ground | 143 | masculine | Scottish | 0.5 | 0.4 | 0.4 | 4.39 | 3.26 | 11 | p255 |
 | Horizon (featured) | Clear, level, bright | 145 | between | Mixed | 0.0 | 0.3 | 0.6 | 4.44 | 3.26 | 7 | p285 + p288 |
-| Oxbow (starter) | Dark-toned middle | 152 | masculine | English | 0.5 | 0.4 | 0.0 | 4.48 | 3.25 | 4 | p273 |
+| Oxbow (featured) | Dark-toned middle | 152 | masculine | English | 0.5 | 0.4 | 0.0 | 4.48 | 3.25 | 4 | p273 |
 | Satchel (featured) | Somewhere in between | 153 | between | Unknown | 0.3 | 0.4 | 0.4 | 4.30 | 3.26 | 4 | p343 |
 | Calico | Airy middle register | 158 | feminine | Scottish | 0.7 | 0.5 | 0.5 | 4.42 | 3.24 | 5 | p262 |
 | Sandstone | Rugged, warm middle | 162 | feminine | Irish | 0.5 | 1.0 | 0.4 | 4.44 | 3.31 | 7 | p313 |
@@ -169,13 +206,13 @@ Deep to high. Scores are `score.py` means over four sources, whole-file conversi
 | Kayak | Bright, exact middle | 175 | feminine | Unknown | 0.2 | 0.2 | 0.7 | 4.38 | 3.32 | 5 | p341 |
 | Atoll | Smooth and feathery | 176 | feminine | English | 0.6 | 0.1 | 0.4 | 4.35 | 3.33 | 7 | p229 |
 | Russet | Warm, lightly frayed | 178 | feminine | English | 0.6 | 0.6 | 0.4 | 4.08 | 3.29 | 4 | p225 |
-| Galleon (starter) | Warm middle weave | 178 | feminine | American | 0.5 | 0.6 | 0.4 | 4.40 | 3.40 | 5 | p308 |
+| Galleon (featured) | Warm middle weave | 178 | feminine | American | 0.5 | 0.6 | 0.4 | 4.40 | 3.40 | 5 | p308 |
 | Mulberry | Mellow and cushioned | 179 | feminine | Scottish | 0.5 | 0.4 | 0.2 | 4.32 | 3.27 | 5 | p265 |
 | Tamarack | Textured upper middle | 180 | feminine | English | 0.5 | 0.8 | 0.5 | 4.44 | 3.27 | 5 | p231 |
 | Kestrel (featured) | Sharp, sparkling grain | 180 | feminine | Scottish | 0.1 | 0.7 | 0.9 | 4.42 | 3.36 | 4 | p234 |
 | Umbrella | Rounded and even | 182 | feminine | American | 0.5 | 0.1 | 0.4 | 4.32 | 3.27 | 4 | p306 |
 | Pavilion | Open and smooth | 183 | feminine | American | 0.4 | 0.2 | 0.6 | 4.22 | 3.32 | 7 | p333 |
-| Flannel (featured) | Soft evening tone | 184 | feminine | English | 0.8 | 0.4 | 0.2 | 4.41 | 3.29 | 5 | p269 |
+| Flannel **(Soft woman)** | Soft evening tone | 184 | feminine | English | 0.8 | 0.4 | 0.2 | 4.41 | 3.29 | 5 | p269 |
 | Cosmos | Warm and whispery | 185 | feminine | American | 0.9 | 0.4 | 0.3 | 4.33 | 3.25 | 7 | p330 |
 | Hammock | Soft, smooth, sheltered | 185 | feminine | Unknown | 0.6 | 0.1 | 0.2 | 4.17 | 3.32 | 5 | p280 |
 | Windmill | Bright and husky | 186 | feminine | English | 0.8 | 0.8 | 0.7 | 4.31 | 3.38 | 5 | p239 |
@@ -197,13 +234,13 @@ Deep to high. Scores are `score.py` means over four sources, whole-file conversi
 | Dovetail | Perfectly clear | 197 | feminine | Canadian | 0.0 | 0.0 | 0.6 | 4.24 | 3.41 | 7 | p312 |
 | Poplar | Gentle high drift | 199 | feminine | Northern Irish | 0.6 | 0.3 | 0.4 | 4.30 | 3.27 | 11 | p238 |
 | Lantern (featured) | Bright and weightless | 199 | feminine | South African | 0.5 | 0.5 | 0.8 | 4.37 | 3.34 | 7 | p336 |
-| Lullaby (starter) | Warm and cloudlike | 200 | feminine | English | 0.7 | 0.2 | 0.1 | 4.34 | 3.26 | 4 | p244 |
+| Lullaby (featured) | Warm and cloudlike | 200 | feminine | English | 0.7 | 0.2 | 0.1 | 4.34 | 3.26 | 4 | p244 |
 | Nebula | High, husky breeze | 201 | feminine | English | 0.9 | 0.6 | 0.6 | 4.23 | 3.35 | 7 | p277 |
-| Papaya (featured) | High and seamless | 201 | feminine | English | 0.4 | 0.0 | 0.5 | 4.37 | 3.37 | 4 | p233 |
+| Papaya **(Woman)** | High and seamless | 201 | feminine | English | 0.4 | 0.0 | 0.5 | 4.37 | 3.37 | 4 | p233 |
 | Lattice | Neat, bright, high | 202 | feminine | American | 0.3 | 0.2 | 0.8 | 4.35 | 3.31 | 5 | p339 |
 | Driftwood | Nearly a whisper | 203 | feminine | American | 1.0 | 0.6 | 0.2 | 4.12 | 3.30 | 9 | p329 |
 | Pelican | High with crackle | 204 | feminine | English | 0.5 | 0.8 | 0.6 | 4.33 | 3.33 | 5 | p250 |
-| Bonfire (featured) | Airy and tousled | 206 | feminine | Irish | 1.0 | 0.9 | 0.5 | 4.44 | 3.34 | 4 | p283 |
+| Bonfire **(Husky woman)** | Airy and tousled | 206 | feminine | Irish | 1.0 | 0.9 | 0.5 | 4.44 | 3.34 | 4 | p283 |
 | Barley | Warm, floating, high | 212 | feminine | Canadian | 0.7 | 0.4 | 0.3 | 4.37 | 3.30 | 4 | p303 |
 | Jubilee | Brilliant and direct | 214 | feminine | Indian | 0.3 | 0.4 | 0.9 | 4.16 | 3.28 | 7 | p248 |
 | Yarrow | Bright, airy lift | 215 | feminine | Unknown | 0.8 | 0.6 | 0.7 | 4.29 | 3.29 | 5 | p351 |
@@ -213,7 +250,7 @@ Deep to high. Scores are `score.py` means over four sources, whole-file conversi
 | Zither | Fizz and shine | 226 | feminine | American | 0.7 | 0.9 | 1.0 | 4.20 | 3.34 | 5 | p305 |
 | Fiddle | High-voltage edge | 232 | feminine | English | 0.2 | 1.0 | 1.0 | 4.23 | 3.24 | 7 | p236 |
 | Topaz | Thin bright line | 233 | feminine | Northern Irish | 0.0 | 0.3 | 0.9 | 4.34 | 3.22 | 12 | p261 |
-| Solstice (starter) | Sparkling and smooth | 240 | feminine | Canadian | 0.4 | 0.2 | 0.8 | 4.39 | 3.38 | 5 | p307 |
+| Solstice **(Bright woman)** | Sparkling and smooth | 240 | feminine | Canadian | 0.4 | 0.2 | 0.8 | 4.39 | 3.38 | 5 | p307 |
 | Hopscotch (featured) | Sparks up high | 244 | feminine | American | 0.6 | 0.9 | 0.9 | 4.31 | 3.23 | 4 | p310 |
 | Banjo | Dazzling top note | 247 | feminine | Canadian | 0.1 | 0.9 | 1.0 | 4.34 | 3.32 | 8 | p317 |
 | Chime | High, clean ring | 252 | feminine | Mixed | 0.3 | 0.2 | 0.9 | 4.41 | 3.26 | 7 | p282 + p307 |

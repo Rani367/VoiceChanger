@@ -511,7 +511,7 @@ fn stream(name: &str, g: &Golden, mut engine: RvcLive, limit: f32) {
 }
 
 fn as_recorded(g: &Golden, block: usize) -> Options {
-    Options { gate: Threshold::Fixed(g.f64("gate_db")[0] as f32), noise: noise_of(g, block), patient: true, hurry: false, glide: Some(0) }
+    Options { gate: Threshold::Fixed(g.f64("gate_db")[0] as f32), guard: false, noise: noise_of(g, block), patient: true, hurry: false, glide: Some(0) }
 }
 
 /// 1.2 s in 30 blocks.

@@ -278,7 +278,7 @@ impl Mine {
                     }
                 }
             }
-            let card = Card { id, voice: v, picked: chosen.as_ref() == Some(id), hidden: flying.as_ref() == Some(id), landing: false, pose: Pose::default(), scale };
+            let card = Card { id, voice: v, label: None, picked: chosen.as_ref() == Some(id), hidden: flying.as_ref() == Some(id), landing: false, pose: Pose::default(), scale };
             if let Some(a) = card.ui(ui, cx, cell) {
                 act = Some(a)
             }

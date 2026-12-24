@@ -10,7 +10,10 @@ use vc_core::{
 };
 use vc_ui::{
     app::App,
+    geom::{Rect, vec2},
     input::{Event, KeyPress, Mods, NamedKey},
+    motion::ScrollPhase,
+    ui::Sense,
 };
 use voice_changer::{
     platform::Event as News,
@@ -921,4 +924,131 @@ fn measuring_ends_when_it_fails() {
     b.rest(6.0);
     assert!(matches!(again(&mut b, false), Some(Again::Done { .. })));
     assert!(b.state().quality.loads.is_some());
+}
+
+/// How far the words in a part of the window have moved since then. `None` if none of them can be seen any more.
+fn moved(b: &Bench, before: &[(String, Rect)], at: Rect) -> Option<f32> {
+    let now = b.h.ui.texts();
+    let same = |x: &(String, Rect)| now.iter().find(|n| n.0 == x.0 && (n.1.x - x.1.x).abs() < 1.0).map(|n| n.1.y - x.1.y);
+    before.iter().filter(|x| at.contains(x.1.center())).find_map(same)
+}
+
+/// Whatever scrolls anywhere in the app, in either window, goes back at once from both of its ends: with a trackpad, with a
+/// wheel that has notches, and with a mouse that sends pixels and never says that a movement begins or ends.
+#[test]
+fn everything_scrolls_back_from_its_ends() {
+    let mut seen = 0;
+    for (w, h) in [(820.0, 560.0), (1180.0, 760.0)] {
+        let mut b = Bench::cast(w, h, 1.0, ShowStudio::library(), ALL);
+        let some: Vec<_> = b.state().library.voices.iter().map(|v| v.info.id.clone()).take(30).collect();
+        some.iter().for_each(|v| b.send(Command::Favourite(v.clone(), true)));
+        b.send(Command::Choose(some[0].clone()));
+        b.run(1.0);
+        let pages = [(Place::Voices, false, false), (Place::Voices, true, false), (Place::Voices, true, true), (Place::Studio, true, false), (Place::Soundboard, true, false), (Place::Mine, true, false), (Place::Settings, true, false)];
+        for (place, all, sound) in pages {
+            b.shell.view.go(place);
+            b.shell.view.sound.open = sound;
+            b.send(Command::AllVoices(all));
+            b.run(2.0);
+            let wheels: Vec<Rect> = b.h.ui.hit_rects().filter(|x| x.1.has(Sense::WHEEL) && x.0.h > 80.0 && x.0.w > 80.0).map(|x| x.0).collect();
+            for at in wheels {
+                for device in 0..3 {
+                    // Beside the cards, which would play.
+                    b.h.move_to(at.x + 3.0, at.center().y);
+                    let turn = |b: &mut Bench, n: usize, d: f32| {
+                        let send = |b: &mut Bench, y: f32, phase| b.h.event(Event::Scroll(vec2(0.0, y), phase));
+                        if device == 0 {
+                            send(b, 0.0, ScrollPhase::Begin);
+                        }
+                        for i in 0..n {
+                            if device == 0 && i == n / 2 {
+                                send(b, 0.0, ScrollPhase::End);
+                                send(b, 0.0, ScrollPhase::Begin);
+                            }
+                            if device == 1 { b.h.event(Event::Wheel(vec2(0.0, d / 64.0))) } else { send(b, d, ScrollPhase::Move) };
+                            b.frame();
+                        }
+                        if device == 0 {
+                            send(b, 0.0, ScrollPhase::End);
+                        }
+                    };
+                    let start = b.h.ui.texts().to_vec();
+                    turn(&mut b, 200, 60.0);
+                    if moved(&b, &start, at).is_some_and(|d| d.abs() < 8.0) {
+                        // Everything in it can be seen.
+                        continue;
+                    }
+                    seen += 1;
+                    for d in [-10.0, 10.0] {
+                        let end = b.h.ui.texts().to_vec();
+                        turn(&mut b, 12, d);
+                        b.run(0.5);
+                        let by = moved(&b, &end, at);
+                        assert!(by.is_none_or(|by| by * d < -400.0), "{place:?} {all} {sound}, {w} wide, {at:?}, device {device}: it moved by {by:?}");
+                        turn(&mut b, 200, -60.0);
+                    }
+                    b.run(0.6);
+                }
+            }
+        }
+    }
+    assert!(seen >= 24, "{seen}");
+}
+
+/// Somebody looked through the whole library with the arrows and went back. A letter means the voice they can see.
+#[test]
+fn keys_never_mean_a_voice_that_cannot_be_seen() {
+    let mut b = Bench::cast(1180.0, 760.0, 1.0, ShowStudio::library(), ALL);
+    let best = b.state().library.best[0].voice.clone();
+    b.send(Command::Choose(best.clone()));
+    b.send(Command::AllVoices(true));
+    b.run(1.5);
+    let card = b.names().into_iter().find(|n| n.starts_with(&format!("{}, ", words::name_of(&b.state(), &best)))).expect("its card");
+    b.click(&card);
+    b.key(NamedKey::ArrowRight);
+    b.key(NamedKey::ArrowRight);
+    b.h.move_to(5.0, 300.0);
+    b.click("Best voices");
+    b.run(1.0);
+    b.h.move_to(5.0, 300.0);
+    b.frame();
+    b.text("f");
+    b.run(0.5);
+    assert_eq!(*b.state().library.favourites, [best]);
+}
+
+/// A second row of one's own voices appears below the first. Nothing jumps, and one that is deleted leaves no hole.
+#[test]
+fn ones_own_voices_come_and_go() {
+    let mut b = Bench::cast(820.0, 560.0, 1.0, ShowStudio::library(), ALL);
+    let others: Vec<_> = b.state().library.voices.iter().map(|v| v.info.clone()).filter(|v| b.state().library.best.iter().all(|x| x.voice != v.id)).take(12).collect();
+    let card = |i: usize| format!("{}, {}", others[i].name, others[i].tagline);
+    b.send(Command::Choose(others[0].id.clone()));
+    b.run(1.0);
+    b.h.move_to(600.0, 300.0);
+    b.h.event(Event::Wheel(vec2(0.0, 9.0)));
+    b.run(1.0);
+    for (i, v) in others.iter().enumerate().skip(1) {
+        b.send(Command::Favourite(v.id.clone(), true));
+        b.frame();
+        let mut at = Vec::new();
+        for _ in 0..90 {
+            b.frame();
+            at.extend(b.h.ui.find(&card(1)).map(|r| r.y - b.h.rect("Yours").y));
+        }
+        let (low, high) = at.iter().fold((f32::MAX, f32::MIN), |(l, h), y| (l.min(*y), h.max(*y)));
+        assert!(i == 1 || high - low < 3.0, "with {i}, the first one jumps between {low} and {high}");
+    }
+    b.send(Command::Blend { parts: vec![(others[0].id.clone(), 1.0), (others[1].id.clone(), 1.0)], name: "Halfway".into() });
+    b.until("blended", |s| s.library.voices.iter().any(|v| v.info.name == "Halfway"));
+    let mine = b.voice("Halfway");
+    b.send(Command::Choose(mine.clone()));
+    b.run(1.0);
+    let place = |b: &Bench, i: usize| { let (r, y) = (b.h.rect(&card(i)), b.h.rect("Yours")); vec2(r.x, r.y - y.y) };
+    assert!(b.names().iter().any(|n| n.starts_with("Halfway, ")));
+    let second = place(&b, 1);
+    b.send(Command::DeleteVoice(mine));
+    b.run(1.5);
+    assert!(!b.names().iter().any(|n| n.starts_with("Halfway, ")));
+    assert!(place(&b, 1).x < second.x || place(&b, 1).y < second.y, "the others move up: {second:?} {:?}", place(&b, 1));
 }

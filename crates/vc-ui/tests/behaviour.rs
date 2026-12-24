@@ -399,3 +399,138 @@ fn a_long_list_only_describes_what_is_seen() {
     let rows = h.ui.names().iter().filter(|n| n.starts_with("Item ")).count();
     assert!(rows > 3 && rows < 12, "{rows}");
 }
+
+/// A page that scrolls, and in it a list that scrolls too. Both have rows of 40 pixels.
+struct Nested {
+    rows: usize,
+    listed: usize,
+}
+
+impl App for Nested {
+    fn ui(&mut self, ui: &mut Ui, _: &mut Renderer) {
+        ui.scroll_y(El::col().key("page").size(400.0, 600.0), |ui| {
+            ui.scroll_y(El::col().key("list").w_full().h(200.0), |ui| {
+                (0..self.listed).for_each(|i| {
+                    _ = ui.add(El::row().key(i).w_full().h(40.0).access(Role::Label, format!("listed {i}")))
+                });
+            });
+            (0..self.rows)
+                .for_each(|i| _ = ui.add(El::row().key(i).w_full().h(40.0).access(Role::Label, format!("row {i}"))));
+        });
+    }
+}
+
+/// What moves a list: fingers whose movement goes on by itself, a wheel with notches, and a mouse that sends pixels and nothing else.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Device {
+    Fingers,
+    Notches,
+    Pixels,
+}
+
+/// Moves by about 20 pixels in each of `n` frames.
+fn scroll(h: &mut Harness, app: &mut impl App, device: Device, n: usize, down: bool) {
+    let d = if down { 20.0 } else { -20.0 };
+    let send = |h: &mut Harness, y: f32, phase| h.event(Event::Scroll(vec2(0.0, y), phase));
+    if device == Device::Fingers {
+        send(h, 0.0, ScrollPhase::Begin);
+    }
+    for i in 0..n {
+        match device {
+            Device::Notches => h.event(Event::Wheel(vec2(0.0, d / 64.0))),
+            Device::Pixels => send(h, d, ScrollPhase::Move),
+            // Half of it by the hand, the rest by itself.
+            Device::Fingers => {
+                if i == n / 2 {
+                    send(h, 0.0, ScrollPhase::End);
+                    send(h, 0.0, ScrollPhase::Begin);
+                }
+                send(h, d, ScrollPhase::Move)
+            }
+        };
+        h.frame(app);
+    }
+    if device == Device::Fingers {
+        send(h, 0.0, ScrollPhase::End);
+    }
+}
+
+#[test]
+fn every_device_comes_back_from_both_ends() {
+    for device in [Device::Fingers, Device::Notches, Device::Pixels] {
+        for (at, name, rows) in [(400.0, "row", 40), (100.0, "listed", 12)] {
+            let mut app = Nested { rows: 40, listed: 12 };
+            let mut h = Harness::headless(400.0, 600.0, 1.0).expect("a GPU");
+            h.run(&mut app, 0.1);
+            h.move_to(200.0, at);
+            let first = format!("{name} 0");
+            let top = h.rect(&first).y;
+            for round in 0..3 {
+                scroll(&mut h, &mut app, device, 120, true);
+                let low = h.rect(&first).y;
+                scroll(&mut h, &mut app, device, 14, false);
+                h.run(&mut app, 0.6);
+                let back = h.rect(&first).y - low;
+                assert!(back > 100.0, "{device:?}, {name}, round {round}: {back} from the end");
+                scroll(&mut h, &mut app, device, 120, false);
+                scroll(&mut h, &mut app, device, 14, true);
+                h.run(&mut app, 0.6);
+                let away = top - h.rect(&first).y;
+                assert!(away > 100.0, "{device:?}, {name}, round {round}: {away} from the top");
+                scroll(&mut h, &mut app, device, 60, false);
+                h.run(&mut app, 0.6);
+                assert_eq!(h.rect(&first).y, top);
+            }
+            // What is in it grows and shrinks while it lies at its end.
+            scroll(&mut h, &mut app, device, 120, true);
+            h.run(&mut app, 0.6);
+            let end = |h: &Harness, app: &Nested| {
+                h.rect(&format!("{name} {}", if name == "row" { app.rows } else { app.listed } - 1)).bottom()
+            };
+            let bottom = end(&h, &app);
+            (app.rows, app.listed) = if name == "row" { (rows * 2, 12) } else { (40, rows * 2) };
+            h.frame(&mut app);
+            scroll(&mut h, &mut app, device, 200, true);
+            h.run(&mut app, 0.6);
+            assert!((end(&h, &app) - bottom).abs() < 1.0, "{device:?}, {name}: the new end is reached");
+            (app.rows, app.listed) = (40, 12);
+            scroll(&mut h, &mut app, device, 10, true);
+            h.run(&mut app, 1.5);
+            assert!((end(&h, &app) - bottom).abs() < 1.0, "{device:?}, {name}: {} instead of {bottom}", end(&h, &app));
+            let low = h.rect(&first).y;
+            scroll(&mut h, &mut app, device, 14, false);
+            h.run(&mut app, 0.6);
+            assert!(h.rect(&first).y - low > 100.0, "{device:?}, {name}: after it became shorter");
+        }
+    }
+}
+
+/// The end of a movement reaches the list it began on, wherever the pointer is by then: a mouse with a touch surface moves on
+/// while it scrolls. Otherwise the list would stay where it was pulled to.
+#[test]
+fn a_list_is_let_go_wherever_the_pointer_is() {
+    for (wait, last) in [(0.05, ScrollPhase::End), (0.6, ScrollPhase::End), (0.6, ScrollPhase::Move)] {
+        for to in [Some(vec2(200.0, 500.0)), None] {
+            // Without a pointer nothing can go on.
+            if (to, last) == (None, ScrollPhase::Move) {
+                continue;
+            }
+            let mut app = Nested { rows: 40, listed: 12 };
+            let mut h = Harness::headless(400.0, 600.0, 1.0).expect("a GPU");
+            h.run(&mut app, 0.1);
+            let top = h.rect("listed 0").y;
+            h.move_to(200.0, 100.0);
+            h.event(Event::Scroll(vec2(0.0, 0.0), ScrollPhase::Begin));
+            for _ in 0..10 {
+                h.event(Event::Scroll(vec2(0.0, -20.0), ScrollPhase::Move));
+                h.frame(&mut app);
+            }
+            assert!(h.rect("listed 0").y > top + 30.0);
+            h.event(to.map_or(Event::Leave, Event::Move));
+            h.run(&mut app, wait);
+            h.event(Event::Scroll(vec2(0.0, 0.0), last));
+            h.run(&mut app, 1.0);
+            assert_eq!(h.rect("listed 0").y, top, "{last:?} after {wait} s, pointer at {to:?}");
+        }
+    }
+}

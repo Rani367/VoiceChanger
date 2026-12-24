@@ -214,10 +214,17 @@ impl Scroll {
                 }
             }
             ScrollPhase::End => {
-                (self.touching, self.ended) = (false, now);
+                // Only a touch is followed by momentum. When a new touch stops the momentum, its beginning comes just as soon.
+                self.ended = if self.touching { now } else { f64::NEG_INFINITY };
+                (self.touching, self.momentum) = (false, false);
                 if self.out_of_bounds() {
                     self.bounce(0.0)
                 }
+                return;
+            }
+            // Many mice send pixels and never say that a movement begins or ends. They stop at the edge.
+            ScrollPhase::Move if !self.touching && !self.momentum => {
+                self.jump((self.raw + delta).clamp(0.0, self.max.max(0.0)));
                 return;
             }
             ScrollPhase::Move => {}
@@ -375,6 +382,47 @@ mod tests {
         }
         assert!(peak > 1000.0 && peak < 1120.0, "{peak}");
         assert_eq!(s.offset(), 1000.0);
+    }
+
+    /// At either end it has to go back at once: with a mouse that never says that a movement begins, and with fingers that touch
+    /// again while the list still bounces.
+    #[test]
+    fn it_always_comes_back_from_the_edge() {
+        for (at, away) in [(0.0, -30.0), (1000.0, 30.0)] {
+            let mut s = Scroll { max: 1000.0, view: 500.0, ..Default::default() };
+            s.jump(at);
+            let mut t = 5.0;
+            let mut tick = |s: &mut Scroll, delta: f32, phase| {
+                t += 1.0 / 120.0;
+                s.wheel_pixels(delta, phase, t);
+                s.step(1.0 / 120.0, t);
+            };
+            for _ in 0..60 {
+                tick(&mut s, away, ScrollPhase::Move);
+            }
+            assert_eq!(s.offset(), at, "a mouse stops at the edge");
+            for _ in 0..10 {
+                tick(&mut s, -away, ScrollPhase::Move);
+            }
+            assert_eq!((s.offset() - at).abs(), 300.0);
+
+            // Fingers: a swipe into the edge, its momentum, and before that ends the next swipe, the other way.
+            s.jump(at);
+            tick(&mut s, 0.0, ScrollPhase::Begin);
+            tick(&mut s, away, ScrollPhase::Move);
+            tick(&mut s, 0.0, ScrollPhase::End);
+            tick(&mut s, 0.0, ScrollPhase::Begin);
+            for _ in 0..12 {
+                tick(&mut s, away, ScrollPhase::Move);
+            }
+            assert!((s.offset() - at) * away > 0.0, "it bounces");
+            tick(&mut s, 0.0, ScrollPhase::End);
+            tick(&mut s, 0.0, ScrollPhase::Begin);
+            for _ in 0..10 {
+                tick(&mut s, -away, ScrollPhase::Move);
+            }
+            assert!((s.offset() - at) * away < -150.0, "{} from the edge", s.offset() - at);
+        }
     }
 
     #[test]

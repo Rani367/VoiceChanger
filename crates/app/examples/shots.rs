@@ -1,6 +1,6 @@
 //! Pictures of the app in every state, drawn without a window.
 //! `cargo run -p voice-changer --example shots -- <folder> [name or size...]`
-//! Sizes are `large` (1180 x 760), `small` (820 x 560), and the scales `@1` and `@2`.
+//! Sizes are `large` (1180 x 760), `small` (820 x 560), `largest` (1180 x 760 with the largest type), and the scales `@1` and `@2`.
 
 use std::path::Path;
 use vc_core::{Command, Fact, Permission, state::Choice};
@@ -327,12 +327,45 @@ const SHOTS: &[(&str, Plugged, Act)] = &[
 
 /// The voices that really come with the app.
 const REAL: &[(&str, Act)] = &[
+    ("best", |b| {
+        b.send(Command::Choose(b.state().library.best[0].voice.clone()));
+        b.run(1.4);
+    }),
+    ("best-nobody-yet", |_| {}),
+    ("best-live", |b| {
+        let s = b.state();
+        live(b, &voice_changer::words::name_of(&s, &s.library.best[1].voice));
+        let at = b.h.ui.find("All 114 voices").expect("the button");
+        b.h.move_to(at.x + 200.0, at.y - 60.0);
+        b.run(0.5);
+    }),
+    ("best-and-yours", |b| {
+        for v in ["Lullaby", "Serenade", "Canyon", "Kestrel"] {
+            b.send(Command::Favourite(b.voice(v), true))
+        }
+        b.send(Command::Blend { parts: vec![(b.voice("Papaya"), 1.0), (b.voice("Canyon"), 1.0)], name: "Halfway".into() });
+        b.until("blended", |s| s.library.voices.len() == 115);
+        choose(b, "Banjo");
+    }),
+    ("best-sound", |b| {
+        b.send(Command::Choose(b.state().library.best[3].voice.clone()));
+        b.shell.view.sound.open = true;
+        b.run(1.4);
+    }),
+    ("best-between", |b| {
+        b.send(Command::Choose(b.state().library.best[0].voice.clone()));
+        b.run(1.4);
+        b.click("All 114 voices");
+        b.run(0.14);
+    }),
     ("library", |b| {
+        b.send(Command::AllVoices(true));
         let s = b.state();
         b.send(Command::Choose(s.library.shown[60].clone()));
         b.run(1.4);
     }),
     ("library-origin", |b| {
+        b.send(Command::AllVoices(true));
         let s = b.state();
         b.send(Command::Choose(s.library.shown[24].clone()));
         b.run(1.4);
@@ -396,11 +429,15 @@ fn main() {
         if named.is_empty() { what.to_vec() } else { named }
     };
     let names: Vec<&'static str> = SHOTS.iter().map(|s| s.0).chain(REAL.iter().map(|s| s.0)).collect();
-    for size in of(&["large", "small"]) {
-        let (w, h) = if size == "large" { (1180.0, 760.0) } else { (820.0, 560.0) };
+    for size in of(&["large", "small", "largest"]) {
+        let (w, h, zoom) = match size {
+            "large" => (1180.0, 760.0, 1.0),
+            "small" => (820.0, 560.0, 1.0),
+            _ => (1180.0 / 1.3, 760.0 / 1.3, 1.3),
+        };
         for scale in of(&["@1", "@2"]) {
             for name in of(&names) {
-                let k = if scale == "@1" { 1.0 } else { 2.0 };
+                let k = if scale == "@1" { zoom } else { 2.0 * zoom };
                 let mut b;
                 if let Some((_, plugged, act)) = SHOTS.iter().find(|s| s.0 == name) {
                     b = Bench::with(w, h, k, 40, *plugged);

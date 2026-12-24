@@ -4,7 +4,7 @@
 //! complete only together with that table: `library.voices(|row| rvc.speaker(row).cloned())`.
 //! `docs/voices.md` says where the voices come from and how they were measured.
 
-use crate::{Kind, PitchRange, Presents, Provenance, Result, Traits, Voice, VoiceData, VoiceError, VoiceId, VoiceInfo, rvc};
+use crate::{Best, Kind, PitchRange, Presents, Provenance, Result, Traits, Voice, VoiceData, VoiceError, VoiceId, VoiceInfo, rvc};
 use serde::Deserialize;
 use std::sync::{Arc, LazyLock};
 
@@ -14,6 +14,8 @@ static BUILT_IN: LazyLock<Library> = LazyLock::new(|| Library::parse(include_str
 #[derive(Clone, Debug, PartialEq)]
 pub struct Library {
     pub entries: Vec<Entry>,
+    /// The voices to begin with, one of each kind. `docs/voices.md` says how they were chosen.
+    pub best: Vec<Best>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -25,8 +27,6 @@ pub struct Entry {
     pub energy: f32,
     /// On the first shelf: good scores, and together they cover the range of the library.
     pub featured: bool,
-    /// For the first run. Every starter is featured too.
-    pub starter: bool,
 }
 
 /// A speaker of the corpus.
@@ -53,12 +53,9 @@ impl Library {
     pub fn featured(&self) -> impl Iterator<Item = &VoiceId> {
         self.entries.iter().filter(|e| e.featured).map(|e| &e.info.id)
     }
-    pub fn starters(&self) -> impl Iterator<Item = &VoiceId> {
-        self.entries.iter().filter(|e| e.starter).map(|e| &e.info.id)
-    }
 
     fn parse(json: &str) -> serde_json::Result<Self> {
-        let File { provenance, blend, voices } = serde_json::from_str(json)?;
+        let File { provenance, blend, best, voices } = serde_json::from_str(json)?;
         let entry = |r: Record| {
             let who = r.parts.iter().map(|p| p.speaker.as_str()).collect::<Vec<_>>().join(", ");
             let about_source = if r.parts.len() == 1 { &provenance } else { &blend };
@@ -77,11 +74,10 @@ impl Library {
                 },
                 parts: r.parts,
                 energy: r.energy,
-                featured: r.shelf != Shelf::Library,
-                starter: r.shelf == Shelf::Starter,
+                featured: r.shelf == Shelf::Featured,
             }
         };
-        Ok(Self { entries: voices.into_iter().map(entry).collect() })
+        Ok(Self { entries: voices.into_iter().map(entry).collect(), best })
     }
 }
 
@@ -103,6 +99,7 @@ impl Entry {
 struct File {
     provenance: Provenance,
     blend: Provenance,
+    best: Vec<Best>,
     voices: Vec<Record>,
 }
 
@@ -127,7 +124,6 @@ struct Record {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 enum Shelf {
-    Starter,
     Featured,
     Library,
 }
@@ -312,23 +308,43 @@ mod tests {
         assert!(all().is_sorted_by_key(|e| e.info.pitch.median));
     }
 
+    /// A label is a claim like any other: it has to be measured. And whoever compares two of these voices must hear a difference.
+    #[test]
+    fn best_voices_are_what_they_are_called() {
+        let best = &Library::built_in().best;
+        assert!((2..=6).contains(&best.len()) && best[0].label == "Woman" && best[1].label == "Man");
+        let of = |b: &Best| all().iter().find(|e| e.info.id == b.voice).unwrap_or_else(|| panic!("{} is not in the library", b.voice.0));
+        for (i, b) in best.iter().enumerate() {
+            let e = of(b);
+            assert_eq!(e.parts.len(), 1, "{}: how close a blend comes to its voice cannot be measured", b.label);
+            let mut said = words(&b.label);
+            let presents = if said.pop().unwrap() == "woman" { Presents::Feminine } else { Presents::Masculine };
+            assert_eq!(e.info.presents, presents, "{}", b.label);
+            for w in said {
+                let mut claims = CLAIMS.iter().filter(|c| c.0.split(' ').any(|c| c == w)).peekable();
+                assert!(claims.peek().is_some() && claims.all(|c| (c.1)(&e.info)), "{}: `{w}` does not fit {:?} {:?}", b.label, e.info.pitch, e.info.traits);
+            }
+            for (other, o) in best[..i].iter().map(|o| (o, of(o))) {
+                let (t, u) = (e.info.traits, o.info.traits);
+                let far = [(e.info.pitch.median / o.info.pitch.median).log2(), t.breath - u.breath, t.grit - u.grit, t.brightness - u.brightness];
+                assert!(b.label != other.label && far.iter().any(|x| x.abs() > 0.3), "{} and {} are too much alike", b.label, other.label);
+            }
+        }
+    }
+
     #[test]
     fn first_shelf_covers_the_range() {
         let shelf: Vec<_> = all().iter().filter(|e| e.featured).collect();
-        let start: Vec<_> = all().iter().filter(|e| e.starter).collect();
-        assert_eq!((shelf.len(), start.len()), (24, 6));
-        assert!(start.iter().all(|e| e.featured));
-        assert_eq!((Library::built_in().featured().count(), Library::built_in().starters().count()), (24, 6));
+        assert_eq!((shelf.len(), Library::built_in().featured().count()), (24, 24));
         let count = |l: &[&Entry], f: &dyn Fn(&VoiceInfo) -> bool| l.iter().filter(|e| f(&e.info)).count();
         // Deep, middle and high as in the filter of `vc-core`.
         let bands: [fn(&VoiceInfo) -> bool; 3] = [|v| v.pitch.median < 135.0, |v| (135.0..185.0).contains(&v.pitch.median), |v| v.pitch.median >= 185.0];
         for band in bands {
-            assert!(count(&shelf, &band) >= 6 && count(&start, &band) == 2);
+            assert!(count(&shelf, &band) >= 6);
         }
         for (p, least) in [(Presents::Feminine, 9), (Presents::Masculine, 9), (Presents::Between, 2)] {
             assert!(count(&shelf, &|v| v.presents == p) >= least, "{p:?}");
         }
-        assert!(count(&start, &|v| v.presents == Presents::Feminine) >= 2 && count(&start, &|v| v.presents == Presents::Masculine) >= 2);
         let traits: [fn(&VoiceInfo) -> f32; 3] = [|v| v.traits.breath, |v| v.traits.grit, |v| v.traits.brightness];
         for (i, t) in traits.iter().enumerate() {
             assert!(count(&shelf, &|v| t(v) > 0.6) >= 5 && count(&shelf, &|v| t(v) < 0.4) >= 5, "trait {i}");

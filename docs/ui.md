@@ -108,6 +108,19 @@ form into the next, and can be interrupted at any point. `Pose` carries the live
 `pull` pixels they grow a neck, their colours run together, and one that has dived below the skin of another
 shines through. Bodies that stand alone are the same pictures `paint_body` makes, and as cheap.
 
+## The voices in the app
+
+`crates/app/src/screens/voices.rs` has two pages, and the core remembers which one is open (`Command::AllVoices`):
+
+- **Best voices**, the first thing anybody sees. A few large cards, each called by its kind ("Woman", "Deep man") with its own name below.
+  Then one button to all the others. Then "Yours": what the user made, their favourites, and the last voice used that is neither, so that there
+  is a way back to it (`vc_core::library::yours`). It is one row in a very wide window and two otherwise. In the smallest window all of them are seen
+  without scrolling. Every list of cards is one stop for Tab, and the arrows move inside it.
+- **All voices**, with search, filters and order. `/` opens it from everywhere.
+
+Both pages use the same card (`Card`), so listening, hearts, pages about a voice and dropped files work alike. A studio that names no best voices,
+such as the invented one in most tests, has only the second page. How the best were chosen: [voices.md](voices.md#the-best-voices).
+
 ## How a frame is made
 
 1. On macOS a `CADisplayLink` ticks at the display's full rate, only while something moves. On Windows

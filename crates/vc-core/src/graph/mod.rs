@@ -363,6 +363,8 @@ impl Processor for Graph {
         }
         if let Some(c) = self.clean.now() {
             self.meters.gain.store(c.0.gain_db().to_bits(), Relaxed);
+            let heard = c.0.voice();
+            self.voice.each(|p| p.heard = heard);
         }
         if let Some(p) = self.voice.run(clean, converted) {
             give(&self.to, FromGraph::Path(p));

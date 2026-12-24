@@ -2,7 +2,7 @@
 //! cloning and blending.
 
 use crate::{
-    Converted, FileEngine, LiveEngine, Params, Quality, Result, Studio, Voice, VoiceError, VoiceId, VoiceInfo,
+    Best, Converted, FileEngine, LiveEngine, Params, Quality, Result, Studio, Voice, VoiceError, VoiceInfo,
     chatterbox::{FileVoice, Files, resample, SHARP},
     library::Library,
     runtime::{Places, Runtime},
@@ -84,8 +84,8 @@ impl Studio for NeuralStudio {
     fn voices(&self) -> Arc<[Arc<Voice>]> {
         self.voices.clone()
     }
-    fn starters(&self) -> Vec<VoiceId> {
-        Library::built_in().starters().cloned().collect()
+    fn best(&self) -> Vec<Best> {
+        Library::built_in().best.clone()
     }
 
     fn live(&self, q: Quality) -> Result<Box<dyn LiveEngine>> {

@@ -12,7 +12,8 @@ use vc_dsp::{
 };
 use vc_voice::VoiceId;
 
-/// What is done about noise. The level of the microphone is evened out in every case.
+/// What is done about noise before the voice. The level of the microphone is evened out in every case, and in every case the
+/// changed voice is silent while nobody speaks ([`vc_dsp::guard`]). "Speak as me" gets only what is chosen here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cleanup {
     Off,

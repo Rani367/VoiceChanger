@@ -58,6 +58,11 @@ impl Clean {
         self.level.now = gain(self.level.db);
     }
 
+    /// How probable a voice was at the end of the last block, before the gate.
+    pub fn voice(&self) -> f32 {
+        self.gate.listener.voice
+    }
+
     /// Whether the last block had speech in it, or the pause since is still short. While this is false the
     /// neural voice needs no input: noise would only make it babble.
     pub fn speaking(&self) -> bool {
@@ -231,10 +236,10 @@ impl Block for Denoiser {
 }
 
 /// Probability above which something is certainly a voice.
-const SURE: f32 = 0.5;
+pub(crate) const SURE: f32 = 0.5;
 
 /// Tells voices from other sounds at any level. A new answer every 16 ms, usually within 40 ms of the first sound.
-struct Listener {
+pub struct Listener {
     down: Resampler,
     detector: Box<earshot::Detector>,
     frame: [f32; earshot::FRAME_SIZE],
@@ -243,7 +248,7 @@ struct Listener {
 }
 
 impl Listener {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             down: Resampler::new(48_000, 16_000, Quality::Live),
             detector: earshot::Detector::default_boxed(),
@@ -254,7 +259,7 @@ impl Listener {
     }
 
     /// Takes at most 480 samples and returns the probability that there is a voice now.
-    fn hear(&mut self, audio: &[f32]) -> f32 {
+    pub fn hear(&mut self, audio: &[f32]) -> f32 {
         let mut low = [0.0; HOP / 3 + 2];
         let n = self.down.process(audio, &mut low);
         for &x in &low[..n] {
@@ -268,11 +273,17 @@ impl Listener {
         self.voice
     }
 
-    fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.down.reset();
         self.detector.reset();
         self.filled = 0;
         self.voice = 0.0;
+    }
+}
+
+impl Default for Listener {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

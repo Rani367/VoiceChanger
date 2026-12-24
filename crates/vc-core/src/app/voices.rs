@@ -63,13 +63,14 @@ impl App {
         for entry in std::fs::read_dir(self.own_voices()).into_iter().flatten().flatten() {
             let folder = file_name(&entry.path());
             // A voice is deleted with its folder, so it must not name another one.
-            let own = |v: &Voice| *v.info.id.0 == *folder && Self::is_own(v) && pitch::sane(&v.info.pitch) && all.iter().all(|o| o.info.id != v.info.id);
+            let own = |v: &Voice| *v.info.id.0 == *folder && library::is_own(v) && pitch::sane(&v.info.pitch) && all.iter().all(|o| o.info.id != v.info.id);
             match store::load_json::<Voice>(&entry.path().join("voice.json")) {
                 Ok(v) if own(&v) => all.push(Arc::new(v)),
                 Ok(_) => self.raise(Problem::Unusable { name: folder, why: "It is not a voice made in this app.".into() }),
                 Err(e) => self.raise(Problem::Unusable { name: folder, why: e.to_string() }),
             }
         }
+        self.state.library.best = self.cfg.studio.best().into_iter().filter(|b| all.iter().any(|v| v.info.id == b.voice)).collect::<Vec<_>>().into();
         self.state.library.voices = all.into();
         self.refresh_library();
     }
@@ -78,7 +79,7 @@ impl App {
         let l = &mut self.state.library;
         let me = Personal { pitch: self.state.own_pitch, favourites: &l.favourites, recents: &l.recents };
         let shown = l.query.run(&l.voices, &me);
-        let mut starters = library::nearest(&l.voices, &me, &self.cfg.studio.starters());
+        let mut starters = library::nearest(&l.voices, &me, &l.best.iter().map(|b| b.voice.clone()).collect::<Vec<_>>());
         if starters.is_empty() {
             starters = library::starters(&l.voices, &me, 6)
         }
@@ -115,12 +116,14 @@ impl App {
         self.notices.clear(|p| matches!(p, Problem::VoiceFailed { .. } | Problem::FarPitch { .. }));
         self.set_sound(id.clone());
         if by_user {
+            // The best voices were chosen because they work for everybody: a warning would be wrong.
+            let best = self.state.library.best.iter().any(|b| b.voice == id);
             self.state.library.recents.edit(|l| {
                 l.retain(|x| *x != id);
                 l.insert(0, id);
                 l.truncate(RECENTS);
             });
-            if let Some(s) = self.state.shift.filter(|s| s.far) {
+            if let Some(s) = self.state.shift.filter(|s| s.far && !best) {
                 self.raise(Problem::FarPitch { semitones: s.auto });
             }
         }
@@ -264,12 +267,8 @@ impl App {
         });
     }
 
-    fn is_own(v: &Voice) -> bool {
-        matches!(v.info.kind, Kind::Cloned | Kind::Blended)
-    }
-
     pub(super) fn rename_voice(&mut self, id: VoiceId, name: String) {
-        let Some(old) = self.voice(&id).filter(|v| Self::is_own(v)) else { return };
+        let Some(old) = self.voice(&id).filter(|v| library::is_own(v)) else { return };
         let mut new = (*old).clone();
         new.info.name = name;
         self.state.library.voices.edit(|l| l.retain(|v| v.info.id != id));
@@ -277,7 +276,7 @@ impl App {
     }
 
     pub(super) fn delete_voice(&mut self, id: VoiceId) {
-        if !self.voice(&id).is_some_and(|v| Self::is_own(&v)) {
+        if !self.voice(&id).is_some_and(|v| library::is_own(&v)) {
             return;
         }
         self.state.library.voices.edit(|l| l.retain(|v| v.info.id != id));

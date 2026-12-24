@@ -8,6 +8,7 @@ pub mod clean;
 mod dfn3;
 pub mod filter;
 pub mod fx;
+pub mod guard;
 #[cfg(test)]
 mod hostile;
 pub mod level;
