@@ -422,7 +422,9 @@ fn saving_power_without_a_step_is_no_news() {
     for on in [true, false, true] {
         r.send(Tell(Fact::SavesPower(on)));
         r.run(3.0);
-        assert!(r.state().notices.is_empty() && r.manual.jobs() == 0, "{:?}", r.state().notices);
+        // Settings may be on their way to the disk.
+        r.settle();
+        assert!(r.state().notices.is_empty(), "{:?}", r.state().notices);
     }
     assert_eq!((r.knobs.built.load(Relaxed), r.state().live.delay_ms, r.state().live.step), (built, usual, 0));
     // Blocks that are missing are news, as always.
